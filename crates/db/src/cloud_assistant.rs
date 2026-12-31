@@ -4,15 +4,16 @@
 use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use vibex_core::{
-    BotId, BotItemId, BotWaitId, CLOUD_ASSISTANT_SEEN_RETENTION_LIMIT, CloudAssistantAccountId,
-    CloudAssistantAccountRecord, CloudAssistantApprovalOption, CloudAssistantApprovalTicket,
-    CloudAssistantApprovalTicketStatus, CloudAssistantConnectionState, CloudAssistantConnectorId,
-    CloudAssistantConversationRecord, CloudAssistantHandoffGrant, CloudAssistantHandoffOrigin,
-    CloudAssistantHandoffPhase, CloudAssistantHandoffRecord, TimelineItemId, VibexError,
-    VibexResult, VibexSessionId, unix_timestamp_ms,
+    AgentSession, BotId, BotItemId, BotSessionLink, BotWaitId,
+    CLOUD_ASSISTANT_SEEN_RETENTION_LIMIT, CloudAssistantAccountId, CloudAssistantAccountRecord,
+    CloudAssistantApprovalOption, CloudAssistantApprovalTicket, CloudAssistantApprovalTicketStatus,
+    CloudAssistantConnectionState, CloudAssistantConnectorId, CloudAssistantConversationRecord,
+    CloudAssistantHandoffGrant, CloudAssistantHandoffOrigin, CloudAssistantHandoffPhase,
+    CloudAssistantHandoffRecord, TimelineItemId, VibexError, VibexResult, VibexSessionId,
+    unix_timestamp_ms,
 };
 
-use crate::{AppliedMigrations, storage_err};
+use crate::{AppliedMigrations, BotSessionRepository, SessionRepository, storage_err};
 
 const CLOUD_ASSISTANTS_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS cloud_assistant_accounts (
@@ -1016,6 +1017,100 @@ impl CloudAssistantRepository {
             "cloud_assistant_tx_commit_failed",
             "failed to commit cloud assistant conversation upsert",
         ))
+    }
+
+    /// Atomically ensures a mirrored Cloud Assistant conversation row together
+    /// with its backing `agent_sessions` and `bot_sessions(kind = 'cloud_mirror')`
+    /// rows inside a single `BEGIN IMMEDIATE` transaction.
+    ///
+    /// If another caller concurrently materialized `(account_id, remote_conversation_id)`
+    /// first (with a non-deleted session), returns `(existing_session, existing_conv, false)`
+    /// without inserting any orphan `agent_sessions` or `bot_sessions` row.
+    pub fn ensure_cloud_mirror_session(
+        conn: &mut Connection,
+        session: &AgentSession,
+        bot_link: &BotSessionLink,
+        conv: &CloudAssistantConversationRecord,
+    ) -> VibexResult<(AgentSession, CloudAssistantConversationRecord, bool)> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err(
+                "cloud_assistant_tx_failed",
+                "failed to start atomic cloud mirror session creation transaction",
+            ))?;
+        if let Some(existing_conv) = tx
+            .query_row_cached(
+                "SELECT * FROM cloud_assistant_conversations
+                 WHERE account_id = ?1 AND remote_conversation_id = ?2",
+                params![conv.account_id.as_str(), conv.remote_conversation_id],
+                map_conversation_row,
+            )
+            .optional()
+            .map_err(storage_err(
+                "cloud_assistant_conversation_get_failed",
+                "failed to check existing cloud assistant conversation",
+            ))?
+            && let Some(existing_session) = SessionRepository::get(&tx, &existing_conv.session_id)?
+            && existing_session.deleted_at_ms.is_none()
+        {
+            tx.commit().map_err(storage_err(
+                "cloud_assistant_tx_commit_failed",
+                "failed to commit existing cloud mirror lookup",
+            ))?;
+            return Ok((existing_session, existing_conv, false));
+        }
+
+        SessionRepository::insert(&tx, session)?;
+        debug_assert_eq!(bot_link.session_id, session.id);
+        BotSessionRepository::link(&tx, bot_link)?;
+        tx.execute_cached(
+            "INSERT INTO cloud_assistant_conversations (
+                account_id, remote_conversation_id, session_id, title, is_primary,
+                initial_imported, asking_in_flight, active_handoff_id, remote_cursor,
+                last_used_at_ms, last_polled_at_ms, archived, created_at_ms, updated_at_ms
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14
+            )
+            ON CONFLICT(account_id, remote_conversation_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                title = excluded.title,
+                is_primary = excluded.is_primary,
+                initial_imported = excluded.initial_imported,
+                asking_in_flight = excluded.asking_in_flight,
+                active_handoff_id = excluded.active_handoff_id,
+                remote_cursor = excluded.remote_cursor,
+                last_used_at_ms = excluded.last_used_at_ms,
+                last_polled_at_ms = excluded.last_polled_at_ms,
+                archived = excluded.archived,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                conv.account_id.as_str(),
+                conv.remote_conversation_id,
+                conv.session_id.as_str(),
+                conv.title,
+                i64::from(conv.is_primary),
+                i64::from(conv.initial_imported),
+                i64::from(conv.asking_in_flight),
+                conv.active_handoff_id,
+                conv.remote_cursor,
+                conv.last_used_at_ms,
+                conv.last_polled_at_ms,
+                i64::from(conv.archived),
+                conv.created_at_ms,
+                conv.updated_at_ms,
+            ],
+        )
+        .map_err(storage_err(
+            "cloud_assistant_conversation_upsert_failed",
+            "failed to insert cloud assistant conversation atomically",
+        ))?;
+        tx.commit().map_err(storage_err(
+            "cloud_assistant_tx_commit_failed",
+            "failed to commit atomic cloud mirror session creation",
+        ))?;
+        Ok((session.clone(), conv.clone(), true))
     }
 
     pub fn get_conversation(
@@ -3249,5 +3344,162 @@ mod tests {
         .unwrap();
         assert_eq!(active_only.len(), 2);
         assert!(active_only.iter().all(|t| t.session_id != imported_sid));
+    }
+
+    #[test]
+    fn ensure_cloud_mirror_session_is_atomic_and_sidebar_query_filters_orphan_mirrors() {
+        use crate::BotSessionRepository;
+        use vibex_core::{BotSessionKind, BotSessionLink};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let account_id = CloudAssistantAccountId::new();
+        let (cloud_bot, primary_sid) = seed_bot_and_session(
+            &mut conn,
+            BotBackingKind::CloudAssistant,
+            Some(account_id.clone()),
+        );
+        let now = unix_timestamp_ms();
+        let old_ts = now - 72 * 60 * 60 * 1_000;
+        let account = CloudAssistantAccountRecord {
+            account_id: account_id.clone(),
+            connector_id: CloudAssistantConnectorId::builtin_manus(),
+            plugin_id: None,
+            plugin_version: None,
+            bot_id: cloud_bot.id.clone(),
+            remote_account_id: "usr_atomic_test".to_string(),
+            display_name: Some("Muse".to_string()),
+            account_email: None,
+            accent_color: None,
+            secret_ref: None,
+            connection_state: CloudAssistantConnectionState::Ready,
+            state_detail: None,
+            receive_proactive: true,
+            last_synced_at_ms: Some(now),
+            connector_meta_json: "{}".to_string(),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        CloudAssistantRepository::insert_account(&mut conn, &account).unwrap();
+        let primary_session = SessionRepository::get(&conn, &primary_sid)
+            .unwrap()
+            .unwrap();
+
+        let build_candidate = |sid: VibexSessionId, title: &str, ts: i64| {
+            let sess = AgentSession {
+                id: sid.clone(),
+                title: title.to_string(),
+                project_id: primary_session.project_id.clone(),
+                workspace_id: primary_session.workspace_id.clone(),
+                workspace_root: primary_session.workspace_root.clone(),
+                workspace_mode: primary_session.workspace_mode,
+                agent_id: AgentId::parse("cloud-assistant").unwrap(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: ts,
+                updated_at_ms: ts,
+                last_message_at_ms: ts,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: Default::default(),
+                terminal: None,
+            };
+            let link = BotSessionLink {
+                bot_id: cloud_bot.id.clone(),
+                session_id: sid.clone(),
+                kind: BotSessionKind::CloudMirror,
+                external_ref: Some("thread_atomic".to_string()),
+                is_home: false,
+                created_at_ms: ts,
+            };
+            let conv = CloudAssistantConversationRecord {
+                account_id: account_id.clone(),
+                remote_conversation_id: "thread_atomic".to_string(),
+                session_id: sid,
+                title: title.to_string(),
+                is_primary: false,
+                initial_imported: false,
+                asking_in_flight: false,
+                active_handoff_id: None,
+                remote_cursor: None,
+                last_used_at_ms: ts,
+                last_polled_at_ms: None,
+                archived: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            (sess, link, conv)
+        };
+
+        // 1. Atomic mirror creation deduplicates duplicate candidate insertions without leaving orphans.
+        let sid_winner = VibexSessionId::new();
+        let (sess_a, link_a, conv_a) = build_candidate(sid_winner.clone(), "Initial", old_ts);
+        let (stored_a, stored_conv_a, created_a) =
+            CloudAssistantRepository::ensure_cloud_mirror_session(
+                &mut conn, &sess_a, &link_a, &conv_a,
+            )
+            .unwrap();
+        assert!(created_a);
+        assert_eq!(stored_a.id, sid_winner);
+        assert_eq!(stored_conv_a.session_id, sid_winner);
+
+        let sid_loser = VibexSessionId::new();
+        let (sess_b, link_b, conv_b) = build_candidate(sid_loser.clone(), "Duplicate", now);
+        let (stored_b, stored_conv_b, created_b) =
+            CloudAssistantRepository::ensure_cloud_mirror_session(
+                &mut conn, &sess_b, &link_b, &conv_b,
+            )
+            .unwrap();
+        assert!(!created_b);
+        assert_eq!(stored_b.id, sid_winner);
+        assert_eq!(stored_conv_b.session_id, sid_winner);
+        assert!(
+            SessionRepository::get(&conn, &sid_loser).unwrap().is_none(),
+            "losing concurrent mirror creation must not leave an orphan agent_sessions row"
+        );
+        assert!(
+            BotSessionRepository::get_by_session(&conn, &sid_loser)
+                .unwrap()
+                .is_none(),
+            "losing concurrent mirror creation must not leave an orphan bot_sessions row"
+        );
+
+        // 2. Title sync on historical session preserves `old_ts` without forcing `now`.
+        let renamed = SessionRepository::sync_cloud_mirror_title(
+            &conn,
+            &sid_winner,
+            "Backfilled Historical Title",
+            old_ts,
+        )
+        .unwrap()
+        .expect("title should update");
+        assert_eq!(renamed.title, "Backfilled Historical Title");
+        assert_eq!(
+            renamed.updated_at_ms, old_ts,
+            "sync_cloud_mirror_title must not force updated_at_ms = now"
+        );
+
+        // 3. Legacy orphaned `bot_sessions(kind = 'cloud_mirror')` row without a matching
+        // `cloud_assistant_conversations` row is excluded from sidebar topic summaries.
+        let orphan_sid = VibexSessionId::new();
+        let (orphan_sess, orphan_link, _) = build_candidate(orphan_sid.clone(), "Ghost", now);
+        SessionRepository::insert(&conn, &orphan_sess).unwrap();
+        BotSessionRepository::link(&conn, &orphan_link).unwrap();
+
+        let summaries = BotSessionRepository::list_home_session_summaries_with_options(
+            &conn,
+            &cloud_bot.id,
+            true,
+        )
+        .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].session_id, sid_winner);
+        assert!(
+            summaries.iter().all(|s| s.session_id != orphan_sid),
+            "orphaned cloud_mirror link without cloud_assistant_conversations row must not render"
+        );
     }
 }

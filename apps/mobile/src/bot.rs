@@ -7592,6 +7592,7 @@ fn project_chat_banner(
         bot_id: status.bot.id.as_str().to_owned(),
         bot_name: status.bot.name.clone(),
         bot_description: status.bot.description.clone(),
+        is_cloud_assistant: status.bot.backing_kind == vibex_core::BotBackingKind::CloudAssistant,
         expression_label: bot_expression_label_for_locale(status.expression, locale).to_owned(),
         is_paused: status.bot.paused,
         authority_host_label: status.authority_host_label.clone(),

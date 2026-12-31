@@ -3436,7 +3436,8 @@ impl SessionRepository {
 
     /// Synchronizes an authoritative remote Cloud Assistant conversation title
     /// into `agent_sessions.title` without mutating `state` or `archived_at_ms`,
-    /// keeping `updated_at_ms` monotonic so live UI projections always accept it.
+    /// keeping `updated_at_ms` monotonic against the conversation's actual
+    /// activity timestamp (never jumping older/archived threads to `now`).
     pub fn sync_cloud_mirror_title(
         conn: &Connection,
         session_id: &VibexSessionId,
@@ -3446,7 +3447,6 @@ impl SessionRepository {
         let Some(normalized_title) = vibex_core::normalize_agent_session_title(title) else {
             return Ok(None);
         };
-        let next_updated = min_updated_at_ms.max(unix_timestamp_ms());
         let changed_rows = conn
             .execute_cached(
                 "
@@ -3456,7 +3456,7 @@ impl SessionRepository {
                     AND deleted_at_ms IS NULL
                     AND title <> ?2
                 ",
-                params![session_id.as_str(), normalized_title, next_updated],
+                params![session_id.as_str(), normalized_title, min_updated_at_ms],
             )
             .map_err(storage_err(
                 "session_title_update_failed",

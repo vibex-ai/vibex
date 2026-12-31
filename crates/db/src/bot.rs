@@ -1274,6 +1274,7 @@ impl BotSessionRepository {
                     LEFT JOIN cloud_assistant_conversations cac ON cac.session_id = bs.session_id
                     WHERE bs.bot_id = ?1
                       AND bs.kind IN ('home', 'cloud_mirror')
+                      AND (bs.kind <> 'cloud_mirror' OR cac.session_id IS NOT NULL)
                       AND s.deleted_at_ms IS NULL
                       AND (?2 != 0 OR (s.archived_at_ms IS NULL AND COALESCE(cac.archived, 0) = 0))
                 ),

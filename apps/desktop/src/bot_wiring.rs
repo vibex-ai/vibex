@@ -4311,11 +4311,27 @@ impl VibexWorkbench {
                         this.bot_shell.action_error = Some(err.message);
                         this.bot_shell.invalidate_in_flight_snapshot_sync();
                         this.refresh_bots_snapshot(cx);
+                        let is_cloud_bot = this
+                            .bot_shell
+                            .cloud_assistant_accounts
+                            .iter()
+                            .any(|a| a.bot_id == target_bot_id);
+                        if is_cloud_bot {
+                            this.refresh_cloud_assistant_catalog(cx);
+                        }
                     }
                     Err(err) => {
                         this.bot_shell.action_error = Some(err.to_string());
                         this.bot_shell.invalidate_in_flight_snapshot_sync();
                         this.refresh_bots_snapshot(cx);
+                        let is_cloud_bot = this
+                            .bot_shell
+                            .cloud_assistant_accounts
+                            .iter()
+                            .any(|a| a.bot_id == target_bot_id);
+                        if is_cloud_bot {
+                            this.refresh_cloud_assistant_catalog(cx);
+                        }
                     }
                 }
                 cx.notify();

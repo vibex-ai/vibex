@@ -197,6 +197,7 @@ pub struct BotChatBannerView {
     pub bot_id: String,
     pub bot_name: String,
     pub bot_description: String,
+    pub is_cloud_assistant: bool,
     pub expression_label: String,
     pub is_paused: bool,
     pub authority_host_label: String,
@@ -367,6 +368,38 @@ pub fn bot_topic_display_title(topic: &BotDirectTopicView) -> String {
         copy::text("New session", "新会话", "新會話").to_owned()
     } else {
         trimmed.to_owned()
+    }
+}
+
+/// Legal topic actions for a Mobile Bot chat/sidebar menu or sheet row,
+/// aligned with Desktop's `topic_context_menu_capabilities` and backend guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MobileBotTopicMenuCapabilities {
+    pub can_create_topic: bool,
+    pub can_rename_topic: bool,
+    pub can_archive_or_restore: bool,
+    pub can_delete_topic: bool,
+}
+
+pub const fn mobile_bot_topic_menu_capabilities(
+    is_cloud_assistant: bool,
+    is_home: bool,
+    is_archived: bool,
+) -> MobileBotTopicMenuCapabilities {
+    if is_cloud_assistant {
+        MobileBotTopicMenuCapabilities {
+            can_create_topic: false,
+            can_rename_topic: false,
+            can_archive_or_restore: !is_home,
+            can_delete_topic: false,
+        }
+    } else {
+        MobileBotTopicMenuCapabilities {
+            can_create_topic: true,
+            can_rename_topic: !is_home,
+            can_archive_or_restore: !is_home,
+            can_delete_topic: !is_home && is_archived,
+        }
     }
 }
 
@@ -2610,7 +2643,12 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                                         move || {
                                             banner.with(|b| {
                                                 b.as_ref().is_some_and(|v| {
-                                                    !v.active_topic_is_home
+                                                    mobile_bot_topic_menu_capabilities(
+                                                        v.is_cloud_assistant,
+                                                        v.active_topic_is_home,
+                                                        v.active_topic_is_archived,
+                                                    )
+                                                    .can_delete_topic
                                                         && v.active_session_id.is_some()
                                                 })
                                             })
@@ -2625,7 +2663,13 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                                                         if let Some((bot_id, sid, title)) = banner
                                                             .with_untracked(|b| {
                                                                 b.as_ref().and_then(|v| {
-                                                                    if v.active_topic_is_home {
+                                                                    if !mobile_bot_topic_menu_capabilities(
+                                                                        v.is_cloud_assistant,
+                                                                        v.active_topic_is_home,
+                                                                        v.active_topic_is_archived,
+                                                                    )
+                                                                    .can_delete_topic
+                                                                    {
                                                                         return None;
                                                                     }
                                                                     v.active_session_id
@@ -2888,22 +2932,31 @@ fn resolve_topics_sheet_state(
     bot_id: Option<&str>,
     sidebar_bots: &[BotSidebarRowView],
     banner: Option<&BotChatBannerView>,
-) -> (String, Vec<BotDirectTopicView>) {
+) -> (String, bool, Vec<BotDirectTopicView>) {
     let Some(bot_id) = bot_id else {
-        return (String::new(), Vec::new());
+        return (String::new(), false, Vec::new());
     };
     if let Some(row) = sidebar_bots.iter().find(|row| row.bot_id == bot_id) {
-        return (row.name.clone(), row.topics.clone());
+        return (
+            row.name.clone(),
+            row.bot_kind == BotSidebarBotKind::CloudAssistant,
+            row.topics.clone(),
+        );
     }
     if let Some(view) = banner.filter(|view| view.bot_id == bot_id) {
-        return (view.bot_name.clone(), view.topics.clone());
+        return (
+            view.bot_name.clone(),
+            view.is_cloud_assistant,
+            view.topics.clone(),
+        );
     }
-    (String::new(), Vec::new())
+    (String::new(), false, Vec::new())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn bot_topic_sheet_row(
     topic: ReadSignal<BotDirectTopicView>,
+    is_cloud_assistant: bool,
     busy: Signal<bool>,
     on_select: BotSelectTopicCallback,
     on_request_rename: BotTopicRenameRequestCallback,
@@ -3087,36 +3140,44 @@ fn bot_topic_sheet_row(
                 let unarchive_test_id = unarchive_test_id.clone();
                 let delete_test_id = delete_test_id.clone();
 
+                let caps = mobile_bot_topic_menu_capabilities(is_cloud_assistant, is_home, false);
                 view()
                     .flex_shrink_0()
                     .flex_row()
                     .items_center()
                     .gap(px(4.0))
-                    .child(
-                        button()
-                            .test_id(&rename_test_id)
-                            .accessibility_label(copy::text(
-                                "Rename topic",
-                                "重命名旁聊",
-                                "重新命名旁聊",
-                            ))
-                            .size(px(32.0))
-                            .rounded(px(theme::RADIUS_CHIP))
-                            .items_center()
-                            .justify_center()
-                            .active(|style| style.bg(theme::row_pressed_bg()))
-                            .disabled(move || busy.get())
-                            .on_press(move || {
-                                crate::motion::tick();
-                                let current_title = topic.with_untracked(|t| t.title.clone());
-                                on_request_rename(&rename_bot, &rename_session, &current_title);
-                            })
-                            .child(
-                                svg(icon!("pencil"))
-                                    .size(px(14.0))
-                                    .text_color(theme::text_secondary),
-                            ),
-                    )
+                    .child(when(
+                        move || caps.can_rename_topic,
+                        move || {
+                            let on_request_rename = on_request_rename.clone();
+                            let rename_bot = rename_bot.clone();
+                            let rename_session = rename_session.clone();
+                            let rename_test_id = rename_test_id.clone();
+                            button()
+                                .test_id(&rename_test_id)
+                                .accessibility_label(copy::text(
+                                    "Rename topic",
+                                    "重命名旁聊",
+                                    "重新命名旁聊",
+                                ))
+                                .size(px(32.0))
+                                .rounded(px(theme::RADIUS_CHIP))
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                .disabled(move || busy.get())
+                                .on_press(move || {
+                                    crate::motion::tick();
+                                    let current_title = topic.with_untracked(|t| t.title.clone());
+                                    on_request_rename(&rename_bot, &rename_session, &current_title);
+                                })
+                                .child(
+                                    svg(icon!("pencil"))
+                                        .size(px(14.0))
+                                        .text_color(theme::text_secondary),
+                                )
+                        },
+                    ))
                     .child(dynamic(move || {
                         let archived = topic.with(|t| t.is_archived);
                         let on_archive = on_archive.clone();
@@ -3157,7 +3218,16 @@ fn bot_topic_sheet_row(
                             )
                     }))
                     .child(when(
-                        move || topic.with(|t| t.is_archived),
+                        move || {
+                            topic.with(|t| {
+                                mobile_bot_topic_menu_capabilities(
+                                    is_cloud_assistant,
+                                    t.is_home,
+                                    t.is_archived,
+                                )
+                                .can_delete_topic
+                            })
+                        },
                         move || {
                             let on_delete = on_delete.clone();
                             let delete_bot = delete_bot.clone();
@@ -3244,7 +3314,7 @@ pub fn bot_topics_sheet(
         })
     });
     let partitioned =
-        computed(move || resolved.with(|(_, topics)| partition_direct_topics(topics)));
+        computed(move || resolved.with(|(_, _, topics)| partition_direct_topics(topics)));
 
     let close_for_backdrop = on_close.clone();
     let close_for_header = on_close.clone();
@@ -3293,7 +3363,7 @@ pub fn bot_topics_sheet(
                             if let Some(err) = error.get() {
                                 err
                             } else {
-                                let name = resolved.with(|(name, _)| name.clone());
+                                let name = resolved.with(|(name, _, _)| name.clone());
                                 let active_count = partitioned.with(|(active, _)| active.len());
                                 if name.is_empty() {
                                     copy::fill(
@@ -3326,23 +3396,28 @@ pub fn bot_topics_sheet(
                             }
                         }),
                     )
-                    .child(
-                        action::tonal(
-                            copy::text("New topic", "新建旁聊", "新增旁聊"),
-                            move || {
-                                if let Some(bot_id) = open_bot_id.get_untracked() {
-                                    crate::motion::tick();
-                                    open_bot_id.set(None);
-                                    show_archived.set(false);
-                                    close_for_create();
-                                    on_create_topic(&bot_id, None);
-                                }
-                            },
-                        )
-                        .test_id("mobile-bot-topics-sheet-new")
-                        .h(px(theme::SEGMENT_HEIGHT))
-                        .disabled(move || busy.get()),
-                    ),
+                    .child(when(
+                        move || resolved.with(|(_, is_cloud, _)| !*is_cloud),
+                        move || {
+                            let close_for_create = close_for_create.clone();
+                            let on_create_topic = on_create_topic.clone();
+                            action::tonal(
+                                copy::text("New topic", "新建旁聊", "新增旁聊"),
+                                move || {
+                                    if let Some(bot_id) = open_bot_id.get_untracked() {
+                                        crate::motion::tick();
+                                        open_bot_id.set(None);
+                                        show_archived.set(false);
+                                        close_for_create();
+                                        on_create_topic(&bot_id, None);
+                                    }
+                                },
+                            )
+                            .test_id("mobile-bot-topics-sheet-new")
+                            .h(px(theme::SEGMENT_HEIGHT))
+                            .disabled(move || busy.get())
+                        },
+                    )),
             )
             .child(
                 scroll().flex_shrink(1.0).min_h(px(0.0)).child(
@@ -3356,8 +3431,10 @@ pub fn bot_topics_sheet(
                                 let on_archive_topic = on_archive_topic.clone();
                                 let on_delete_topic = on_delete_topic.clone();
                                 move |topic, _| {
+                                    let is_cloud = resolved.with_untracked(|(_, c, _)| *c);
                                     bot_topic_sheet_row(
                                         topic,
+                                        is_cloud,
                                         busy,
                                         select_and_close.clone(),
                                         on_request_rename.clone(),
@@ -3432,8 +3509,11 @@ pub fn bot_topics_sheet(
                                                 },
                                                 |topic| topic.session_id.clone(),
                                                 move |topic, _| {
+                                                    let is_cloud =
+                                                        resolved.with_untracked(|(_, c, _)| *c);
                                                     bot_topic_sheet_row(
                                                         topic,
+                                                        is_cloud,
                                                         busy,
                                                         select_and_close.clone(),
                                                         on_request_rename.clone(),
@@ -7696,7 +7776,13 @@ fn full_sidebar_bot_entry(
                         .items_center()
                         .gap(px(2.0))
                         .child(when(
-                            move || row.with(|r| r.topics_supported && r.active),
+                            move || {
+                                row.with(|r| {
+                                    r.topics_supported
+                                        && r.active
+                                        && r.bot_kind != BotSidebarBotKind::CloudAssistant
+                                })
+                            },
                             {
                                 let on_create_topic = on_create_topic.clone();
                                 let on_set_expanded = on_set_bot_topics_expanded.clone();
@@ -9363,6 +9449,7 @@ mod tests {
             bot_id: "bot-1".to_string(),
             bot_name: "Nova".to_string(),
             bot_description: String::new(),
+            is_cloud_assistant: false,
             expression_label: "Idle".to_string(),
             is_paused: false,
             authority_host_label: "mac-mini".to_string(),
@@ -10549,5 +10636,183 @@ mod tests {
         app.press("id:mobile-peer-direct-send").unwrap();
         app.wait_for("text:sent:peer_alice:bot_remote_1:帮我复查下路由")
             .unwrap();
+    }
+
+    #[test]
+    fn mobile_bot_topic_menu_capabilities_enforces_cloud_assistant_and_local_rules() {
+        // Cloud Assistant home topic: no create, rename, archive, or delete.
+        assert_eq!(
+            mobile_bot_topic_menu_capabilities(true, true, false),
+            MobileBotTopicMenuCapabilities {
+                can_create_topic: false,
+                can_rename_topic: false,
+                can_archive_or_restore: false,
+                can_delete_topic: false,
+            }
+        );
+        // Cloud Assistant active side topic: archive only.
+        assert_eq!(
+            mobile_bot_topic_menu_capabilities(true, false, false),
+            MobileBotTopicMenuCapabilities {
+                can_create_topic: false,
+                can_rename_topic: false,
+                can_archive_or_restore: true,
+                can_delete_topic: false,
+            }
+        );
+        // Cloud Assistant archived side topic: restore only (no delete / rename).
+        assert_eq!(
+            mobile_bot_topic_menu_capabilities(true, false, true),
+            MobileBotTopicMenuCapabilities {
+                can_create_topic: false,
+                can_rename_topic: false,
+                can_archive_or_restore: true,
+                can_delete_topic: false,
+            }
+        );
+        // Local Bot topics retain create, rename, archive/restore, and archived delete.
+        assert_eq!(
+            mobile_bot_topic_menu_capabilities(false, true, false),
+            MobileBotTopicMenuCapabilities {
+                can_create_topic: true,
+                can_rename_topic: false,
+                can_archive_or_restore: false,
+                can_delete_topic: false,
+            }
+        );
+        assert_eq!(
+            mobile_bot_topic_menu_capabilities(false, false, false),
+            MobileBotTopicMenuCapabilities {
+                can_create_topic: true,
+                can_rename_topic: true,
+                can_archive_or_restore: true,
+                can_delete_topic: false,
+            }
+        );
+        assert_eq!(
+            mobile_bot_topic_menu_capabilities(false, false, true),
+            MobileBotTopicMenuCapabilities {
+                can_create_topic: true,
+                can_rename_topic: true,
+                can_archive_or_restore: true,
+                can_delete_topic: true,
+            }
+        );
+    }
+
+    #[test]
+    fn mobile_cloud_assistant_topics_sheet_and_archived_banner_hide_unsupported_actions() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        #[component]
+        fn CloudTopicsHarness() -> impl IntoElement {
+            let mut home = sample_topic("home-1", "Muse", true, false, false);
+            home.bot_id = "cloud-1".to_owned();
+            let mut side_active = sample_topic("side-active", "Active Thread", false, false, false);
+            side_active.bot_id = "cloud-1".to_owned();
+            let mut side_archived =
+                sample_topic("side-archived", "Archived Thread", false, true, true);
+            side_archived.bot_id = "cloud-1".to_owned();
+
+            let mut cloud_bot = make_mobile_bot(
+                "cloud-1",
+                "Muse",
+                BotSidebarBotKind::CloudAssistant,
+                0,
+                0,
+                true,
+            );
+            cloud_bot.topics = vec![home.clone(), side_active.clone(), side_archived.clone()];
+
+            let mut banner_view = sample_banner();
+            banner_view.bot_id = "cloud-1".to_owned();
+            banner_view.bot_name = "Muse".to_owned();
+            banner_view.is_cloud_assistant = true;
+            banner_view.active_session_id = Some("side-archived".to_owned());
+            banner_view.active_topic_title = "Archived Thread".to_owned();
+            banner_view.active_topic_is_home = false;
+            banner_view.active_topic_is_archived = true;
+            banner_view.topics = vec![home, side_active, side_archived];
+
+            let open_bot_id = signal(Some("cloud-1".to_owned()));
+            let sidebar_bots = signal(vec![cloud_bot]);
+            let banner = signal(Some(banner_view));
+            let busy = signal(false);
+            let error = signal(None);
+
+            let noop_str: Rc<dyn Fn(&str)> = Rc::new(|_| {});
+            let noop_str_bool: BotPauseCallback = Rc::new(|_, _| {});
+            let noop_str_str: BotSelectTopicCallback = Rc::new(|_, _| {});
+            let noop_create: BotCreateTopicCallback = Rc::new(|_, _| {});
+            let noop_rename: BotRenameTopicCallback = Rc::new(|_, _, _| {});
+            let noop_archive: BotArchiveTopicCallback = Rc::new(|_, _, _| {});
+
+            let chat_host = BotChatBannerHost {
+                banner,
+                turn_activity: signal(None),
+                busy,
+                topics_error: error,
+                render_avatar: None,
+                on_start_fresh: noop_str.clone(),
+                on_toggle_pause: noop_str_bool,
+                on_open_activity: noop_str,
+                on_open_needs_you: Rc::new(|| {}),
+                on_accept_offer: noop_str_str.clone(),
+                on_select_topic: noop_str_str.clone(),
+                on_create_topic: noop_create.clone(),
+                on_rename_topic: noop_rename,
+                on_archive_topic: noop_archive.clone(),
+                on_delete_topic: noop_str_str.clone(),
+            };
+
+            view()
+                .size_full()
+                .flex_col()
+                .child(bot_chat_notices(chat_host))
+                .child(bot_topics_sheet(
+                    open_bot_id,
+                    sidebar_bots,
+                    banner,
+                    busy,
+                    error,
+                    noop_str_str.clone(),
+                    noop_create,
+                    Rc::new(|_, _, _| {}),
+                    noop_archive,
+                    noop_str_str,
+                    Rc::new(|| {}),
+                ))
+        }
+
+        let mut config = EngineConfig::new(Root::of::<CloudTopicsHarness>());
+        config.viewport = Size::new(px(390.0), px(844.0));
+        let mut app = Headless::start(config).unwrap();
+
+        // 1. Archived Cloud Assistant banner shows Restore and hides Delete.
+        app.wait_for("id:mobile-bot-archived-topic-notice").unwrap();
+        app.wait_for("id:mobile-bot-archived-topic-restore")
+            .unwrap();
+        assert!(!app.screen().shows("id:mobile-bot-archived-topic-delete"));
+
+        // 2. Topics sheet hides New topic & Rename for Cloud Assistant, while keeping Archive.
+        app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+        assert!(!app.screen().shows("id:mobile-bot-topics-sheet-new"));
+        app.wait_for("id:mobile-bot-topic-archive-side-active")
+            .unwrap();
+        assert!(!app.screen().shows("id:mobile-bot-topic-rename-side-active"));
+
+        // 3. Expanding Archived section shows Unarchive and hides Rename & Delete.
+        app.press("id:mobile-bot-topics-archived-toggle").unwrap();
+        app.wait_for("id:mobile-bot-topic-unarchive-side-archived")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .shows("id:mobile-bot-topic-rename-side-archived")
+        );
+        assert!(
+            !app.screen()
+                .shows("id:mobile-bot-topic-delete-side-archived")
+        );
     }
 }

@@ -3116,6 +3116,8 @@ struct MockMultiThreadState {
     conversations: Vec<CloudRemoteConversation>,
     messages: HashMap<String, Vec<CloudNormalizedMessage>>,
     working: HashMap<String, bool>,
+    approvals: HashMap<String, Vec<super::CloudPendingApproval>>,
+    read_delay_ms: u64,
     read_calls: Vec<String>,
     list_calls: usize,
     /// Optional `(remote_id, trigger_after_list_calls, next_title)` simulating
@@ -3248,6 +3250,10 @@ impl CloudAssistantConnector for MockMultiThreadConnector {
         remote_conversation_id: &str,
         _limit: usize,
     ) -> Result<CloudConversationRead, CloudConnectorError> {
+        let delay_ms = self.state.lock().unwrap().read_delay_ms;
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
         let mut st = self.state.lock().unwrap();
         st.read_calls.push(remote_conversation_id.to_string());
         let messages = st
@@ -3260,11 +3266,16 @@ impl CloudAssistantConnector for MockMultiThreadConnector {
             .get(remote_conversation_id)
             .copied()
             .unwrap_or(false);
+        let approvals = st
+            .approvals
+            .get(remote_conversation_id)
+            .cloned()
+            .unwrap_or_default();
         Ok(CloudConversationRead {
             title: None,
             messages,
             working: Some(working),
-            approvals: Vec::new(),
+            approvals,
         })
     }
 
@@ -4102,4 +4113,696 @@ async fn cloud_assistant_side_topic_archive_preserves_state_across_sync_and_prot
     }
 
     let _ = runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_list_and_open_never_create_orphan_cloud_mirror_sessions() {
+    use vibex_db::BotSessionRepository;
+
+    let (_dir, db_path, handle, _events, _wakes) = setup_test_service(None);
+    let connector = Arc::new(MockMultiThreadConnector::new(
+        "builtin:muse-race",
+        "Muse",
+        50,
+    ));
+    let base_ts = 1_760_000_000_000i64;
+    connector.set_conversations(vec![CloudRemoteConversation {
+        remote_conversation_id: CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID.to_string(),
+        title: "Main".to_string(),
+        updated_at_ms: Some(base_ts),
+    }]);
+    handle.register_connector(connector.clone());
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::parse("builtin:muse-race").unwrap(),
+            api_key: Some("sk-muse-race".to_string()),
+            display_name: Some("Muse".to_string()),
+            accent_color: None,
+            custom_silhouette: None,
+        })
+        .await
+        .unwrap();
+    connector.wait_for_initial_sync().await;
+
+    connector.set_conversations(vec![
+        CloudRemoteConversation {
+            remote_conversation_id: CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID.to_string(),
+            title: "Main".to_string(),
+            updated_at_ms: Some(base_ts),
+        },
+        CloudRemoteConversation {
+            remote_conversation_id: "thread_race".to_string(),
+            title: "Race Thread".to_string(),
+            updated_at_ms: Some(base_ts + 10_000),
+        },
+    ]);
+
+    let acc_id = connected.account.account_id.clone();
+    let (list_res, open_res_1, open_res_2) = tokio::join!(
+        handle.list_conversations(&acc_id),
+        handle.open_conversation(CloudAssistantOpenConversationRequest {
+            account_id: acc_id.clone(),
+            remote_conversation_id: Some("thread_race".to_string()),
+            session_id: None,
+            title: Some("Race Thread".to_string()),
+            preserve_archived: false,
+        }),
+        handle.open_conversation(CloudAssistantOpenConversationRequest {
+            account_id: acc_id.clone(),
+            remote_conversation_id: Some("thread_race".to_string()),
+            session_id: None,
+            title: Some("Race Thread".to_string()),
+            preserve_archived: false,
+        }),
+    );
+
+    let listed = list_res.unwrap();
+    let opened_1 = open_res_1.unwrap();
+    let opened_2 = open_res_2.unwrap();
+    let listed_sid = listed
+        .iter()
+        .find(|c| c.remote_conversation_id == "thread_race")
+        .and_then(|c| c.session_id.clone())
+        .expect("thread_race materialized");
+
+    assert_eq!(opened_1.session.id, listed_sid);
+    assert_eq!(opened_2.session.id, listed_sid);
+
+    let conn = open_database(&db_path).unwrap();
+    let mirror_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM bot_sessions WHERE bot_id = ?1 AND kind = 'cloud_mirror'",
+            rusqlite::params![connected.bot.id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        mirror_count, 2,
+        "concurrent list/open must never leave orphan cloud_mirror bot_sessions rows"
+    );
+    let summaries = BotSessionRepository::list_home_session_summaries_with_options(
+        &conn,
+        &connected.bot.id,
+        true,
+    )
+    .unwrap();
+    assert_eq!(summaries.len(), 2);
+}
+
+#[tokio::test]
+async fn turn_poller_releases_before_delayed_title_refresh_and_skips_primary_retries() {
+    let (_dir, _db_path, handle, _events, _wakes) = setup_test_service(None);
+    // Use 400ms turn_poll_ms so delayed title refresh sleeps 400ms + 800ms, giving plenty of
+    // deterministic headroom to observe poller release BEFORE the title refresh finishes.
+    let connector = Arc::new(MockMultiThreadConnector::new(
+        "builtin:muse-poller",
+        "Muse",
+        400,
+    ));
+    let base_ts = 1_760_000_000_000i64;
+    connector.set_conversations(vec![
+        CloudRemoteConversation {
+            remote_conversation_id: CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID.to_string(),
+            title: "Main".to_string(),
+            updated_at_ms: Some(base_ts),
+        },
+        CloudRemoteConversation {
+            remote_conversation_id: "thread_b2b".to_string(),
+            title: "thread_b2b".to_string(),
+            updated_at_ms: Some(base_ts + 1_000),
+        },
+    ]);
+    handle.register_connector(connector.clone());
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::parse("builtin:muse-poller").unwrap(),
+            api_key: Some("sk-muse-poller".to_string()),
+            display_name: Some("Muse".to_string()),
+            accent_color: None,
+            custom_silhouette: None,
+        })
+        .await
+        .unwrap();
+    connector.wait_for_initial_sync().await;
+    let listed = handle
+        .list_conversations(&connected.account.account_id)
+        .await
+        .unwrap();
+    let side_sid = listed
+        .iter()
+        .find(|c| c.remote_conversation_id == "thread_b2b")
+        .and_then(|c| c.session_id.clone())
+        .unwrap();
+    let primary_sid = connected.bot.home_session_id.clone().unwrap();
+
+    // 1. Side thread turn settles -> active_turn_pollers releases immediately while
+    // delayed title refresh runs independently, so a back-to-back turn attaches a new poller.
+    connector.set_messages(
+        "thread_b2b",
+        vec![CloudNormalizedMessage {
+            remote_message_id: "m_b2b_1".to_string(),
+            at_ms: Some(base_ts + 5_000),
+            kind: CloudNormalizedMessageKind::Assistant {
+                text: "First reply".to_string(),
+                attachments: Vec::new(),
+                streaming: false,
+                proactive: false,
+            },
+        }],
+        false,
+    );
+    handle
+        .send_direct_message(
+            &connected.bot.id,
+            Some(side_sid.clone()),
+            "First turn".to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    // Wait until turn 1 settles and delayed title refresh has started.
+    let mut poller_released_while_title_refresh_active = false;
+    for _ in 0..80 {
+        let poller_active =
+            handle.is_turn_poller_active(&connected.account.account_id, "thread_b2b");
+        let title_active =
+            handle.is_title_refresh_active(&connected.account.account_id, "thread_b2b");
+        if !poller_active && title_active {
+            poller_released_while_title_refresh_active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        poller_released_while_title_refresh_active,
+        "active_turn_pollers must be released BEFORE delayed post-turn title refresh sleeps"
+    );
+
+    // Back-to-back turn 2 immediately spawns a fresh fast turn poller even while title refresh runs.
+    connector.set_messages(
+        "thread_b2b",
+        vec![
+            CloudNormalizedMessage {
+                remote_message_id: "m_b2b_1".to_string(),
+                at_ms: Some(base_ts + 5_000),
+                kind: CloudNormalizedMessageKind::Assistant {
+                    text: "First reply".to_string(),
+                    attachments: Vec::new(),
+                    streaming: false,
+                    proactive: false,
+                },
+            },
+            CloudNormalizedMessage {
+                remote_message_id: "m_b2b_2".to_string(),
+                at_ms: Some(base_ts + 6_000),
+                kind: CloudNormalizedMessageKind::Assistant {
+                    text: "Second reply".to_string(),
+                    attachments: Vec::new(),
+                    streaming: true,
+                    proactive: false,
+                },
+            },
+        ],
+        true,
+    );
+    handle
+        .send_direct_message(
+            &connected.bot.id,
+            Some(side_sid),
+            "Second back-to-back turn".to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        handle.is_turn_poller_active(&connected.account.account_id, "thread_b2b"),
+        "back-to-back turn must immediately acquire a fast turn poller"
+    );
+
+    // 2. Primary conversation ("Main") must NEVER spawn delayed post-turn title-refresh retries.
+    connector.set_messages(
+        CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+        vec![CloudNormalizedMessage {
+            remote_message_id: "m_main_1".to_string(),
+            at_ms: Some(base_ts + 7_000),
+            kind: CloudNormalizedMessageKind::Assistant {
+                text: "Primary reply".to_string(),
+                attachments: Vec::new(),
+                streaming: false,
+                proactive: false,
+            },
+        }],
+        false,
+    );
+    handle
+        .send_direct_message(
+            &connected.bot.id,
+            Some(primary_sid),
+            "Hello primary".to_string(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    // Wait for primary turn poller to settle.
+    for _ in 0..80 {
+        if !handle.is_turn_poller_active(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !handle.is_title_refresh_active(
+            &connected.account.account_id,
+            CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID,
+        ),
+        "primary conversation must skip delayed placeholder title-refresh retries"
+    );
+}
+
+#[tokio::test]
+async fn title_backfill_preserves_historical_activity_timestamp_without_jumping_to_now() {
+    use vibex_db::BotSessionRepository;
+
+    let (_dir, db_path, handle, _events, _wakes) = setup_test_service(None);
+    let connector = Arc::new(MockMultiThreadConnector::new(
+        "builtin:muse-order",
+        "Muse",
+        50,
+    ));
+    let now = unix_timestamp_ms();
+    let old_ts = now - 72 * 60 * 60 * 1_000;
+    let recent_ts = now - 60_000;
+    connector.set_conversations(vec![
+        CloudRemoteConversation {
+            remote_conversation_id: CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID.to_string(),
+            title: "Main".to_string(),
+            updated_at_ms: Some(now - 30_000),
+        },
+        CloudRemoteConversation {
+            remote_conversation_id: "thread_old".to_string(),
+            title: "thread_old".to_string(),
+            updated_at_ms: Some(old_ts),
+        },
+        CloudRemoteConversation {
+            remote_conversation_id: "thread_recent".to_string(),
+            title: "Recent Active Work".to_string(),
+            updated_at_ms: Some(recent_ts),
+        },
+    ]);
+    handle.register_connector(connector.clone());
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::parse("builtin:muse-order").unwrap(),
+            api_key: Some("sk-muse-order".to_string()),
+            display_name: Some("Muse".to_string()),
+            accent_color: None,
+            custom_silhouette: None,
+        })
+        .await
+        .unwrap();
+    connector.wait_for_initial_sync().await;
+    let initial = handle
+        .list_conversations(&connected.account.account_id)
+        .await
+        .unwrap();
+    let old_sid = initial
+        .iter()
+        .find(|c| c.remote_conversation_id == "thread_old")
+        .and_then(|c| c.session_id.clone())
+        .unwrap();
+    let recent_sid = initial
+        .iter()
+        .find(|c| c.remote_conversation_id == "thread_recent")
+        .and_then(|c| c.session_id.clone())
+        .unwrap();
+
+    // Backfill remote title on the 3-day-old thread WITHOUT advancing its activity timestamp.
+    connector.set_conversations(vec![
+        CloudRemoteConversation {
+            remote_conversation_id: CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID.to_string(),
+            title: "Main".to_string(),
+            updated_at_ms: Some(now - 30_000),
+        },
+        CloudRemoteConversation {
+            remote_conversation_id: "thread_old".to_string(),
+            title: "Three Days Ago Design".to_string(),
+            updated_at_ms: Some(old_ts),
+        },
+        CloudRemoteConversation {
+            remote_conversation_id: "thread_recent".to_string(),
+            title: "Recent Active Work".to_string(),
+            updated_at_ms: Some(recent_ts),
+        },
+    ]);
+    handle
+        .list_conversations(&connected.account.account_id)
+        .await
+        .unwrap();
+
+    let conn = open_database(&db_path).unwrap();
+    let old_sess = SessionRepository::get(&conn, &old_sid).unwrap().unwrap();
+    assert_eq!(old_sess.title, "Three Days Ago Design");
+    assert_eq!(
+        old_sess.updated_at_ms, old_ts,
+        "title backfill must not force updated_at_ms = now on older threads"
+    );
+
+    let summaries = BotSessionRepository::list_home_session_summaries_with_options(
+        &conn,
+        &connected.bot.id,
+        true,
+    )
+    .unwrap();
+    let side_order: Vec<VibexSessionId> = summaries
+        .into_iter()
+        .filter(|s| !s.is_home)
+        .map(|s| s.session_id)
+        .collect();
+    assert_eq!(
+        side_order,
+        vec![recent_sid, old_sid],
+        "recent thread must stay ordered ahead of title-backfilled 3-day-old thread"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_sync_deduplicates_timeline_and_open_skips_fresh_or_archived_reads() {
+    let (_dir, db_path, handle, _events, _wakes) = setup_test_service(None);
+    let connector = Arc::new(MockMultiThreadConnector::new(
+        "builtin:muse-sync-dedup",
+        "Muse",
+        50,
+    ));
+    let base_ts = 1_760_000_000_000i64;
+    connector.set_conversations(vec![
+        CloudRemoteConversation {
+            remote_conversation_id: CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID.to_string(),
+            title: "Main".to_string(),
+            updated_at_ms: Some(base_ts),
+        },
+        CloudRemoteConversation {
+            remote_conversation_id: "thread_sync".to_string(),
+            title: "Sync Dedup Thread".to_string(),
+            updated_at_ms: Some(base_ts + 5_000),
+        },
+    ]);
+    handle.register_connector(connector.clone());
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::parse("builtin:muse-sync-dedup").unwrap(),
+            api_key: Some("sk-muse-sync".to_string()),
+            display_name: Some("Muse".to_string()),
+            accent_color: None,
+            custom_silhouette: None,
+        })
+        .await
+        .unwrap();
+    connector.wait_for_initial_sync().await;
+    let listed = handle
+        .list_conversations(&connected.account.account_id)
+        .await
+        .unwrap();
+    let sync_sid = listed
+        .iter()
+        .find(|c| c.remote_conversation_id == "thread_sync")
+        .and_then(|c| c.session_id.clone())
+        .unwrap();
+
+    // 1. Overlapping sync_conversation calls serialize per conversation -> zero duplicate bubbles.
+    connector.state.lock().unwrap().read_delay_ms = 40;
+    connector.set_messages(
+        "thread_sync",
+        vec![CloudNormalizedMessage {
+            remote_message_id: "m_race_1".to_string(),
+            at_ms: Some(base_ts + 10_000),
+            kind: CloudNormalizedMessageKind::Assistant {
+                text: "Unique assistant reply".to_string(),
+                attachments: Vec::new(),
+                streaming: false,
+                proactive: false,
+            },
+        }],
+        false,
+    );
+    let (r1, r2) = tokio::join!(
+        handle.sync_conversation_once(&connected.account.account_id, "thread_sync", false),
+        handle.sync_conversation_once(&connected.account.account_id, "thread_sync", false),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    connector.state.lock().unwrap().read_delay_ms = 0;
+
+    let items = {
+        let conn = open_database(&db_path).unwrap();
+        TimelineRepository::fetch_before(&conn, &sync_sid, None, 20)
+            .unwrap()
+            .items
+    };
+    let matching_replies = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                &item.payload,
+                TimelinePayload::AgentMessage(msg) if msg.text == "Unique assistant reply"
+            )
+        })
+        .count();
+    assert_eq!(
+        matching_replies, 1,
+        "serialized sync_conversation must append each remote message at most once"
+    );
+
+    // 2. Subsequent open_conversation while fresh skips redundant remote read.
+    let reads_before_fresh_open = connector
+        .read_calls()
+        .iter()
+        .filter(|id| id.as_str() == "thread_sync")
+        .count();
+    handle
+        .open_conversation(CloudAssistantOpenConversationRequest {
+            account_id: connected.account.account_id.clone(),
+            remote_conversation_id: None,
+            session_id: Some(sync_sid.clone()),
+            title: None,
+            preserve_archived: true,
+        })
+        .await
+        .unwrap();
+    let reads_after_fresh_open = connector
+        .read_calls()
+        .iter()
+        .filter(|id| id.as_str() == "thread_sync")
+        .count();
+    assert_eq!(
+        reads_after_fresh_open, reads_before_fresh_open,
+        "freshly polled already-imported conversation must skip redundant read on open"
+    );
+
+    // 3. Even when stale, viewing an already-imported archived topic read-only skips remote read.
+    {
+        let mut conn = open_database(&db_path).unwrap();
+        SessionRepository::archive(&conn, &sync_sid).unwrap();
+        CloudAssistantRepository::set_conversation_archived_by_session(&mut conn, &sync_sid, true)
+            .unwrap();
+        CloudAssistantRepository::update_conversation_sync_flags(
+            &mut conn,
+            &connected.account.account_id,
+            "thread_sync",
+            Some(true),
+            Some(false),
+            None,
+            None,
+            Some(unix_timestamp_ms() - 3_600_000),
+        )
+        .unwrap();
+    }
+    handle
+        .open_conversation(CloudAssistantOpenConversationRequest {
+            account_id: connected.account.account_id.clone(),
+            remote_conversation_id: None,
+            session_id: Some(sync_sid),
+            title: None,
+            preserve_archived: true,
+        })
+        .await
+        .unwrap();
+    let reads_after_archived_open = connector
+        .read_calls()
+        .iter()
+        .filter(|id| id.as_str() == "thread_sync")
+        .count();
+    assert_eq!(
+        reads_after_archived_open, reads_after_fresh_open,
+        "read-only open of already-imported archived conversation must skip remote read"
+    );
+}
+
+#[tokio::test]
+async fn archived_read_only_import_suppresses_side_effects_and_backfills_archive() {
+    let (_dir, db_path, handle, events, _wakes) = setup_test_service(None);
+    let connector = Arc::new(MockMultiThreadConnector::new(
+        "builtin:muse-arch-ro",
+        "Muse",
+        50,
+    ));
+    let base_ts = 1_760_000_000_000i64;
+    connector.set_conversations(vec![
+        CloudRemoteConversation {
+            remote_conversation_id: CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID.to_string(),
+            title: "Main".to_string(),
+            updated_at_ms: Some(base_ts),
+        },
+        CloudRemoteConversation {
+            remote_conversation_id: "thread_arch_ro".to_string(),
+            title: "Archived Read-Only Thread".to_string(),
+            updated_at_ms: Some(base_ts + 5_000),
+        },
+    ]);
+    handle.register_connector(connector.clone());
+
+    let connected = handle
+        .connect_account(CloudAssistantConnectRequest {
+            connector_id: CloudAssistantConnectorId::parse("builtin:muse-arch-ro").unwrap(),
+            api_key: Some("sk-muse-arch-ro".to_string()),
+            display_name: Some("Muse".to_string()),
+            accent_color: None,
+            custom_silhouette: None,
+        })
+        .await
+        .unwrap();
+    connector.wait_for_initial_sync().await;
+    let listed = handle
+        .list_conversations(&connected.account.account_id)
+        .await
+        .unwrap();
+    let arch_sid = listed
+        .iter()
+        .find(|c| c.remote_conversation_id == "thread_arch_ro")
+        .and_then(|c| c.session_id.clone())
+        .unwrap();
+
+    // Simulate partial archive state: `cloud_assistant_conversations.archived = 1` while
+    // `agent_sessions.archived_at_ms` is still NULL, and `initial_imported = 0`.
+    {
+        let mut conn = open_database(&db_path).unwrap();
+        CloudAssistantRepository::set_conversation_archived_by_session(&mut conn, &arch_sid, true)
+            .unwrap();
+    }
+
+    // Remote returns a proactive assistant message, a pending approval, AND `working: true`.
+    {
+        let mut st = connector.state.lock().unwrap();
+        st.messages.insert(
+            "thread_arch_ro".to_string(),
+            vec![CloudNormalizedMessage {
+                remote_message_id: "m_arch_proactive".to_string(),
+                at_ms: Some(base_ts + 8_000),
+                kind: CloudNormalizedMessageKind::Assistant {
+                    text: "Archived proactive ping".to_string(),
+                    attachments: Vec::new(),
+                    streaming: false,
+                    proactive: true,
+                },
+            }],
+        );
+        st.working.insert("thread_arch_ro".to_string(), true);
+        st.approvals.insert(
+            "thread_arch_ro".to_string(),
+            vec![super::CloudPendingApproval {
+                remote_ask_id: "ask_arch_1".to_string(),
+                remote_ask_kind: "confirm".to_string(),
+                title: "Confirm external action".to_string(),
+                detail: "Should not trigger NeedsYou for archived thread".to_string(),
+                options: vec![vibex_core::CloudAssistantApprovalOption {
+                    id: "allow".to_string(),
+                    label: Some("Allow".to_string()),
+                    kind: vibex_core::CloudAssistantApprovalOptionKind::AllowOnce,
+                }],
+                external_url: None,
+            }],
+        );
+    }
+
+    events.lock().unwrap().clear();
+    let opened = handle
+        .open_conversation(CloudAssistantOpenConversationRequest {
+            account_id: connected.account.account_id.clone(),
+            remote_conversation_id: None,
+            session_id: Some(arch_sid.clone()),
+            title: None,
+            preserve_archived: true,
+        })
+        .await
+        .unwrap();
+
+    // 1. `agent_sessions.archived_at_ms` & `state == Archived` were backfilled cleanly.
+    assert!(
+        opened.session.archived_at_ms.is_some(),
+        "open_conversation(preserve_archived: true) must backfill agent_sessions.archived_at_ms"
+    );
+    assert_eq!(opened.session.state, AgentSessionState::Archived);
+
+    // 2. History WAS lazily imported, while `asking_in_flight` remains false and no approvals persisted.
+    {
+        let conn = open_database(&db_path).unwrap();
+        let conv = CloudAssistantRepository::get_conversation(
+            &conn,
+            &connected.account.account_id,
+            "thread_arch_ro",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(conv.archived);
+        assert!(conv.initial_imported);
+        assert!(
+            !conv.asking_in_flight,
+            "archived read-only sync must not flip asking_in_flight = true"
+        );
+        let items = TimelineRepository::fetch_before(&conn, &arch_sid, None, 20)
+            .unwrap()
+            .items;
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::AgentMessage(msg) if msg.text == "Archived proactive ping"
+        )));
+        let pending_approvals = CloudAssistantRepository::list_pending_approval_tickets(
+            &conn,
+            Some(&connected.account.account_id),
+        )
+        .unwrap();
+        assert!(
+            pending_approvals.is_empty(),
+            "archived read-only sync must not reconcile/insert pending approvals"
+        );
+    }
+
+    // 3. Proactive notifications, approval updates, and NeedsYou updates were all suppressed.
+    let recorded = events.lock().unwrap();
+    assert!(
+        !recorded
+            .iter()
+            .any(|ev| matches!(ev, BotEvent::CloudAssistantProactiveMessage { .. })),
+        "archived read-only sync must suppress CloudAssistantProactiveMessage"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|ev| matches!(ev, BotEvent::CloudAssistantApprovalUpdated { .. })),
+        "archived read-only sync must suppress CloudAssistantApprovalUpdated"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|ev| matches!(ev, BotEvent::NeedsYouUpdated { .. })),
+        "archived read-only sync must suppress NeedsYouUpdated"
+    );
 }

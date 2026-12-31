@@ -72,6 +72,7 @@ const INCREMENTAL_SYNC_LIMIT: usize = 50;
 const IDLE_WATCH_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const IDLE_WATCH_MAX_CONVERSATIONS: usize = 6;
 const MIN_CONV_LIST_POLL_INTERVAL_MS: i64 = 60_000;
+const OPEN_CONVERSATION_FRESH_SYNC_WINDOW_MS: i64 = 10_000;
 const MIN_BACKOFF_MS: u64 = 10_000;
 const MAX_BACKOFF_MS: u64 = 300_000;
 const LONG_TURN_POLL_MS: u64 = 10_000;
@@ -328,6 +329,10 @@ pub struct CloudAssistantHandle {
     service: Arc<CloudAssistantService>,
 }
 
+type AsyncLock = Arc<tokio::sync::Mutex<()>>;
+type AccountMirrorLockMap = HashMap<CloudAssistantAccountId, AsyncLock>;
+type ConversationSyncLockMap = HashMap<(CloudAssistantAccountId, String), AsyncLock>;
+
 struct CloudAssistantService {
     home_dir: PathBuf,
     home_fs: BotHomeFs,
@@ -340,6 +345,9 @@ struct CloudAssistantService {
     backoff: Mutex<HashMap<CloudAssistantAccountId, AccountSyncBackoff>>,
     last_conv_list_at_ms: Mutex<HashMap<CloudAssistantAccountId, i64>>,
     active_turn_pollers: Mutex<HashSet<(CloudAssistantAccountId, String)>>,
+    active_title_refreshes: Mutex<HashSet<(CloudAssistantAccountId, String)>>,
+    account_mirror_locks: Mutex<AccountMirrorLockMap>,
+    conversation_sync_locks: Mutex<ConversationSyncLockMap>,
     #[cfg(test)]
     test_secrets: Mutex<HashMap<String, String>>,
     bg_started: AtomicBool,
@@ -370,6 +378,9 @@ impl CloudAssistantHandle {
                 backoff: Mutex::new(HashMap::new()),
                 last_conv_list_at_ms: Mutex::new(HashMap::new()),
                 active_turn_pollers: Mutex::new(HashSet::new()),
+                active_title_refreshes: Mutex::new(HashSet::new()),
+                account_mirror_locks: Mutex::new(HashMap::new()),
+                conversation_sync_locks: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 test_secrets: Mutex::new(HashMap::new()),
                 bg_started: AtomicBool::new(false),
@@ -681,6 +692,32 @@ impl CloudAssistantHandle {
     pub async fn poll_idle_tick_once(&self) -> VibexResult<usize> {
         self.service.poll_idle_tick().await
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_turn_poller_active(
+        &self,
+        account_id: &CloudAssistantAccountId,
+        remote_conversation_id: &str,
+    ) -> bool {
+        self.service
+            .active_turn_pollers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&(account_id.clone(), remote_conversation_id.to_string()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_title_refresh_active(
+        &self,
+        account_id: &CloudAssistantAccountId,
+        remote_conversation_id: &str,
+    ) -> bool {
+        self.service
+            .active_title_refreshes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&(account_id.clone(), remote_conversation_id.to_string()))
+    }
 }
 
 impl CloudAssistantService {
@@ -976,6 +1013,10 @@ impl CloudAssistantService {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .retain(|(acc, _)| !stop_set.contains(acc));
+            self.active_title_refreshes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(acc, _)| !stop_set.contains(acc));
             self.backoff
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -984,6 +1025,14 @@ impl CloudAssistantService {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .retain(|acc, _| !stop_set.contains(acc));
+            self.account_mirror_locks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|acc, _| !stop_set.contains(acc));
+            self.conversation_sync_locks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(acc, _), _| !stop_set.contains(acc));
         }
 
         let transitioned_accounts = changed_views.len();
@@ -1168,6 +1217,35 @@ impl CloudAssistantService {
         ))
     }
 
+    fn account_mirror_lock(
+        &self,
+        account_id: &CloudAssistantAccountId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .account_mirror_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .entry(account_id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn conversation_sync_lock(
+        &self,
+        account_id: &CloudAssistantAccountId,
+        remote_conversation_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .conversation_sync_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .entry((account_id.clone(), remote_conversation_id.to_string()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_cloud_mirror_session(
         &self,
@@ -1178,7 +1256,7 @@ impl CloudAssistantService {
         title: &str,
         is_primary: bool,
         remote_updated_at_ms: Option<i64>,
-    ) -> VibexResult<(AgentSession, CloudAssistantConversationRecord)> {
+    ) -> VibexResult<(AgentSession, CloudAssistantConversationRecord, bool)> {
         let now = unix_timestamp_ms();
         let activity_ts = remote_updated_at_ms.filter(|&ts| ts > 0).unwrap_or(now);
         let (project, workspace) = WorkspaceRepository::get(conn, &bot.home_workspace_id)?
@@ -1223,12 +1301,6 @@ impl CloudAssistantService {
             is_home: is_primary,
             created_at_ms: activity_ts,
         };
-        TimelineRepository::insert_session_with_bot_link_and_append_many(
-            conn,
-            &session,
-            Some(&bot_link),
-            &[],
-        )?;
         let conv = CloudAssistantConversationRecord {
             account_id: account_id.clone(),
             remote_conversation_id: remote_conversation_id.to_string(),
@@ -1245,8 +1317,7 @@ impl CloudAssistantService {
             created_at_ms: now,
             updated_at_ms: now,
         };
-        CloudAssistantRepository::upsert_conversation(conn, &conv)?;
-        Ok((session, conv))
+        CloudAssistantRepository::ensure_cloud_mirror_session(conn, &session, &bot_link, &conv)
     }
 
     fn persist_conversation_title_if_changed(
@@ -1256,6 +1327,7 @@ impl CloudAssistantService {
         conv: &mut CloudAssistantConversationRecord,
         session: &mut AgentSession,
         candidate_title: &str,
+        remote_updated_at_ms: Option<i64>,
     ) -> VibexResult<bool> {
         let effective_current = if !session.title.trim().is_empty() {
             session.title.as_str()
@@ -1290,7 +1362,6 @@ impl CloudAssistantService {
             }
         };
 
-        let now = unix_timestamp_ms();
         let mut changed = CloudAssistantRepository::update_conversation_metadata(
             conn,
             &conv.account_id,
@@ -1299,7 +1370,14 @@ impl CloudAssistantService {
             None,
             None,
         )?;
-        let min_updated = conv.last_used_at_ms.max(session.updated_at_ms).max(now);
+        let is_archived = conv.archived || session.archived_at_ms.is_some();
+        let mut min_updated = conv
+            .last_used_at_ms
+            .max(session.updated_at_ms)
+            .max(session.last_message_at_ms);
+        if !is_archived && let Some(remote_ts) = remote_updated_at_ms.filter(|&ts| ts > 0) {
+            min_updated = min_updated.max(remote_ts);
+        }
         if let Some(updated_session) = SessionRepository::sync_cloud_mirror_title(
             conn,
             &conv.session_id,
@@ -1313,7 +1391,7 @@ impl CloudAssistantService {
         Ok(changed)
     }
 
-    fn conversation_has_placeholder_title(
+    fn conversation_needs_title_refresh(
         &self,
         account_id: &CloudAssistantAccountId,
         remote_conversation_id: &str,
@@ -1332,11 +1410,18 @@ impl CloudAssistantService {
         else {
             return false;
         };
-        let session_title = SessionRepository::get(&conn, &conv.session_id)
+        // Primary conversations intentionally keep `"Main"` / `bot.name`, and archived
+        // conversations should not trigger background title-refresh retries.
+        if conv.is_primary || conv.archived {
+            return false;
+        }
+        let session = SessionRepository::get(&conn, &conv.session_id)
             .ok()
-            .flatten()
-            .map(|s| s.title)
-            .unwrap_or_default();
+            .flatten();
+        if session.as_ref().is_some_and(|s| s.archived_at_ms.is_some()) {
+            return false;
+        }
+        let session_title = session.map(|s| s.title).unwrap_or_default();
         let current = if !session_title.trim().is_empty() {
             session_title.as_str()
         } else {
@@ -1616,7 +1701,7 @@ impl CloudAssistantService {
                 return Err(err);
             }
 
-            let (primary_session, _conv) = self.create_cloud_mirror_session(
+            let (primary_session, _conv, _) = self.create_cloud_mirror_session(
                 &mut conn,
                 &bot,
                 &account_id,
@@ -1778,6 +1863,18 @@ impl CloudAssistantService {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|(acc, _)| acc != account_id);
+        self.active_title_refreshes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(acc, _)| acc != account_id);
+        self.account_mirror_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(account_id);
+        self.conversation_sync_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(acc, _), _| acc != account_id);
 
         let removed_sessions = {
             let mut conn = self.open()?;
@@ -1831,6 +1928,18 @@ impl CloudAssistantService {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .retain(|(acc, _)| acc != account_id);
+            self.active_title_refreshes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(acc, _)| acc != account_id);
+            self.account_mirror_locks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(account_id);
+            self.conversation_sync_locks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(acc, _), _| acc != account_id);
             let cache_dir = self
                 .home_dir
                 .join("cloud-assistants")
@@ -1949,7 +2058,9 @@ impl CloudAssistantService {
             None
         };
 
+        let mirror_lock = self.account_mirror_lock(account_id);
         let (out, updated_bot, announced_sessions) = {
+            let _mirror_guard = mirror_lock.lock().await;
             let mut conn = self.open()?;
             let mut bot = BotRepository::get(&conn, &account.bot_id)?.ok_or_else(|| {
                 VibexError::storage("bot_not_found", "Cloud Assistant Bot not found")
@@ -2015,6 +2126,7 @@ impl CloudAssistantService {
                             conv,
                             sess,
                             &remote.title,
+                            (!is_archived).then_some(remote.updated_at_ms).flatten(),
                         )? {
                             announced_sessions.push(sess.clone());
                             bot_changed = true;
@@ -2055,7 +2167,7 @@ impl CloudAssistantService {
                         } else {
                             remote.title.trim()
                         };
-                        let (sess, conv) = self.create_cloud_mirror_session(
+                        let (sess, conv, created) = self.create_cloud_mirror_session(
                             &mut conn,
                             &bot,
                             account_id,
@@ -2067,10 +2179,13 @@ impl CloudAssistantService {
                         if is_primary && bot.home_session_id.is_none() {
                             BotRepository::set_home_session(&conn, &bot.id, Some(&sess.id))?;
                             bot.home_session_id = Some(sess.id.clone());
+                            bot_changed = true;
                         }
-                        announced_sessions.push(sess.clone());
+                        if created {
+                            announced_sessions.push(sess.clone());
+                            bot_changed = true;
+                        }
                         local_by_id.insert(remote_id.to_string(), (conv, Some(sess)));
-                        bot_changed = true;
                     }
                 }
             }
@@ -2131,7 +2246,9 @@ impl CloudAssistantService {
         self: &Arc<Self>,
         request: CloudAssistantOpenConversationRequest,
     ) -> VibexResult<CloudAssistantOpenConversationResult> {
-        let (account, updated_bot, announced_session, remote_id) = {
+        let mirror_lock = self.account_mirror_lock(&request.account_id);
+        let (account, updated_bot, announced_session, remote_id, should_sync_remote) = {
+            let _mirror_guard = mirror_lock.lock().await;
             let mut conn = self.open()?;
             let account = CloudAssistantRepository::get_account(&conn, &request.account_id)?
                 .ok_or_else(|| {
@@ -2198,11 +2315,21 @@ impl CloudAssistantService {
                         }
                         session_changed = true;
                         bot_changed = true;
-                    } else if was_archived && !existing.archived {
-                        let _ = CloudAssistantRepository::set_conversation_archived_by_session(
-                            &mut conn, &sess.id, true,
-                        )?;
-                        existing.archived = true;
+                    } else if was_archived {
+                        if sess.archived_at_ms.is_none() {
+                            SessionRepository::archive(&conn, &sess.id)?;
+                            if let Some(archived_sess) = SessionRepository::get(&conn, &sess.id)? {
+                                sess = archived_sess;
+                            }
+                            session_changed = true;
+                            bot_changed = true;
+                        }
+                        if !existing.archived {
+                            let _ = CloudAssistantRepository::set_conversation_archived_by_session(
+                                &mut conn, &sess.id, true,
+                            )?;
+                            existing.archived = true;
+                        }
                     }
 
                     if let Some(req_title) = request.title.as_deref()
@@ -2212,6 +2339,7 @@ impl CloudAssistantService {
                             &mut existing,
                             &mut sess,
                             req_title,
+                            None,
                         )?
                     {
                         session_changed = true;
@@ -2231,9 +2359,7 @@ impl CloudAssistantService {
                         } else {
                             remote_id.as_str()
                         });
-                    session_changed = true;
-                    bot_changed = true;
-                    self.create_cloud_mirror_session(
+                    let (mut sess, mut conv, created) = self.create_cloud_mirror_session(
                         &mut conn,
                         &bot,
                         &account.account_id,
@@ -2241,7 +2367,19 @@ impl CloudAssistantService {
                         title,
                         is_primary,
                         None,
-                    )?
+                    )?;
+                    if created {
+                        session_changed = true;
+                        bot_changed = true;
+                    } else if let Some(req_title) = request.title.as_deref()
+                        && self.persist_conversation_title_if_changed(
+                            &mut conn, &bot, &mut conv, &mut sess, req_title, None,
+                        )?
+                    {
+                        session_changed = true;
+                        bot_changed = true;
+                    }
+                    (sess, conv)
                 }
             };
 
@@ -2287,18 +2425,35 @@ impl CloudAssistantService {
                     &conn,
                     &session.id,
                     &conv.title,
-                    conv.last_used_at_ms,
+                    conv.last_used_at_ms
+                        .max(session.updated_at_ms)
+                        .max(session.last_message_at_ms),
                 )?
             {
                 session = updated;
                 session_changed = true;
             }
 
+            let now = unix_timestamp_ms();
+            let is_archived = conv.archived || session.archived_at_ms.is_some();
+            let should_sync_remote = if !conv.initial_imported {
+                true
+            } else if is_archived && request.preserve_archived {
+                false
+            } else if conv.asking_in_flight || conv.active_handoff_id.is_some() {
+                true
+            } else {
+                conv.last_polled_at_ms.is_none_or(|ts| {
+                    now.saturating_sub(ts) >= OPEN_CONVERSATION_FRESH_SYNC_WINDOW_MS
+                })
+            };
+
             (
                 account,
                 bot_changed.then_some(bot),
                 session_changed.then_some(session),
                 remote_id,
+                should_sync_remote,
             )
         };
 
@@ -2308,9 +2463,11 @@ impl CloudAssistantService {
         if let Some(bot) = updated_bot {
             self.emit(BotEvent::BotUpdated { bot });
         }
-        let _ = self
-            .sync_conversation(&account.account_id, &remote_id, false)
-            .await;
+        if should_sync_remote {
+            let _ = self
+                .sync_conversation(&account.account_id, &remote_id, false)
+                .await;
+        }
 
         let (conv, session) = {
             let conn = self.open()?;
@@ -2518,7 +2675,7 @@ impl CloudAssistantService {
                     found
                 }
                 None => {
-                    let (_sess, created) = self.create_cloud_mirror_session(
+                    let (_sess, created, _) = self.create_cloud_mirror_session(
                         &mut conn,
                         &bot,
                         &account.account_id,
@@ -2701,9 +2858,86 @@ impl CloudAssistantService {
         };
         let svc = Arc::clone(self);
         rt.spawn(async move {
-            svc.turn_follow_loop(account_id, remote_conversation_id)
+            let settled_profile = svc
+                .turn_follow_loop(account_id.clone(), remote_conversation_id.clone())
                 .await;
+            // Release `active_turn_pollers` BEFORE spawning delayed post-turn title
+            // refresh so back-to-back user turns immediately attach a fresh fast poller.
             svc.active_turn_pollers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+            if let Some(profile) = settled_profile {
+                svc.spawn_delayed_title_refresh(account_id, remote_conversation_id, profile);
+            }
+        });
+    }
+
+    fn spawn_delayed_title_refresh(
+        self: &Arc<Self>,
+        account_id: CloudAssistantAccountId,
+        remote_conversation_id: String,
+        profile: CloudAssistantPollProfile,
+    ) {
+        if self.shutting_down.load(Ordering::Acquire)
+            || !self.conversation_needs_title_refresh(&account_id, &remote_conversation_id)
+        {
+            return;
+        }
+        let supports_list = self
+            .open()
+            .ok()
+            .and_then(|c| {
+                CloudAssistantRepository::get_account(&c, &account_id)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|acc| self.get_connector(&acc.connector_id).ok())
+            .is_some_and(|c| c.capabilities().list_conversations);
+        if !supports_list {
+            return;
+        }
+        let key = (account_id.clone(), remote_conversation_id.clone());
+        {
+            let mut active = self
+                .active_title_refreshes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !active.insert(key.clone()) {
+                return;
+            }
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.active_title_refreshes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
+            return;
+        };
+        let svc = Arc::clone(self);
+        rt.spawn(async move {
+            let follow_delays_ms = [
+                profile.turn_poll_ms.clamp(25, 3_000),
+                profile.turn_poll_ms.saturating_mul(2).clamp(50, 5_000),
+            ];
+            for delay_ms in follow_delays_ms {
+                if svc.shutting_down.load(Ordering::Acquire)
+                    || !svc.conversation_needs_title_refresh(&account_id, &remote_conversation_id)
+                {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    _ = svc.shutdown_notify.notified() => break,
+                }
+                if svc.shutting_down.load(Ordering::Acquire)
+                    || !svc.conversation_needs_title_refresh(&account_id, &remote_conversation_id)
+                {
+                    break;
+                }
+                let _ = svc.list_conversations(&account_id).await;
+            }
+            svc.active_title_refreshes
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&key);
@@ -2714,18 +2948,15 @@ impl CloudAssistantService {
         self: &Arc<Self>,
         account_id: CloudAssistantAccountId,
         remote_conversation_id: String,
-    ) {
+    ) -> Option<CloudAssistantPollProfile> {
         let profile = {
             let conn = match self.open() {
                 Ok(c) => c,
-                Err(_) => return,
+                Err(_) => return None,
             };
-            let Some(acc) = CloudAssistantRepository::get_account(&conn, &account_id)
+            let acc = CloudAssistantRepository::get_account(&conn, &account_id)
                 .ok()
-                .flatten()
-            else {
-                return;
-            };
+                .flatten()?;
             self.get_connector(&acc.connector_id)
                 .map(|c| c.poll_profile())
                 .unwrap_or_default()
@@ -2763,46 +2994,9 @@ impl CloudAssistantService {
             }
         }
         if settled {
-            // Remote services (e.g. Muse) often generate a meaningful thread title
-            // asynchronously shortly after a turn completes. When the conversation
-            // still carries a placeholder/default/ID title, schedule up to two
-            // short cancellable metadata refreshes so the top-left header & sidebar
-            // topic title update promptly without manual refresh.
-            let supports_list = {
-                let conn = self.open().ok();
-                conn.and_then(|c| {
-                    CloudAssistantRepository::get_account(&c, &account_id)
-                        .ok()
-                        .flatten()
-                })
-                .and_then(|acc| self.get_connector(&acc.connector_id).ok())
-                .is_some_and(|c| c.capabilities().list_conversations)
-            };
-            if supports_list {
-                let follow_delays_ms = [
-                    profile.turn_poll_ms.clamp(25, 3_000),
-                    profile.turn_poll_ms.saturating_mul(2).clamp(50, 5_000),
-                ];
-                for delay_ms in follow_delays_ms {
-                    if self.shutting_down.load(Ordering::Acquire)
-                        || !self.conversation_has_placeholder_title(
-                            &account_id,
-                            &remote_conversation_id,
-                        )
-                    {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
-                        _ = self.shutdown_notify.notified() => break,
-                    }
-                    if self.shutting_down.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let _ = self.list_conversations(&account_id).await;
-                }
-            }
-        } else if let Ok(conn) = self.open()
+            return Some(profile);
+        }
+        if let Ok(conn) = self.open()
             && let Ok(Some(acc)) = CloudAssistantRepository::get_account(&conn, &account_id)
             && let Ok(Some(conv)) = CloudAssistantRepository::get_conversation(
                 &conn,
@@ -2813,6 +3007,7 @@ impl CloudAssistantService {
             drop(conn);
             self.set_mirror_session_state(&acc.bot_id, &conv.session_id, AgentSessionState::Idle);
         }
+        None
     }
 
     async fn background_idle_loop(self: Arc<Self>) {
@@ -2953,7 +3148,9 @@ impl CloudAssistantService {
         remote_conversation_id: &str,
         during_turn: bool,
     ) -> VibexResult<bool> {
-        let (account, conv) = {
+        let conv_lock = self.conversation_sync_lock(account_id, remote_conversation_id);
+        let sync_guard = conv_lock.lock().await;
+        let (account, conv, is_archived) = {
             let conn = self.open()?;
             let account =
                 CloudAssistantRepository::get_account(&conn, account_id)?.ok_or_else(|| {
@@ -2973,7 +3170,10 @@ impl CloudAssistantService {
                     "Cloud Assistant conversation not found",
                 )
             })?;
-            (account, conv)
+            let sess_archived = SessionRepository::get(&conn, &conv.session_id)?
+                .is_some_and(|s| s.archived_at_ms.is_some());
+            let is_archived = conv.archived || sess_archived;
+            (account, conv, is_archived)
         };
         let connector = self.get_connector(&account.connector_id)?;
         let summary = connector.summary();
@@ -3060,6 +3260,7 @@ impl CloudAssistantService {
                     &mut conv_for_title,
                     &mut sess,
                     read_title,
+                    None,
                 )
                 .unwrap_or(false)
             {
@@ -3189,7 +3390,8 @@ impl CloudAssistantService {
                             }
                             continue;
                         }
-                        let is_proactive = was_imported
+                        let is_proactive = !is_archived
+                            && was_imported
                             && !during_turn
                             && !conv.asking_in_flight
                             && conv.active_handoff_id.is_none()
@@ -3441,14 +3643,18 @@ impl CloudAssistantService {
             self.emit(BotEvent::BotUpdated { bot });
         }
 
-        // Reconcile pending cloud approvals with remote state.
-        let (approval_events, has_pending_approvals) = self.reconcile_approvals(
-            &account,
-            remote_conversation_id,
-            conv.active_handoff_id.as_deref(),
-            &read.approvals,
-            now,
-        )?;
+        // Reconcile pending cloud approvals with remote state (suppressed for archived read-only views).
+        let (approval_events, has_pending_approvals) = if is_archived {
+            (Vec::new(), false)
+        } else {
+            self.reconcile_approvals(
+                &account,
+                remote_conversation_id,
+                conv.active_handoff_id.as_deref(),
+                &read.approvals,
+                now,
+            )?
+        };
         for ticket in &approval_events {
             self.emit(BotEvent::CloudAssistantApprovalUpdated {
                 ticket: Box::new(ticket.clone()),
@@ -3459,14 +3665,16 @@ impl CloudAssistantService {
         }
 
         // Emit proactive message notifications (IM channel & inbox).
-        for preview in proactive_notifications {
-            let truncated = truncate_utf8_bytes(&preview, 240);
-            self.emit(BotEvent::CloudAssistantProactiveMessage {
-                account_id: account.account_id.clone(),
-                bot_id: account.bot_id.clone(),
-                session_id: conv.session_id.clone(),
-                preview: truncated,
-            });
+        if !is_archived {
+            for preview in proactive_notifications {
+                let truncated = truncate_utf8_bytes(&preview, 240);
+                self.emit(BotEvent::CloudAssistantProactiveMessage {
+                    account_id: account.account_id.clone(),
+                    bot_id: account.bot_id.clone(),
+                    session_id: conv.session_id.clone(),
+                    preview: truncated,
+                });
+            }
         }
 
         // Load active handoff context (if any) and extract assistant/error outputs
@@ -3533,12 +3741,17 @@ impl CloudAssistantService {
             };
 
         // Determine whether the remote turn is still working or settled.
-        let still_working = match read.working {
-            Some(true) => true,
-            Some(false) | None => {
-                has_pending_approvals
-                    || handoff_has_streaming_reply
-                    || handoff_waiting_for_first_output
+        // Archived read-only imports never flip `asking_in_flight = true`.
+        let still_working = if is_archived {
+            false
+        } else {
+            match read.working {
+                Some(true) => true,
+                Some(false) | None => {
+                    has_pending_approvals
+                        || handoff_has_streaming_reply
+                        || handoff_waiting_for_first_output
+                }
             }
         };
 
@@ -3565,11 +3778,13 @@ impl CloudAssistantService {
             },
         );
         self.mark_account_ready_at(account_id, now);
+        drop(sync_guard);
 
         // When a Cloud Assistant turn just settled, run a lightweight remote
         // conversation metadata refresh so auto-generated or updated remote titles
         // propagate promptly to both the chat header and left sidebar topic row.
-        if (was_in_flight || during_turn)
+        if !is_archived
+            && (was_in_flight || during_turn)
             && !still_working
             && connector.capabilities().list_conversations
         {
@@ -4311,7 +4526,7 @@ impl CloudAssistantService {
                             None => {
                                 let is_primary =
                                     resolved_remote_id == CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID;
-                                let (_sess, created) = self.create_cloud_mirror_session(
+                                let (_sess, created, _) = self.create_cloud_mirror_session(
                                     &mut conn,
                                     &target_bot,
                                     &account.account_id,
@@ -4465,7 +4680,7 @@ impl CloudAssistantService {
                 Some(existing) => existing,
                 None => {
                     let is_primary = remote_id == CLOUD_ASSISTANT_PRIMARY_CONVERSATION_ID;
-                    let (_sess, created) = self.create_cloud_mirror_session(
+                    let (_sess, created, _) = self.create_cloud_mirror_session(
                         &mut conn,
                         &target_bot,
                         &account.account_id,
@@ -5234,6 +5449,10 @@ impl CloudAssistantService {
             }
             CloudConnectorError::DisabledByAdvisory(msg) => {
                 self.active_turn_pollers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .retain(|(acc, _)| acc != &account.account_id);
+                self.active_title_refreshes
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .retain(|(acc, _)| acc != &account.account_id);
