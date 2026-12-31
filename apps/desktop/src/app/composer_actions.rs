@@ -4856,6 +4856,7 @@ impl VibexWorkbench {
                         this.new_session_project_search
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         this.refresh_workspace_contexts(cx);
+                        this.notify_forge_hub_workspaces_changed(cx);
                     }
                     Ok(Ok(None)) => {}
                     Ok(Err(error)) => {

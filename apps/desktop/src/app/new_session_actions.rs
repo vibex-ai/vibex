@@ -1159,7 +1159,11 @@ impl VibexWorkbench {
                 match created {
                     Ok((session, workspaces)) => {
                         if let Some(workspaces) = workspaces {
+                            let workspaces_changed = this.workspaces != workspaces;
                             this.workspaces = workspaces;
+                            if workspaces_changed {
+                                this.notify_forge_hub_workspaces_changed(cx);
+                            }
                         }
                         let session_id = session.id.clone();
                         this.home_arena.update(cx, |arena, cx| arena.close(cx));
@@ -1645,6 +1649,7 @@ impl VibexWorkbench {
                             this.activate_workspace(workspace, cx);
                             this.reconcile_sidebar_state();
                             this.refresh_workspace_contexts(cx);
+                            this.notify_forge_hub_workspaces_changed(cx);
                             cx.notify();
                         });
                     }
@@ -1658,7 +1663,11 @@ impl VibexWorkbench {
                                 return None;
                             }
                             if let Some(workspaces) = workspaces {
+                                let workspaces_changed = this.workspaces != workspaces;
                                 this.workspaces = workspaces;
+                                if workspaces_changed {
+                                    this.notify_forge_hub_workspaces_changed(cx);
+                                }
                             }
                             if plugin_authoring_submitted {
                                 this.management_view.update(cx, |management, cx| {
@@ -5587,18 +5596,21 @@ impl VibexWorkbench {
                             this.optimistic_session_deletion_reconciliation_pending = true;
                             this.load_agent_overview(cx);
                             this.refresh_workspace_contexts(cx);
+                            this.notify_forge_hub_workspaces_changed(cx);
                         }
                         Ok(Err(error)) => {
                             this.agent_error = Some(format!("{}: {}", error.code, error.message));
                             this.optimistic_session_deletion_reconciliation_pending = true;
                             this.load_agent_overview(cx);
                             this.refresh_workspace_contexts(cx);
+                            this.notify_forge_hub_workspaces_changed(cx);
                         }
                         Err(error) => {
                             this.agent_error = Some(format!("worktree deletion failed: {error}"));
                             this.optimistic_session_deletion_reconciliation_pending = true;
                             this.load_agent_overview(cx);
                             this.refresh_workspace_contexts(cx);
+                            this.notify_forge_hub_workspaces_changed(cx);
                         }
                     }
                     cx.notify();
@@ -5680,6 +5692,7 @@ impl VibexWorkbench {
                         this.optimistic_session_deletion_reconciliation_pending = true;
                         this.load_agent_overview(cx);
                         this.refresh_workspace_contexts(cx);
+                        this.notify_forge_hub_workspaces_changed(cx);
                     }
                     match outcome {
                         Ok(Ok(())) => {}

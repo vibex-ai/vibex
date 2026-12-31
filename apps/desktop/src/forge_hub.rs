@@ -289,6 +289,16 @@ struct ForgeNshHostState {
     revision: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingFallbackTarget {
+    Pr {
+        focus_pr_number: Option<u64>,
+        open_create_pr: bool,
+    },
+    Issue(u64),
+    CiRun(u64),
+}
+
 pub(crate) struct ForgeHubView {
     focus_handle: FocusHandle,
     backend: Arc<BackendFacade>,
@@ -297,6 +307,8 @@ pub(crate) struct ForgeHubView {
     /// Maps every eligible workspace ID (including worktree workspaces) to its
     /// project's canonical entry ID in `available_workspaces`.
     workspace_canonical_map: HashMap<WorkspaceId, WorkspaceId>,
+    pending_workspace_fallback: bool,
+    pending_fallback_target: Option<PendingFallbackTarget>,
     all_projects_scope: bool,
     readiness: Option<ForgeReadiness>,
     capabilities: ForgeCapabilities,
@@ -454,6 +466,8 @@ impl ForgeHubView {
             workspace_id: None,
             available_workspaces: PtrEqArc::default(),
             workspace_canonical_map: HashMap::new(),
+            pending_workspace_fallback: false,
+            pending_fallback_target: None,
             all_projects_scope: false,
             readiness: None,
             capabilities: ForgeCapabilities::github(),
@@ -701,6 +715,7 @@ impl ForgeHubView {
         self.create_mode = CreateComposerMode::None;
         self.pending_merge = None;
         self.pending_fork_preview = None;
+        self.pending_fallback_target = None;
         cx.notify();
     }
 
@@ -710,6 +725,8 @@ impl ForgeHubView {
         self.clear_displayed_workspace_data();
         self.available_workspaces.clear_cow();
         self.workspace_canonical_map.clear();
+        self.pending_workspace_fallback = false;
+        self.pending_fallback_target = None;
         self.loading = self.workspace_id.is_some() && self.active_tab != RepoHubTab::Branches;
         self.refreshing = false;
         self.detail_loading = false;
@@ -724,11 +741,43 @@ impl ForgeHubView {
         self.refresh_available_workspaces(true, cx);
     }
 
+    fn apply_fallback_workspace_activation(
+        &mut self,
+        workspace_id: WorkspaceId,
+        target: Option<PendingFallbackTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            Some(PendingFallbackTarget::Issue(issue_number)) => {
+                self.activate_issue_inner(Some(workspace_id), issue_number, false, cx);
+            }
+            Some(PendingFallbackTarget::CiRun(run_id)) => {
+                self.activate_ci_run_inner(Some(workspace_id), run_id, false, cx);
+            }
+            Some(PendingFallbackTarget::Pr {
+                focus_pr_number,
+                open_create_pr,
+            }) => {
+                self.activate_inner(
+                    Some(workspace_id),
+                    focus_pr_number,
+                    open_create_pr,
+                    false,
+                    cx,
+                );
+            }
+            None => {
+                self.activate_inner(Some(workspace_id), None, false, false, cx);
+            }
+        }
+    }
+
     pub(crate) fn refresh_available_workspaces(
         &mut self,
         auto_select_fallback: bool,
         cx: &mut Context<Self>,
     ) {
+        self.pending_workspace_fallback |= auto_select_fallback;
         self.workspaces_seq = self.workspaces_seq.saturating_add(1);
         let seq = self.workspaces_seq;
         let backend = self.backend.clone();
@@ -743,9 +792,11 @@ impl ForgeHubView {
                 if view.workspaces_seq != seq {
                     return;
                 }
+                let should_fallback = std::mem::take(&mut view.pending_workspace_fallback);
                 let Ok(Ok(summaries)) = outcome else {
-                    if auto_select_fallback && let Some(ws) = view.workspace_id.clone() {
-                        view.activate(Some(ws), None, false, cx);
+                    if should_fallback && let Some(ws) = view.workspace_id.clone() {
+                        let target = view.pending_fallback_target.take();
+                        view.apply_fallback_workspace_activation(ws, target, cx);
                     }
                     return;
                 };
@@ -757,32 +808,55 @@ impl ForgeHubView {
                     &view.workspace_meta_cache,
                 );
 
-                view.available_workspaces = PtrEqArc::new(options);
-                view.workspace_canonical_map = canonical_map;
+                let options_changed = *view.available_workspaces != options;
+                let canonical_changed = view.workspace_canonical_map != canonical_map;
+                if options_changed {
+                    view.available_workspaces = PtrEqArc::new(options);
+                }
+                if canonical_changed {
+                    view.workspace_canonical_map = canonical_map;
+                }
 
-                if auto_select_fallback {
+                let active_workspace_invalidated =
+                    view.workspace_id.as_ref().is_some_and(|ws_id| {
+                        !view.workspace_canonical_map.contains_key(ws_id)
+                            && !view
+                                .available_workspaces
+                                .iter()
+                                .any(|opt| &opt.workspace_id == ws_id)
+                    });
+
+                if should_fallback || active_workspace_invalidated {
+                    let target = view.pending_fallback_target.take();
                     match resolve_fallback_workspace_selection(
                         view.workspace_id.as_ref(),
                         &view.available_workspaces,
                         &view.workspace_canonical_map,
                     ) {
                         FallbackWorkspaceDecision::KeepCurrent(ws) => {
-                            view.activate(Some(ws), None, false, cx);
+                            view.apply_fallback_workspace_activation(ws, target, cx);
                         }
                         FallbackWorkspaceDecision::SelectFallback(fallback) => {
                             // Adopt a valid anchor workspace without overwriting the user's
                             // persisted selection or dropping an explicit All Projects scope.
-                            view.activate(Some(fallback), None, false, cx);
+                            view.apply_fallback_workspace_activation(fallback, target, cx);
                         }
                         FallbackWorkspaceDecision::Clear => {
                             view.workspace_id = None;
                             view.clear_displayed_workspace_data();
+                            view.clear_workspace_selections();
                             view.loading = false;
                             view.refreshing = false;
                         }
                     }
                 }
-                cx.notify();
+                if options_changed
+                    || canonical_changed
+                    || should_fallback
+                    || active_workspace_invalidated
+                {
+                    cx.notify();
+                }
             });
         }));
     }
@@ -793,6 +867,8 @@ impl ForgeHubView {
         self.clear_displayed_workspace_data();
         self.available_workspaces.clear_cow();
         self.workspace_canonical_map.clear();
+        self.pending_workspace_fallback = false;
+        self.pending_fallback_target = None;
         self.workspaces_seq = self.workspaces_seq.saturating_add(1);
         self.git_seq = self.git_seq.saturating_add(1);
         self.commit_detail_seq = self.commit_detail_seq.saturating_add(1);
@@ -1230,6 +1306,17 @@ impl ForgeHubView {
         open_create_pr: bool,
         cx: &mut Context<Self>,
     ) {
+        self.activate_inner(workspace_id, focus_pr_number, open_create_pr, true, cx);
+    }
+
+    fn activate_inner(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        focus_pr_number: Option<u64>,
+        open_create_pr: bool,
+        refresh_workspaces: bool,
+        cx: &mut Context<Self>,
+    ) {
         let workspace_changed = self.workspace_id != workspace_id;
         self.workspace_id = workspace_id.clone();
         self.error_message = None;
@@ -1284,14 +1371,16 @@ impl ForgeHubView {
             self.active_tab = self.default_tab;
         }
 
-        let unknown_workspace = workspace_id.as_ref().is_some_and(|ws_id| {
-            !self.workspace_canonical_map.contains_key(ws_id)
-                && !self
-                    .available_workspaces
-                    .iter()
-                    .any(|opt| &opt.workspace_id == ws_id)
-        });
-        if self.available_workspaces.is_empty() || workspace_id.is_none() || unknown_workspace {
+        if workspace_id.is_none() && (focus_pr_number.is_some() || open_create_pr) {
+            self.pending_fallback_target = Some(PendingFallbackTarget::Pr {
+                focus_pr_number,
+                open_create_pr,
+            });
+        } else {
+            self.pending_fallback_target = None;
+        }
+
+        if refresh_workspaces {
             self.refresh_available_workspaces(workspace_id.is_none(), cx);
         }
 
@@ -1338,6 +1427,16 @@ impl ForgeHubView {
         issue_number: u64,
         cx: &mut Context<Self>,
     ) {
+        self.activate_issue_inner(workspace_id, issue_number, true, cx);
+    }
+
+    fn activate_issue_inner(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        issue_number: u64,
+        refresh_workspaces: bool,
+        cx: &mut Context<Self>,
+    ) {
         let workspace_changed = self.workspace_id != workspace_id;
         self.workspace_id = workspace_id.clone();
         if workspace_changed {
@@ -1358,6 +1457,12 @@ impl ForgeHubView {
         self.active_tab = RepoHubTab::Issues;
         self.state_filter = normalize_state_filter_for_tab(RepoHubTab::Issues, &self.state_filter);
         self.selected_issue_number = Some(issue_number);
+        self.pending_fallback_target = workspace_id
+            .is_none()
+            .then_some(PendingFallbackTarget::Issue(issue_number));
+        if refresh_workspaces {
+            self.refresh_available_workspaces(workspace_id.is_none(), cx);
+        }
         self.load_active_tab(None, false, cx);
         self.select_issue_inner(issue_number, false, cx);
         self.emit_persisted_state(cx);
@@ -1367,6 +1472,16 @@ impl ForgeHubView {
         &mut self,
         workspace_id: Option<WorkspaceId>,
         run_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_ci_run_inner(workspace_id, run_id, true, cx);
+    }
+
+    fn activate_ci_run_inner(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        run_id: u64,
+        refresh_workspaces: bool,
         cx: &mut Context<Self>,
     ) {
         let workspace_changed = self.workspace_id != workspace_id;
@@ -1388,6 +1503,12 @@ impl ForgeHubView {
         self.tab_explicitly_chosen = true;
         self.active_tab = RepoHubTab::CiRuns;
         self.selected_ci_run_id = Some(run_id);
+        self.pending_fallback_target = workspace_id
+            .is_none()
+            .then_some(PendingFallbackTarget::CiRun(run_id));
+        if refresh_workspaces {
+            self.refresh_available_workspaces(workspace_id.is_none(), cx);
+        }
         self.load_active_tab(None, false, cx);
         self.load_failed_ci_log(run_id, None, false, cx);
         self.emit_persisted_state(cx);
@@ -2587,7 +2708,10 @@ impl ForgeHubView {
                 self.dispatch_board_issue_to_bot(issue_number, cx);
             }
 
-            ForgeHubCommand::RefreshLocalGit => self.load_local_git_state(false, cx),
+            ForgeHubCommand::RefreshLocalGit => {
+                self.refresh_available_workspaces(false, cx);
+                self.load_local_git_state(false, cx);
+            }
             ForgeHubCommand::SelectGitHistoryScope {
                 all_branches,
                 ref_name,
@@ -2662,7 +2786,10 @@ impl ForgeHubView {
             ForgeHubCommand::SetRepoStewardEnabled(enabled) => {
                 self.set_repo_steward_enabled(enabled, cx);
             }
-            ForgeHubCommand::RefreshSteward => self.load_steward_state(true, cx),
+            ForgeHubCommand::RefreshSteward => {
+                self.refresh_available_workspaces(false, cx);
+                self.load_steward_state(true, cx);
+            }
             ForgeHubCommand::OpenGitHubAppModal => {
                 self.github_app_modal_open = true;
                 self.github_app_error = None;
@@ -8630,6 +8757,481 @@ mod tests {
             assert_eq!(snap.selected_issue_number, None);
             assert_eq!(snap.active_tab, None);
             assert_eq!(snap.state_filter, "open");
+        });
+    }
+
+    struct FakeForgeWorkspaceBackend {
+        workspaces: Arc<std::sync::Mutex<Vec<WorkspaceSummary>>>,
+    }
+
+    impl vibex_backend::WorkspaceBackend for FakeForgeWorkspaceBackend {
+        fn list_workspaces(&self) -> vibex_backend::BackendFuture<'_, Vec<WorkspaceSummary>> {
+            let list = self.workspaces.lock().unwrap().clone();
+            Box::pin(async move { Ok(list) })
+        }
+
+        fn open_workspace(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::OpenWorkspaceRequest>,
+        ) -> vibex_backend::BackendFuture<'_, WorkspaceSummary> {
+            Box::pin(async { Err(vibex_backend::BackendError::unsupported("unused", "unused")) })
+        }
+
+        fn get_workspace(
+            &self,
+            workspace_id: WorkspaceId,
+        ) -> vibex_backend::BackendFuture<'_, WorkspaceSummary> {
+            let found = self
+                .workspaces
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|summary| summary.workspace.id == workspace_id)
+                .cloned();
+            Box::pin(async move {
+                found.ok_or_else(|| {
+                    vibex_backend::BackendError::failed("not_found", "workspace not found")
+                })
+            })
+        }
+
+        fn delete_workspace(
+            &self,
+            _request: vibex_backend::MutationRequest<WorkspaceId>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_project(
+            &self,
+            _request: vibex_backend::MutationRequest<vibex_core::ProjectId>,
+        ) -> vibex_backend::BackendFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn forge_hub_test_facade(
+        workspaces: Arc<std::sync::Mutex<Vec<WorkspaceSummary>>>,
+    ) -> Arc<BackendFacade> {
+        let disconnected = Arc::new(DisconnectedBackend);
+        let workspace: Arc<dyn vibex_backend::WorkspaceBackend> =
+            Arc::new(FakeForgeWorkspaceBackend { workspaces });
+        Arc::new(BackendFacade::new(
+            vibex_backend::BackendCapabilitySnapshot::disconnected_v1(),
+            disconnected.clone(),
+            workspace,
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected,
+        ))
+    }
+
+    #[gpui::test]
+    fn activate_and_tab_refreshes_update_available_workspaces_when_new_projects_are_added(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_tokio::init);
+        cx.update(gpui_component::init);
+        cx.executor().allow_parking();
+
+        let ws_alpha = WorkspaceId::parse("workspace_alpha_main").expect("valid workspace id");
+        let ws_beta = WorkspaceId::parse("workspace_beta_main").expect("valid workspace id");
+        let ws_gamma = WorkspaceId::parse("workspace_gamma_main").expect("valid workspace id");
+        let ws_delta = WorkspaceId::parse("workspace_delta_main").expect("valid workspace id");
+
+        let backend_workspaces =
+            Arc::new(std::sync::Mutex::new(vec![make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_main",
+                "/code/alpha",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            )]));
+        let facade = forge_hub_test_facade(backend_workspaces.clone());
+
+        let (hub, cx) = cx.add_window_view(|window, cx| {
+            let mut view = ForgeHubView::new(window, cx);
+            view.restore_persisted_state(
+                RepoHubTab::ChangeRequests,
+                Some(ws_alpha.clone()),
+                RepoHubUiState {
+                    active_tab: Some(RepoHubActiveTab::Branches),
+                    selected_pr_number: Some(42),
+                    ..RepoHubUiState::default()
+                },
+                true,
+                cx,
+            );
+            view.set_backend(facade, cx);
+            view
+        });
+
+        let wait_for_workspaces = |hub: &Entity<ForgeHubView>,
+                                   cx: &mut gpui::VisualTestContext,
+                                   expected_len: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                cx.run_until_parked();
+                if hub.read_with(cx, |view, _| {
+                    view.available_workspaces.len() == expected_len
+                }) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let actual = hub.read_with(cx, |view, _| view.available_workspaces.len());
+            panic!(
+                "timed out waiting for available_workspaces.len() == {expected_len}, got {actual}"
+            );
+        };
+
+        // Initial load populates alpha.
+        wait_for_workspaces(&hub, cx, 1);
+
+        // 1. Add beta outside Repo Hub and switch back via `activate` on the already-known
+        //    workspace: must refresh `available_workspaces` without clobbering active workspace,
+        //    tab, or selection.
+        backend_workspaces
+            .lock()
+            .unwrap()
+            .push(make_test_workspace_summary(
+                "project_beta",
+                "beta",
+                "/code/beta",
+                "workspace_beta_main",
+                "/code/beta",
+                WorkspaceMode::CurrentCheckout,
+                2_000,
+                Some("main"),
+            ));
+        hub.update(cx, |view, cx| {
+            view.activate(Some(ws_alpha.clone()), None, false, cx);
+        });
+        wait_for_workspaces(&hub, cx, 2);
+        hub.read_with(cx, |view, _| {
+            assert_eq!(view.current_workspace_id(), Some(ws_alpha.clone()));
+            assert_eq!(view.active_tab, RepoHubTab::Branches);
+            assert_eq!(view.selected_pr_number, Some(42));
+            assert!(
+                view.available_workspaces
+                    .iter()
+                    .any(|opt| opt.workspace_id == ws_beta)
+            );
+        });
+
+        // 2. Add gamma and click Branches tab refresh (`RefreshLocalGit`).
+        backend_workspaces
+            .lock()
+            .unwrap()
+            .push(make_test_workspace_summary(
+                "project_gamma",
+                "gamma",
+                "/code/gamma",
+                "workspace_gamma_main",
+                "/code/gamma",
+                WorkspaceMode::CurrentCheckout,
+                3_000,
+                Some("main"),
+            ));
+        hub.update(cx, |view, cx| {
+            view.handle_nsh_command(ForgeHubCommand::RefreshLocalGit, cx);
+        });
+        wait_for_workspaces(&hub, cx, 3);
+        hub.read_with(cx, |view, _| {
+            assert!(
+                view.available_workspaces
+                    .iter()
+                    .any(|opt| opt.workspace_id == ws_gamma)
+            );
+        });
+
+        // 3. Add delta and click Steward tab refresh (`RefreshSteward`).
+        backend_workspaces
+            .lock()
+            .unwrap()
+            .push(make_test_workspace_summary(
+                "project_delta",
+                "delta",
+                "/code/delta",
+                "workspace_delta_main",
+                "/code/delta",
+                WorkspaceMode::CurrentCheckout,
+                4_000,
+                Some("main"),
+            ));
+        hub.update(cx, |view, cx| {
+            view.handle_nsh_command(ForgeHubCommand::RefreshSteward, cx);
+        });
+        wait_for_workspaces(&hub, cx, 4);
+        hub.read_with(cx, |view, _| {
+            assert!(
+                view.available_workspaces
+                    .iter()
+                    .any(|opt| opt.workspace_id == ws_delta)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn overlapping_non_fallback_refresh_preserves_pending_workspace_fallback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_tokio::init);
+        cx.update(gpui_component::init);
+        cx.executor().allow_parking();
+
+        let ws_alpha = WorkspaceId::parse("workspace_alpha_main").expect("valid workspace id");
+        let backend_workspaces =
+            Arc::new(std::sync::Mutex::new(vec![make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_main",
+                "/code/alpha",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            )]));
+        let facade = forge_hub_test_facade(backend_workspaces);
+
+        let (hub, cx) = cx.add_window_view(|window, cx| {
+            let mut view = ForgeHubView::new(window, cx);
+            // `set_backend` starts `refresh_available_workspaces(true, cx)`; immediately
+            // overlap it with a non-fallback refresh (as `notify_forge_hub_workspaces_changed`
+            // does during startup overview/context refresh).
+            view.set_backend(facade, cx);
+            view.refresh_available_workspaces(false, cx);
+            view
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            if hub.read_with(cx, |view, _| {
+                view.current_workspace_id() == Some(ws_alpha.clone())
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        hub.read_with(cx, |view, _| {
+            assert_eq!(view.current_workspace_id(), Some(ws_alpha));
+            assert!(!view.pending_workspace_fallback);
+            assert_eq!(view.available_workspaces.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_active_workspace_falls_back_then_clears_on_non_fallback_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_tokio::init);
+        cx.update(gpui_component::init);
+        cx.executor().allow_parking();
+
+        let ws_alpha = WorkspaceId::parse("workspace_alpha_main").expect("valid workspace id");
+        let ws_beta = WorkspaceId::parse("workspace_beta_main").expect("valid workspace id");
+        let backend_workspaces = Arc::new(std::sync::Mutex::new(vec![
+            make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_main",
+                "/code/alpha",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            ),
+            make_test_workspace_summary(
+                "project_beta",
+                "beta",
+                "/code/beta",
+                "workspace_beta_main",
+                "/code/beta",
+                WorkspaceMode::CurrentCheckout,
+                2_000,
+                Some("main"),
+            ),
+        ]));
+        let facade = forge_hub_test_facade(backend_workspaces.clone());
+
+        let (hub, cx) = cx.add_window_view(|window, cx| {
+            let mut view = ForgeHubView::new(window, cx);
+            view.restore_persisted_state(
+                RepoHubTab::ChangeRequests,
+                Some(ws_alpha.clone()),
+                RepoHubUiState::default(),
+                true,
+                cx,
+            );
+            view.set_backend(facade, cx);
+            view
+        });
+
+        let wait_until = |hub: &Entity<ForgeHubView>,
+                          cx: &mut gpui::VisualTestContext,
+                          predicate: &dyn Fn(&ForgeHubView) -> bool,
+                          desc: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                cx.run_until_parked();
+                if hub.read_with(cx, |view, _| predicate(view)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {desc}");
+        };
+
+        wait_until(
+            &hub,
+            cx,
+            &|view| {
+                view.available_workspaces.len() == 2
+                    && view.current_workspace_id() == Some(ws_alpha.clone())
+            },
+            "initial two workspaces with alpha active",
+        );
+
+        // Delete active workspace alpha outside Repo Hub and notify via non-fallback refresh.
+        backend_workspaces
+            .lock()
+            .unwrap()
+            .retain(|summary| summary.workspace.id != ws_alpha);
+        hub.update(cx, |view, cx| {
+            view.refresh_available_workspaces(false, cx);
+        });
+        wait_until(
+            &hub,
+            cx,
+            &|view| {
+                view.available_workspaces.len() == 1
+                    && view.current_workspace_id() == Some(ws_beta.clone())
+            },
+            "fallback to beta after active alpha deleted",
+        );
+
+        // Delete remaining workspace beta; active workspace_id must clear to None.
+        backend_workspaces.lock().unwrap().clear();
+        hub.update(cx, |view, cx| {
+            view.refresh_available_workspaces(false, cx);
+        });
+        wait_until(
+            &hub,
+            cx,
+            &|view| view.available_workspaces.is_empty() && view.current_workspace_id().is_none(),
+            "clear workspace_id when all workspaces deleted",
+        );
+    }
+
+    #[gpui::test]
+    fn deep_link_activations_preserve_target_across_fallback_workspace_resolution(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_tokio::init);
+        cx.update(gpui_component::init);
+        cx.executor().allow_parking();
+
+        let ws_alpha = WorkspaceId::parse("workspace_alpha_main").expect("valid workspace id");
+        let backend_workspaces =
+            Arc::new(std::sync::Mutex::new(vec![make_test_workspace_summary(
+                "project_alpha",
+                "alpha",
+                "/code/alpha",
+                "workspace_alpha_main",
+                "/code/alpha",
+                WorkspaceMode::CurrentCheckout,
+                1_000,
+                Some("main"),
+            )]));
+        let facade = forge_hub_test_facade(backend_workspaces);
+
+        let (hub, cx) = cx.add_window_view(|window, cx| {
+            let mut view = ForgeHubView::new(window, cx);
+            view.set_backend(facade, cx);
+            view
+        });
+
+        let wait_resolved = |hub: &Entity<ForgeHubView>, cx: &mut gpui::VisualTestContext| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                cx.run_until_parked();
+                if hub.read_with(cx, |view, _| {
+                    view.current_workspace_id() == Some(ws_alpha.clone())
+                        && !view.pending_workspace_fallback
+                }) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for fallback workspace resolution");
+        };
+
+        // Wait for initial `set_backend` fallback before testing each deep-link entry.
+        wait_resolved(&hub, cx);
+
+        // 1. `activate_issue(None, 17, cx)` must keep Issues tab and issue #17 after fallback.
+        let seq_before = hub.read_with(cx, |view, _| view.workspaces_seq);
+        hub.update(cx, |view, cx| {
+            view.activate_issue(None, 17, cx);
+        });
+        wait_resolved(&hub, cx);
+        hub.read_with(cx, |view, _| {
+            assert_eq!(view.current_workspace_id(), Some(ws_alpha.clone()));
+            assert_eq!(view.active_tab, RepoHubTab::Issues);
+            assert_eq!(view.selected_issue_number, Some(17));
+            assert!(view.pending_fallback_target.is_none());
+            assert_eq!(view.workspaces_seq, seq_before + 1);
+        });
+
+        // 2. `activate_ci_run(None, 9001, cx)` must keep CiRuns tab and run #9001 after fallback.
+        let seq_before = hub.read_with(cx, |view, _| view.workspaces_seq);
+        hub.update(cx, |view, cx| {
+            view.activate_ci_run(None, 9001, cx);
+        });
+        wait_resolved(&hub, cx);
+        hub.read_with(cx, |view, _| {
+            assert_eq!(view.current_workspace_id(), Some(ws_alpha.clone()));
+            assert_eq!(view.active_tab, RepoHubTab::CiRuns);
+            assert_eq!(view.selected_ci_run_id, Some(9001));
+            assert!(view.pending_fallback_target.is_none());
+            assert_eq!(view.workspaces_seq, seq_before + 1);
+        });
+
+        // 3. `activate(None, Some(42), false, cx)` must keep PR #42 after fallback.
+        let seq_before = hub.read_with(cx, |view, _| view.workspaces_seq);
+        hub.update(cx, |view, cx| {
+            view.activate(None, Some(42), false, cx);
+        });
+        wait_resolved(&hub, cx);
+        hub.read_with(cx, |view, _| {
+            assert_eq!(view.current_workspace_id(), Some(ws_alpha.clone()));
+            assert_eq!(view.active_tab, RepoHubTab::ChangeRequests);
+            assert_eq!(view.selected_pr_number, Some(42));
+            assert!(view.pending_fallback_target.is_none());
+            assert_eq!(view.workspaces_seq, seq_before + 1);
+        });
+
+        // 4. `activate(None, None, true, cx)` must keep CreatePr modal open after fallback.
+        let seq_before = hub.read_with(cx, |view, _| view.workspaces_seq);
+        hub.update(cx, |view, cx| {
+            view.activate(None, None, true, cx);
+        });
+        wait_resolved(&hub, cx);
+        hub.read_with(cx, |view, _| {
+            assert_eq!(view.current_workspace_id(), Some(ws_alpha.clone()));
+            assert_eq!(view.active_tab, RepoHubTab::ChangeRequests);
+            assert_eq!(view.create_mode, CreateComposerMode::CreatePr);
+            assert!(view.pending_fallback_target.is_none());
+            assert_eq!(view.workspaces_seq, seq_before + 1);
         });
     }
 }

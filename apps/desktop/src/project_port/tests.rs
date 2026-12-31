@@ -950,6 +950,7 @@ fn open_dialog(
                     target: None,
                     active: None,
                     preselect: None,
+                    workbench: None,
                 },
                 window,
                 cx,
