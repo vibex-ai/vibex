@@ -923,6 +923,36 @@ fn map_bot_session_row(row: &Row<'_>) -> rusqlite::Result<BotSessionLink> {
     })
 }
 
+/// Forward-compatible row mapper for `bot_sessions` list queries.
+///
+/// When a newer Vibex release writes a `BotSessionKind` value into a shared
+/// `vibex.db` that an older runtime binary does not recognize yet, skipping
+/// that single row prevents the entire Bot listing/status snapshot from failing
+/// while preserving strict decoding for invalid IDs or column types.
+fn try_map_bot_session_row(row: &Row<'_>) -> rusqlite::Result<Option<BotSessionLink>> {
+    let bot_id = parse_id_sql(row.get("bot_id")?, BotId::parse)?;
+    let session_id = parse_id_sql(row.get("session_id")?, VibexSessionId::parse)?;
+    let raw_kind: String = row.get("kind")?;
+    let Ok(kind) = crate::enum_from_db::<BotSessionKind>(raw_kind.clone()) else {
+        tracing::warn!(
+            target: "vibex_db",
+            bot_id = %bot_id,
+            session_id = %session_id,
+            kind = %raw_kind,
+            "skipping bot_sessions row with unrecognized kind"
+        );
+        return Ok(None);
+    };
+    Ok(Some(BotSessionLink {
+        bot_id,
+        session_id,
+        kind,
+        external_ref: row.get("external_ref")?,
+        is_home: row.get::<_, i64>("is_home")? != 0,
+        created_at_ms: row.get("created_at_ms")?,
+    }))
+}
+
 fn normalize_home_session_preview(raw: &str) -> Option<String> {
     let collapsed = vibex_core::sanitize_bot_preview_text(raw)?;
     let mut out = String::new();
@@ -1005,17 +1035,19 @@ impl BotSessionRepository {
                 "failed to prepare bot_sessions query",
             ))?;
         let rows = stmt
-            .query_map(params![bot_id.as_str()], map_bot_session_row)
+            .query_map(params![bot_id.as_str()], try_map_bot_session_row)
             .map_err(storage_err(
                 "bot_session_list_failed",
                 "failed to query bot_sessions",
             ))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(storage_err(
+            if let Some(link) = row.map_err(storage_err(
                 "bot_session_list_failed",
                 "failed to map bot_sessions row",
-            ))?);
+            ))? {
+                out.push(link);
+            }
         }
         Ok(out)
     }
@@ -2182,6 +2214,57 @@ fn map_bot_wait_row(row: &Row<'_>) -> rusqlite::Result<BotWait> {
     })
 }
 
+/// Forward-compatible row mapper for `bot_waits` list/scheduler queries.
+///
+/// Unrecognized `kind` or `status` enum values written by a newer Vibex binary
+/// are logged and skipped instead of aborting status loading or wait polling
+/// for all other rows.
+fn try_map_bot_wait_row(row: &Row<'_>) -> rusqlite::Result<Option<BotWait>> {
+    let id = parse_id_sql(row.get("id")?, BotWaitId::parse)?;
+    let bot_id = parse_id_sql(row.get("bot_id")?, BotId::parse)?;
+    let session_id = parse_id_sql(row.get("session_id")?, VibexSessionId::parse)?;
+    let item_id = parse_optional_id_sql(row.get("item_id")?, BotItemId::parse)?;
+    let raw_kind: String = row.get("kind")?;
+    let Ok(kind) = crate::enum_from_db::<vibex_core::BotWaitKind>(raw_kind.clone()) else {
+        tracing::warn!(
+            target: "vibex_db",
+            wait_id = %id,
+            bot_id = %bot_id,
+            kind = %raw_kind,
+            "skipping bot_waits row with unrecognized kind"
+        );
+        return Ok(None);
+    };
+    let raw_status: String = row.get("status")?;
+    let Ok(status) = crate::enum_from_db::<BotWaitStatus>(raw_status.clone()) else {
+        tracing::warn!(
+            target: "vibex_db",
+            wait_id = %id,
+            bot_id = %bot_id,
+            status = %raw_status,
+            "skipping bot_waits row with unrecognized status"
+        );
+        return Ok(None);
+    };
+    let attempt: i64 = row.get("attempt")?;
+    let max_attempts: i64 = row.get("max_attempts")?;
+    Ok(Some(BotWait {
+        id,
+        bot_id,
+        session_id,
+        item_id,
+        kind,
+        trigger: json_from_db_sql(row.get("trigger_json")?)?,
+        prompt: row.get("prompt")?,
+        attempt: u32::try_from(attempt).unwrap_or(0),
+        max_attempts: u32::try_from(max_attempts).unwrap_or(2),
+        due_at_ms: row.get("due_at_ms")?,
+        status,
+        created_at_ms: row.get("created_at_ms")?,
+        updated_at_ms: row.get("updated_at_ms")?,
+    }))
+}
+
 pub struct BotWaitRepository;
 
 impl BotWaitRepository {
@@ -2242,17 +2325,19 @@ impl BotWaitRepository {
             "failed to prepare wait list",
         ))?;
         let rows = stmt
-            .query_map(params![bot_id.as_str()], map_bot_wait_row)
+            .query_map(params![bot_id.as_str()], try_map_bot_wait_row)
             .map_err(storage_err(
                 "bot_wait_list_failed",
                 "failed to query wait list",
             ))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(storage_err(
+            if let Some(wait) = row.map_err(storage_err(
                 "bot_wait_list_failed",
                 "failed to map bot wait row",
-            ))?);
+            ))? {
+                out.push(wait);
+            }
         }
         Ok(out)
     }
@@ -2271,17 +2356,19 @@ impl BotWaitRepository {
             )
             .map_err(storage_err("bot_wait_due_failed", "failed to prepare due waits"))?;
         let rows = stmt
-            .query_map(params![now_ms, limit as i64], map_bot_wait_row)
+            .query_map(params![now_ms, limit as i64], try_map_bot_wait_row)
             .map_err(storage_err(
                 "bot_wait_due_failed",
                 "failed to query due waits",
             ))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(storage_err(
+            if let Some(wait) = row.map_err(storage_err(
                 "bot_wait_due_failed",
                 "failed to map due wait row",
-            ))?);
+            ))? {
+                out.push(wait);
+            }
         }
         Ok(out)
     }
@@ -5911,5 +5998,117 @@ mod tests {
         let listed = crate::SessionRepository::list_archived(&conn, 50).unwrap();
         assert!(listed.iter().all(|s| s.id != archived_standby.id));
         assert_eq!(listed.len(), 2);
+    }
+
+    #[test]
+    fn bot_session_and_wait_lists_skip_unrecognized_future_enum_kinds() {
+        let conn = migrated_conn();
+        let (_project, workspace) = crate::WorkspaceRepository::ensure(
+            &conn,
+            "~/tmp/vibex-db-bot-future-enum-test",
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let mut bot = sample_bot("future-enum-bot");
+        bot.home_workspace_id = workspace.id.clone();
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let now = unix_timestamp_ms();
+        let make_session = |title: &str| vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: title.to_string(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        let home_session = make_session("Home");
+        let future_session = make_session("Future Kind");
+        crate::SessionRepository::insert(&conn, &home_session).unwrap();
+        crate::SessionRepository::insert(&conn, &future_session).unwrap();
+
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: home_session.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now - 10,
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bot_sessions (bot_id, session_id, kind, external_ref, is_home, created_at_ms)
+             VALUES (?1, ?2, 'future_session_kind_v99', NULL, 0, ?3)",
+            params![bot.id.as_str(), future_session.id.as_str(), now],
+        )
+        .unwrap();
+
+        let links = BotSessionRepository::list_by_bot(&conn, &bot.id)
+            .expect("list_by_bot must skip unrecognized future kinds instead of failing");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].session_id, home_session.id);
+        assert_eq!(links[0].kind, BotSessionKind::Home);
+
+        // Ownership checks stay protected: SQL existence still recognizes the row
+        // as a Bot session, while single-row decode fails closed.
+        assert!(BotSessionRepository::is_bot_session(&conn, &future_session.id).unwrap());
+        assert!(BotSessionRepository::get_by_session(&conn, &future_session.id).is_err());
+
+        // Same forward-compatibility for bot_waits.kind in list_by_bot and list_due.
+        let valid_wait = BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot.id.clone(),
+            session_id: home_session.id.clone(),
+            item_id: None,
+            kind: BotWaitKind::CheckBack,
+            trigger: serde_json::json!({}),
+            prompt: "Check back later".to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: now - 1_000,
+            status: BotWaitStatus::Pending,
+            created_at_ms: now - 2_000,
+            updated_at_ms: now - 2_000,
+        };
+        BotWaitRepository::insert(&conn, &valid_wait).unwrap();
+        let future_wait_id = BotWaitId::new();
+        conn.execute(
+            "INSERT INTO bot_waits (
+                id, bot_id, session_id, item_id, kind, trigger_json, prompt,
+                attempt, max_attempts, due_at_ms, status, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, NULL, 'future_wait_kind_v99', '{}', 'future wait', 0, 2, ?4, 'pending', ?4, ?4)",
+            params![
+                future_wait_id.as_str(),
+                bot.id.as_str(),
+                home_session.id.as_str(),
+                now - 500,
+            ],
+        )
+        .unwrap();
+
+        let waits = BotWaitRepository::list_by_bot(&conn, &bot.id, true)
+            .expect("list_by_bot must skip unrecognized future wait kinds");
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].id, valid_wait.id);
+
+        let due = BotWaitRepository::list_due(&conn, now, 10)
+            .expect("list_due must skip unrecognized future wait kinds");
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, valid_wait.id);
     }
 }

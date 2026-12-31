@@ -13947,15 +13947,132 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
     fn list_bot_statuses(&self) -> BackendFuture<'_, Vec<vibex_core::BotStatusSnapshot>> {
         let this = self.clone();
         Box::pin(async move {
-            let mut statuses = this
+            match this
                 .bot_rpc::<Vec<vibex_core::BotStatusSnapshot>>(
                     vibex_core::RemoteBotAction::ListBotStatuses,
                 )
-                .await?;
-            for status in &mut statuses {
-                this.filter_fallback_dismissed_offers(status);
+                .await
+            {
+                Ok(mut statuses) => {
+                    for status in &mut statuses {
+                        this.filter_fallback_dismissed_offers(status);
+                    }
+                    Ok(statuses)
+                }
+                Err(list_err) => {
+                    if matches!(
+                        list_err.kind,
+                        vibex_backend::BackendErrorKind::Offline
+                            | vibex_backend::BackendErrorKind::Permission
+                            | vibex_backend::BackendErrorKind::Unsupported
+                            | vibex_backend::BackendErrorKind::Loading
+                    ) {
+                        return Err(list_err);
+                    }
+                    // Compatibility fallback for older runtimes whose bulk
+                    // `ListBotStatuses` aborts when a single Bot's rows contain
+                    // a newer schema variant (for example `bot_sessions.kind`):
+                    // list active Bots and hydrate statuses individually,
+                    // synthesizing a degraded snapshot only for Bots whose
+                    // per-Bot status still fails.
+                    let bots = match this
+                        .bot_rpc::<Vec<vibex_core::BotRecord>>(
+                            vibex_core::RemoteBotAction::ListBots {
+                                include_archived: false,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(bots) => bots,
+                        Err(_) => return Err(list_err),
+                    };
+                    let active_bots: Vec<vibex_core::BotRecord> = bots
+                        .into_iter()
+                        .filter(|bot| bot.archived_at_ms.is_none())
+                        .collect();
+                    if active_bots.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let status_futs = active_bots.into_iter().map(|bot| {
+                        let client = this.clone();
+                        let bot_id = bot.id.clone();
+                        async move {
+                            let res = client
+                                .bot_rpc::<vibex_core::BotStatusSnapshot>(
+                                    vibex_core::RemoteBotAction::GetBotStatus { bot_id },
+                                )
+                                .await;
+                            (bot, res)
+                        }
+                    });
+                    let results = futures_util::future::join_all(status_futs).await;
+                    let any_succeeded = results.iter().any(|(_, res)| res.is_ok());
+                    if !any_succeeded
+                        && results.iter().any(|(_, res)| {
+                            res.as_ref().is_err_and(|err| {
+                                matches!(
+                                    err.kind,
+                                    vibex_backend::BackendErrorKind::Offline
+                                        | vibex_backend::BackendErrorKind::Permission
+                                        | vibex_backend::BackendErrorKind::Loading
+                                )
+                            })
+                        })
+                    {
+                        return Err(list_err);
+                    }
+                    let (default_host_label, default_is_headless) = results
+                        .iter()
+                        .find_map(|(_, res)| {
+                            res.as_ref()
+                                .ok()
+                                .map(|s| (s.authority_host_label.clone(), s.is_headless_server))
+                        })
+                        .unwrap_or_else(|| {
+                            this.transport
+                                .server_info()
+                                .map(|info| {
+                                    (
+                                        info.server_display_name,
+                                        info.server_kind == vibex_core::RemoteServerKind::Headless,
+                                    )
+                                })
+                                .unwrap_or_default()
+                        });
+                    let mut statuses = Vec::with_capacity(results.len());
+                    for (bot, res) in results {
+                        match res {
+                            Ok(mut status) => {
+                                this.filter_fallback_dismissed_offers(&mut status);
+                                statuses.push(status);
+                            }
+                            Err(_) => {
+                                let expression = if bot.paused {
+                                    vibex_core::BotExpressionState::Paused
+                                } else {
+                                    vibex_core::BotExpressionState::Idle
+                                };
+                                statuses.push(vibex_core::BotStatusSnapshot {
+                                    bot,
+                                    expression,
+                                    active_workers: Vec::new(),
+                                    managed_sessions: Vec::new(),
+                                    needs_you: Vec::new(),
+                                    pending_waits: Vec::new(),
+                                    open_items: Vec::new(),
+                                    unread_count: 0,
+                                    first_look: None,
+                                    authority_host_label: default_host_label.clone(),
+                                    is_headless_server: default_is_headless,
+                                    quota_resume_at_ms: None,
+                                    pending_offers: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(statuses)
+                }
             }
-            Ok(statuses)
         })
     }
 
@@ -13963,7 +14080,88 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         &self,
         bot_id: Option<vibex_core::BotId>,
     ) -> BackendFuture<'_, Vec<vibex_core::BotNeedsYouEntry>> {
-        self.bot_rpc(vibex_core::RemoteBotAction::ListNeedsYou { bot_id })
+        if bot_id.is_some() {
+            return self.bot_rpc(vibex_core::RemoteBotAction::ListNeedsYou { bot_id });
+        }
+        let this = self.clone();
+        Box::pin(async move {
+            match this
+                .bot_rpc::<Vec<vibex_core::BotNeedsYouEntry>>(
+                    vibex_core::RemoteBotAction::ListNeedsYou { bot_id: None },
+                )
+                .await
+            {
+                Ok(entries) => Ok(entries),
+                Err(list_err) => {
+                    if matches!(
+                        list_err.kind,
+                        vibex_backend::BackendErrorKind::Offline
+                            | vibex_backend::BackendErrorKind::Permission
+                            | vibex_backend::BackendErrorKind::Unsupported
+                            | vibex_backend::BackendErrorKind::Loading
+                    ) {
+                        return Err(list_err);
+                    }
+                    let bots = match this
+                        .bot_rpc::<Vec<vibex_core::BotRecord>>(
+                            vibex_core::RemoteBotAction::ListBots {
+                                include_archived: false,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(bots) => bots,
+                        Err(_) => return Err(list_err),
+                    };
+                    let active_bots: Vec<vibex_core::BotRecord> = bots
+                        .into_iter()
+                        .filter(|bot| bot.archived_at_ms.is_none())
+                        .collect();
+                    if active_bots.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let entry_futs = active_bots.into_iter().map(|bot| {
+                        let client = this.clone();
+                        async move {
+                            client
+                                .bot_rpc::<Vec<vibex_core::BotNeedsYouEntry>>(
+                                    vibex_core::RemoteBotAction::ListNeedsYou {
+                                        bot_id: Some(bot.id),
+                                    },
+                                )
+                                .await
+                        }
+                    });
+                    let results = futures_util::future::join_all(entry_futs).await;
+                    let any_succeeded = results.iter().any(Result::is_ok);
+                    if !any_succeeded
+                        && results.iter().any(|res| {
+                            res.as_ref().is_err_and(|err| {
+                                matches!(
+                                    err.kind,
+                                    vibex_backend::BackendErrorKind::Offline
+                                        | vibex_backend::BackendErrorKind::Permission
+                                        | vibex_backend::BackendErrorKind::Loading
+                                )
+                            })
+                        })
+                    {
+                        return Err(list_err);
+                    }
+                    let mut seen_ids = BTreeSet::new();
+                    let mut entries = Vec::new();
+                    for bot_entries in results.into_iter().flatten() {
+                        for entry in bot_entries {
+                            if seen_ids.insert(entry.id.clone()) {
+                                entries.push(entry);
+                            }
+                        }
+                    }
+                    entries.sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
+                    Ok(entries)
+                }
+            }
+        })
     }
 
     fn mark_inbox_state(
@@ -18472,6 +18670,176 @@ mod tests {
                 bot_id: bot_id.clone(),
             }
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn list_bot_statuses_and_needs_you_fall_back_per_bot_on_legacy_row_mapping_error() {
+        use vibex_backend::BotBackend as _;
+
+        let make_bot = |slug: &str, name: &str, paused: bool| vibex_core::BotRecord {
+            id: vibex_core::BotId::new(),
+            slug: slug.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            backing_kind: Default::default(),
+            cloud_assistant_account_id: None,
+            template_id: None,
+            avatar: vibex_core::BotAvatar::default(),
+            reply_style: vibex_core::BotReplyStyle::Concise,
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: vibex_core::BotAutonomyPreset::Cautious,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: vibex_core::SessionToolSettings::default(),
+            execution_policy: vibex_core::BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: vibex_core::WorkspaceId::new(),
+            home_session_id: Some(vibex_core::VibexSessionId::new()),
+            accepted_offers: Vec::new(),
+            memory_config: vibex_core::BotMemoryConfig::default(),
+            look_around: vibex_core::BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            archived_at_ms: None,
+        };
+
+        let bot_ok = make_bot("bot-ok", "Healthy Bot", false);
+        let bot_skewed = make_bot("bot-skewed", "Cloud Mirror Bot", true);
+        let needs_you_entry = vibex_core::BotNeedsYouEntry {
+            id: "item:item_1".to_string(),
+            bot_id: bot_ok.id.clone(),
+            bot_name: bot_ok.name.clone(),
+            item_id: None,
+            item_number: Some(1),
+            session_id: bot_ok.home_session_id.clone().unwrap(),
+            worker_session_id: None,
+            title: "Approve release".to_string(),
+            detail: "Waiting for confirmation".to_string(),
+            question_detail: None,
+            linked_pr_url: None,
+            options: Vec::new(),
+            approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
+            cloud_action: None,
+            unread: true,
+            created_at_ms: 1_700_000_100_000,
+        };
+        let status_ok = vibex_core::BotStatusSnapshot {
+            bot: bot_ok.clone(),
+            expression: vibex_core::BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![needs_you_entry.clone()],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 1,
+            first_look: None,
+            authority_host_label: "dev".to_string(),
+            is_headless_server: true,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        };
+
+        let row_map_error = || vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: None,
+            error: Some(vibex_core::RemoteProtocolError::from_error(
+                vibex_core::VibexError::storage(
+                    "bot_session_list_failed",
+                    "failed to map bot_sessions row",
+                ),
+            )),
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+        let offline_error = vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: None,
+            error: Some(vibex_core::RemoteProtocolError::from_error(
+                vibex_core::VibexError::new(
+                    vibex_core::ErrorCategory::Remote,
+                    "remote_offline",
+                    "runtime offline",
+                ),
+            )),
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+
+        let transport = Arc::new(MockTransport::with_responses([
+            // 1. Bulk ListBotStatuses fails on legacy server due to bot_skewed's row.
+            row_map_error(),
+            // 2. Fallback ListBots returns both active bots.
+            rpc_ok(serde_json::to_value(vec![bot_ok.clone(), bot_skewed.clone()]).unwrap()),
+            // 3. Per-bot GetBotStatus for bot_ok succeeds.
+            rpc_ok(serde_json::to_value(&status_ok).unwrap()),
+            // 4. Per-bot GetBotStatus for bot_skewed still fails with row_map_error.
+            row_map_error(),
+            // 5. Offline error on ListBotStatuses must propagate directly without fallback.
+            offline_error,
+            // 6. Global ListNeedsYou fails on legacy server due to bot_skewed's row.
+            row_map_error(),
+            // 7. Fallback ListBots returns both active bots.
+            rpc_ok(serde_json::to_value(vec![bot_ok.clone(), bot_skewed.clone()]).unwrap()),
+            // 8. Per-bot ListNeedsYou for bot_ok succeeds.
+            rpc_ok(serde_json::to_value(vec![needs_you_entry.clone()]).unwrap()),
+            // 9. Per-bot ListNeedsYou for bot_skewed fails and is skipped.
+            row_map_error(),
+        ]));
+        let backend = WebRemoteBackend::new(
+            transport.clone(),
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        let statuses = backend
+            .list_bot_statuses()
+            .await
+            .expect("list_bot_statuses should recover via per-bot fallback");
+        assert_eq!(statuses.len(), 2);
+        assert_eq!(statuses[0].bot.id, bot_ok.id);
+        assert_eq!(
+            statuses[0].expression,
+            vibex_core::BotExpressionState::NeedsYou
+        );
+        assert_eq!(statuses[0].needs_you.len(), 1);
+        assert_eq!(statuses[1].bot.id, bot_skewed.id);
+        assert_eq!(
+            statuses[1].expression,
+            vibex_core::BotExpressionState::Paused
+        );
+        assert_eq!(statuses[1].authority_host_label, "dev");
+        assert!(statuses[1].is_headless_server);
+
+        let err = backend
+            .list_bot_statuses()
+            .await
+            .expect_err("offline error must not fall back");
+        assert_eq!(err.code, "remote_offline");
+
+        let needs_you = backend
+            .list_needs_you(None)
+            .await
+            .expect("list_needs_you(None) should recover via per-bot fallback");
+        assert_eq!(needs_you.len(), 1);
+        assert_eq!(needs_you[0].id, needs_you_entry.id);
+        assert_eq!(transport.requests().len(), 9);
     }
 
     #[cfg(not(target_family = "wasm"))]

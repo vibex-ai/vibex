@@ -2387,7 +2387,13 @@ impl VibexWorkbench {
             let bots = bots_res?;
             let statuses = statuses_res?;
             let rooms = rooms_res.unwrap_or_default();
-            let all_managed = all_managed_res.unwrap_or_default();
+            let all_managed = match all_managed_res {
+                Ok(managed) => managed,
+                Err(_) => statuses
+                    .iter()
+                    .flat_map(|status| status.managed_sessions.iter().cloned())
+                    .collect(),
+            };
             let topic_futs = bots
                 .iter()
                 .filter(|bot| bot.archived_at_ms.is_none())

@@ -7754,40 +7754,54 @@ impl BotService {
         let mut summaries =
             BotSessionRepository::list_home_session_summaries_with_options(&conn, bot_id, true)?;
         if let Some(bot) = BotRepository::get(&conn, bot_id)? {
-            let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
-            let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
-            let marks: HashMap<String, BotInboxMarkState> =
-                BotInboxMarkRepository::list_by_kind(&conn, NEEDS_YOU_MARK_KIND)?
-                    .into_iter()
-                    .map(|m| (m.target_id, m.state))
-                    .collect();
-            let needs_you = self.collect_needs_you_for_bot(
-                &conn,
-                &bot,
-                &open_items,
-                &links,
-                &marks,
-                unix_timestamp_ms(),
-            )?;
-            let mut attention_by_session: HashMap<VibexSessionId, u32> = HashMap::new();
-            let mut unread_by_session: HashMap<VibexSessionId, u32> = HashMap::new();
-            for entry in needs_you {
-                *attention_by_session
-                    .entry(entry.session_id.clone())
-                    .or_insert(0) += 1;
-                if entry.unread {
-                    *unread_by_session.entry(entry.session_id).or_insert(0) += 1;
+            let enrichment: VibexResult<Vec<BotNeedsYouEntry>> = (|| {
+                let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
+                let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
+                let marks: HashMap<String, BotInboxMarkState> =
+                    BotInboxMarkRepository::list_by_kind(&conn, NEEDS_YOU_MARK_KIND)?
+                        .into_iter()
+                        .map(|m| (m.target_id, m.state))
+                        .collect();
+                self.collect_needs_you_for_bot(
+                    &conn,
+                    &bot,
+                    &open_items,
+                    &links,
+                    &marks,
+                    unix_timestamp_ms(),
+                )
+            })();
+            match enrichment {
+                Ok(needs_you) => {
+                    let mut attention_by_session: HashMap<VibexSessionId, u32> = HashMap::new();
+                    let mut unread_by_session: HashMap<VibexSessionId, u32> = HashMap::new();
+                    for entry in needs_you {
+                        *attention_by_session
+                            .entry(entry.session_id.clone())
+                            .or_insert(0) += 1;
+                        if entry.unread {
+                            *unread_by_session.entry(entry.session_id).or_insert(0) += 1;
+                        }
+                    }
+                    for summary in &mut summaries {
+                        summary.pending_attention_count = attention_by_session
+                            .get(&summary.session_id)
+                            .copied()
+                            .unwrap_or(0);
+                        summary.unread_count = unread_by_session
+                            .get(&summary.session_id)
+                            .copied()
+                            .unwrap_or(0);
+                    }
                 }
-            }
-            for summary in &mut summaries {
-                summary.pending_attention_count = attention_by_session
-                    .get(&summary.session_id)
-                    .copied()
-                    .unwrap_or(0);
-                summary.unread_count = unread_by_session
-                    .get(&summary.session_id)
-                    .copied()
-                    .unwrap_or(0);
+                Err(error) => {
+                    tracing::warn!(
+                        target: "vibex_desktop_runtime",
+                        bot_id = %bot.id,
+                        error = %error,
+                        "failed to enrich Bot home sessions with NeedsYou counts; returning base summaries"
+                    );
+                }
             }
         }
         Ok(summaries)
@@ -8802,6 +8816,29 @@ impl BotService {
         })
     }
 
+    fn degraded_bot_status(&self, bot: BotRecord) -> BotStatusSnapshot {
+        let expression = if bot.paused {
+            BotExpressionState::Paused
+        } else {
+            BotExpressionState::Idle
+        };
+        BotStatusSnapshot {
+            bot,
+            expression,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: self.authority_host_label.clone(),
+            is_headless_server: self.is_headless_server,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        }
+    }
+
     fn list_bot_statuses(&self) -> VibexResult<Vec<BotStatusSnapshot>> {
         let conn = self.open()?;
         let bots = BotRepository::list(&conn, false)?;
@@ -8813,7 +8850,19 @@ impl BotService {
                 .collect();
         let mut out = Vec::with_capacity(bots.len());
         for bot in bots {
-            out.push(self.get_bot_status_with_conn(&conn, bot, &marks, now)?);
+            let fallback_bot = bot.clone();
+            match self.get_bot_status_with_conn(&conn, bot, &marks, now) {
+                Ok(status) => out.push(status),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "vibex_desktop_runtime",
+                        bot_id = %fallback_bot.id,
+                        error = %error,
+                        "failed to compute status snapshot for bot; returning degraded snapshot"
+                    );
+                    out.push(self.degraded_bot_status(fallback_bot));
+                }
+            }
         }
         Ok(out)
     }
@@ -9185,16 +9234,23 @@ impl BotService {
 
         let mut entries = Vec::new();
         for bot in &bots {
-            let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
-            let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
-            entries.extend(self.collect_needs_you_for_bot(
-                &conn,
-                bot,
-                &open_items,
-                &links,
-                &marks,
-                now,
-            )?);
+            let bot_entries: VibexResult<Vec<BotNeedsYouEntry>> = (|| {
+                let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
+                let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
+                self.collect_needs_you_for_bot(&conn, bot, &open_items, &links, &marks, now)
+            })();
+            match bot_entries {
+                Ok(found) => entries.extend(found),
+                Err(error) if bot_id.is_none() => {
+                    tracing::warn!(
+                        target: "vibex_desktop_runtime",
+                        bot_id = %bot.id,
+                        error = %error,
+                        "failed to collect NeedsYou entries for bot during global scan; skipping"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
         if let Some(cloud) = self.cloud_assistants() {
             entries.extend(cloud.list_needs_you_entries(bot_id, &marks)?);
@@ -13760,39 +13816,50 @@ impl BotService {
                 .map(|m| (m.target_id, m.state))
                 .collect();
         for bot in bots {
-            let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
-            let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
-            let needs_you =
-                self.collect_needs_you_for_bot(&conn, &bot, &open_items, &links, &marks, now)?;
-            let pending_count = needs_you.len();
-            let fingerprint = Self::collect_permission_fingerprint(&conn, &bot.id, &needs_you)?;
-            match last_emitted_fingerprints.get(&bot.id) {
-                Some(prev) if prev == &fingerprint => continue,
-                None if fingerprint.is_empty() => {
-                    last_emitted_fingerprints.insert(bot.id.clone(), fingerprint);
-                    continue;
+            let bot_reconcile: VibexResult<()> = (|| {
+                let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
+                let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
+                let needs_you =
+                    self.collect_needs_you_for_bot(&conn, &bot, &open_items, &links, &marks, now)?;
+                let pending_count = needs_you.len();
+                let fingerprint = Self::collect_permission_fingerprint(&conn, &bot.id, &needs_you)?;
+                match last_emitted_fingerprints.get(&bot.id) {
+                    Some(prev) if prev == &fingerprint => return Ok(()),
+                    None if fingerprint.is_empty() => {
+                        last_emitted_fingerprints.insert(bot.id.clone(), fingerprint);
+                        return Ok(());
+                    }
+                    _ => {}
                 }
-                _ => {}
+                last_emitted_fingerprints.insert(bot.id.clone(), fingerprint);
+                let active_workers = self.collect_active_workers(&conn, &bot)?;
+                let pending_waits = BotWaitRepository::list_by_bot(&conn, &bot.id, true)?;
+                let expression = self.compute_expression_from_parts(
+                    &conn,
+                    &bot,
+                    &needs_you,
+                    &active_workers,
+                    &pending_waits,
+                    &links,
+                )?;
+                self.emit(BotEvent::NeedsYouUpdated {
+                    bot_id: bot.id.clone(),
+                    pending_count,
+                });
+                self.emit(BotEvent::BotExpressionChanged {
+                    bot_id: bot.id.clone(),
+                    expression,
+                });
+                Ok(())
+            })();
+            if let Err(error) = bot_reconcile {
+                tracing::warn!(
+                    target: "vibex_desktop_runtime",
+                    bot_id = %bot.id,
+                    error = %error,
+                    "failed to reconcile permission NeedsYou state for bot; continuing"
+                );
             }
-            last_emitted_fingerprints.insert(bot.id.clone(), fingerprint);
-            let active_workers = self.collect_active_workers(&conn, &bot)?;
-            let pending_waits = BotWaitRepository::list_by_bot(&conn, &bot.id, true)?;
-            let expression = self.compute_expression_from_parts(
-                &conn,
-                &bot,
-                &needs_you,
-                &active_workers,
-                &pending_waits,
-                &links,
-            )?;
-            self.emit(BotEvent::NeedsYouUpdated {
-                bot_id: bot.id.clone(),
-                pending_count,
-            });
-            self.emit(BotEvent::BotExpressionChanged {
-                bot_id: bot.id,
-                expression,
-            });
         }
         Ok(())
     }
@@ -38249,5 +38316,100 @@ mod tests {
             .find(|t| t.session_id == topic_a_sid)
             .expect("Topic A summary");
         assert_eq!(summary_a.pending_attention_count, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_bot_statuses_and_home_sessions_tolerate_unrecognized_future_bot_session_kind() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot: bot_a,
+            home_sid: bot_a_home_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let bot_b = bots
+            .create_bot(CreateBotRequest {
+                name: "Peer Bot".to_string(),
+                description: None,
+                template_id: None,
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create second bot");
+        let bot_b_home_sid = bot_b
+            .home_session_id
+            .clone()
+            .expect("bot B home session id");
+
+        // Inject a future unrecognized bot_sessions.kind row on bot_b as if written
+        // by a newer Vibex release sharing the same SQLite database.
+        {
+            let conn = bots.service.open().expect("open db");
+            let now = unix_timestamp_ms();
+            let future_sid = VibexSessionId::new();
+            let home_session = SessionRepository::get(&conn, &bot_b_home_sid)
+                .expect("read bot B home session")
+                .expect("bot B home session exists");
+            SessionRepository::insert(
+                &conn,
+                &AgentSession {
+                    id: future_sid.clone(),
+                    title: "Future Kind Session".to_string(),
+                    project_id: home_session.project_id,
+                    workspace_id: home_session.workspace_id,
+                    workspace_root: home_session.workspace_root,
+                    workspace_mode: home_session.workspace_mode,
+                    agent_id: home_session.agent_id,
+                    state: AgentSessionState::Idle,
+                    safety: home_session.safety,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    last_message_at_ms: now,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    tools: Default::default(),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                },
+            )
+            .expect("insert future kind agent session");
+            conn.execute(
+                "INSERT INTO bot_sessions (bot_id, session_id, kind, external_ref, is_home, created_at_ms)
+                 VALUES (?1, ?2, 'future_session_kind_v99', NULL, 0, ?3)",
+                rusqlite::params![bot_b.id.as_str(), future_sid.as_str(), now],
+            )
+            .expect("insert future kind bot_sessions row");
+        }
+
+        let statuses = bots
+            .list_bot_statuses()
+            .expect("list_bot_statuses must succeed despite future bot_sessions.kind");
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses.iter().any(|s| s.bot.id == bot_a.id));
+        assert!(statuses.iter().any(|s| s.bot.id == bot_b.id));
+
+        let bot_a_topics = bots
+            .list_home_sessions(&bot_a.id)
+            .expect("bot A home sessions");
+        assert!(bot_a_topics.iter().any(|t| t.session_id == bot_a_home_sid));
+
+        let bot_b_topics = bots
+            .list_home_sessions(&bot_b.id)
+            .expect("bot B home sessions must still load");
+        assert!(bot_b_topics.iter().any(|t| t.session_id == bot_b_home_sid));
+
+        let _ = bots
+            .list_needs_you(None)
+            .expect("global list_needs_you must succeed");
     }
 }
