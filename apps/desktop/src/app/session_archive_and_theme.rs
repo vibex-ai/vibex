@@ -1858,7 +1858,7 @@ impl VibexWorkbench {
     }
 
     pub(super) fn sync_agent_streaming_surface_visibility(&mut self) {
-        let visible = self.bot_shell.bot_mode
+        let visible = self.is_bot_stage_open()
             || (self.ui_state.workbench.active_tab == "agent" && !self.new_session_open);
         let was_visible = self
             .agent_streaming_surface_visible
@@ -1925,6 +1925,8 @@ impl VibexWorkbench {
             _ => "agent".to_string(),
         };
         self.sync_agent_streaming_surface_visibility();
+        self.sync_activity_rail_stage_auto_collapse(self.is_stage_page_open());
+        self.sync_bot_browser_surface_activity(cx);
         if self.ui_state.workbench.active_tab != "agent" {
             self.clear_suggestions();
         }
@@ -4236,15 +4238,7 @@ impl VibexWorkbench {
     }
 
     pub(in crate::app) fn open_management(&mut self, cx: &mut Context<Self>) {
-        self.bot_shell.mode_manually_chosen = true;
-        let exited_bot_mode = self.bot_shell.bot_mode;
-        if exited_bot_mode {
-            self.bot_shell.bot_mode = false;
-            self.bot_shell.nsh_subview = None;
-            self.bot_shell.nsh_file_preview = None;
-            self.bot_shell.nsh_idle_review_open = false;
-            self.pause_bot_nsh_host();
-        }
+        let left_bot_stage = self.prepare_leave_bot_stage_for_page(cx);
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
@@ -4252,11 +4246,11 @@ impl VibexWorkbench {
         self.new_session_error = None;
         self.clear_suggestions();
         if self.ui_state.workbench.active_tab == "management" {
-            if exited_bot_mode {
+            if left_bot_stage {
                 self.management_view
                     .update(cx, |management, cx| management.trigger_page_enter(cx));
             }
-            if sidebar_was_open || exited_bot_mode {
+            if sidebar_was_open || left_bot_stage {
                 cx.notify();
             }
             return;
@@ -4265,6 +4259,7 @@ impl VibexWorkbench {
         self.usage_session_filter = None;
         self.ui_state.workbench.active_tab = "management".to_string();
         self.sync_agent_streaming_surface_visibility();
+        self.sync_bot_browser_surface_activity(cx);
         self.queue_ui_state();
         self.management_view.update(cx, |management, cx| {
             management.collapse_dismissed_route_group_recommendations(cx);
@@ -4286,15 +4281,7 @@ impl VibexWorkbench {
         session_filter: Option<VibexSessionId>,
         cx: &mut Context<Self>,
     ) {
-        self.bot_shell.mode_manually_chosen = true;
-        let exited_bot_mode = self.bot_shell.bot_mode;
-        if exited_bot_mode {
-            self.bot_shell.bot_mode = false;
-            self.bot_shell.nsh_subview = None;
-            self.bot_shell.nsh_file_preview = None;
-            self.bot_shell.nsh_idle_review_open = false;
-            self.pause_bot_nsh_host();
-        }
+        let left_bot_stage = self.prepare_leave_bot_stage_for_page(cx);
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
@@ -4304,11 +4291,11 @@ impl VibexWorkbench {
         if self.ui_state.workbench.active_tab == "usage"
             && self.usage_session_filter == session_filter
         {
-            if exited_bot_mode {
+            if left_bot_stage {
                 self.usage_view
                     .update(cx, |usage, cx| usage.trigger_page_enter(cx));
             }
-            if sidebar_was_open || exited_bot_mode {
+            if sidebar_was_open || left_bot_stage {
                 cx.notify();
             }
             return;
@@ -4317,6 +4304,7 @@ impl VibexWorkbench {
         self.ui_state.workbench.active_tab = "usage".to_string();
         self.usage_session_filter = session_filter.clone();
         self.sync_agent_streaming_surface_visibility();
+        self.sync_bot_browser_surface_activity(cx);
         self.queue_ui_state();
         self.sync_usage_view_backends(cx);
         self.usage_view.update(cx, |usage, cx| {
@@ -4611,15 +4599,7 @@ impl VibexWorkbench {
         open_create_pr: bool,
         cx: &mut Context<Self>,
     ) {
-        self.bot_shell.mode_manually_chosen = true;
-        let exited_bot_mode = self.bot_shell.bot_mode;
-        if exited_bot_mode {
-            self.bot_shell.bot_mode = false;
-            self.bot_shell.nsh_subview = None;
-            self.bot_shell.nsh_file_preview = None;
-            self.bot_shell.nsh_idle_review_open = false;
-            self.pause_bot_nsh_host();
-        }
+        let left_bot_stage = self.prepare_leave_bot_stage_for_page(cx);
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
@@ -4655,7 +4635,7 @@ impl VibexWorkbench {
                     hub.set_all_projects_scope_false();
                 }
                 hub.activate(resolved_ws.clone(), None, false, cx);
-                if exited_bot_mode {
+                if left_bot_stage {
                     hub.trigger_page_enter(cx);
                 }
             });
@@ -4667,7 +4647,7 @@ impl VibexWorkbench {
                 self.ui_state.workbench.repo_hub = self.forge_hub_view.read(cx).persisted_state();
                 self.queue_ui_state();
             }
-            if sidebar_was_open || exited_bot_mode {
+            if sidebar_was_open || left_bot_stage {
                 cx.notify();
             }
             return;
@@ -4675,6 +4655,7 @@ impl VibexWorkbench {
         self.sync_current_navigation_entry();
         self.ui_state.workbench.active_tab = "forge".to_string();
         self.sync_agent_streaming_surface_visibility();
+        self.sync_bot_browser_surface_activity(cx);
         self.sync_config_target_views(cx);
         self.forge_hub_view.update(cx, |hub, cx| {
             if explicit_workspace {
@@ -4727,15 +4708,7 @@ impl VibexWorkbench {
         if !self.ui_state.developer.workflows_beta {
             return;
         }
-        self.bot_shell.mode_manually_chosen = true;
-        let exited_bot_mode = self.bot_shell.bot_mode;
-        if exited_bot_mode {
-            self.bot_shell.bot_mode = false;
-            self.bot_shell.nsh_subview = None;
-            self.bot_shell.nsh_file_preview = None;
-            self.bot_shell.nsh_idle_review_open = false;
-            self.pause_bot_nsh_host();
-        }
+        let left_bot_stage = self.prepare_leave_bot_stage_for_page(cx);
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
@@ -4747,7 +4720,7 @@ impl VibexWorkbench {
             self.sync_config_target_views(cx);
             self.workflow_flowchart_view
                 .update(cx, |wf, cx| wf.activate(cx));
-            if sidebar_was_open || exited_bot_mode {
+            if sidebar_was_open || left_bot_stage {
                 cx.notify();
             }
             return;
@@ -4755,6 +4728,7 @@ impl VibexWorkbench {
         self.sync_current_navigation_entry();
         self.ui_state.workbench.active_tab = "workflows".to_string();
         self.sync_agent_streaming_surface_visibility();
+        self.sync_bot_browser_surface_activity(cx);
         self.queue_ui_state();
         self.sync_config_target_views(cx);
         self.workflow_flowchart_view
@@ -11206,14 +11180,13 @@ impl VibexWorkbench {
                     .group(group_id)
                     .map(|group| (group_id.to_string(), group.clone()))
             });
-        let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
+        let management_open = self.ui_state.workbench.active_tab == "management";
         let management_loading = management_open && self.management_refresh_in_flight;
-        let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
+        let usage_open = self.ui_state.workbench.active_tab == "usage";
         let usage_loading = usage_open && self.usage_refresh_in_flight;
-        let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
+        let forge_open = self.ui_state.workbench.active_tab == "forge";
         let forge_loading = forge_open && self.forge_refresh_in_flight;
-        let workflows_open = !bot_mode
-            && self.ui_state.developer.workflows_beta
+        let workflows_open = self.ui_state.developer.workflows_beta
             && self.ui_state.workbench.active_tab == "workflows";
         let workflows_loading = workflows_open && self.workflow_refresh_in_flight;
         let show_surface_refresh = management_open || usage_open || forge_open || workflows_open;

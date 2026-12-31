@@ -2309,8 +2309,8 @@ impl VibexWorkbench {
         home_sid: VibexSessionId,
         cx: &mut Context<Self>,
     ) {
-        self.bot_shell.mark_topic_session_read(bot_id, &home_sid);
-        if self.ui_state.workbench.active_tab == "agent" {
+        if self.is_bot_stage_open() {
+            self.bot_shell.mark_topic_session_read(bot_id, &home_sid);
             self.select_session_with_history(home_sid, false, cx);
         } else {
             self.selected_session_id = Some(home_sid);
@@ -2610,7 +2610,7 @@ impl VibexWorkbench {
             return;
         }
 
-        if self.bot_shell.bot_mode {
+        if self.is_bot_stage_open() {
             let preserved_non_focal_tab = if self.is_sidebar_instance_tabs_view_active() {
                 self.sidebar_multi_instance_selected_tab_id
                     .clone()
@@ -2646,6 +2646,25 @@ impl VibexWorkbench {
             }
             if let Some(tab_id) = preserved_non_focal_tab {
                 self.sidebar_multi_instance_selected_tab_id = Some(tab_id);
+            }
+        } else if self.bot_shell.bot_mode {
+            // Bot sidebar stays active while a full-stage page is open; keep
+            // stale targets updated passively without leaving the stage page.
+            let valid = match &self.bot_shell.space_target {
+                Some(BotSpaceTarget::Bot(id)) => {
+                    self.bot_shell.statuses.iter().any(|s| &s.bot.id == id)
+                }
+                Some(BotSpaceTarget::Room(id)) => {
+                    self.bot_shell.bot_rooms.iter().any(|r| &r.id == id)
+                }
+                Some(BotSpaceTarget::PeerBot { .. }) => true,
+                Some(BotSpaceTarget::NewGroup) => true,
+                None => false,
+            };
+            if !valid {
+                let first = self.bot_shell.statuses.first().map(|s| s.bot.id.clone());
+                self.bot_shell.space_target = first.clone().map(BotSpaceTarget::Bot);
+                self.bot_shell.selected_bot_id = first;
             }
         } else {
             // Never allow a Bot home session to remain selected in Projects mode
@@ -2728,7 +2747,7 @@ impl VibexWorkbench {
                         cx.notify();
                     }
                     BotEvent::RoomReplyCompleted { room_id, bot_id } => {
-                        let viewing_room = this.bot_shell.bot_mode
+                        let viewing_room = this.is_bot_stage_open()
                             && this.bot_shell.space_target.as_ref()
                                 == Some(&BotSpaceTarget::Room(room_id.clone()));
                         let had_visible_reply = this.bot_shell.record_room_reply_completed(
@@ -2780,7 +2799,7 @@ impl VibexWorkbench {
                         this.bot_shell.noop_sessions.insert(session_id);
                     }
                     BotEvent::BotUpdated { bot } => {
-                        let viewing_bot = this.bot_shell.bot_mode
+                        let viewing_bot = this.is_bot_stage_open()
                             && this.bot_shell.space_target.as_ref()
                                 == Some(&BotSpaceTarget::Bot(bot.id.clone()));
                         if let Some(home_sid) = bot.home_session_id.clone() {
@@ -2914,7 +2933,7 @@ impl VibexWorkbench {
                 continue;
             }
 
-            let viewing_topic = self.bot_shell.bot_mode
+            let viewing_topic = self.is_bot_stage_open()
                 && self.bot_shell.space_target.as_ref()
                     == Some(&BotSpaceTarget::Bot(bot_id.clone()))
                 && self.bot_shell.active_session_id_for_bot(&bot_id).as_ref()
@@ -3589,7 +3608,7 @@ impl VibexWorkbench {
         if !self.ui_state.bot_sidebar.enabled {
             return;
         }
-        if !self.bot_shell.bot_mode {
+        if !self.is_bot_stage_open() {
             self.enter_bot_mode(cx);
         }
         self.bot_shell.nsh_subview = None;
@@ -3656,7 +3675,7 @@ impl VibexWorkbench {
                             previous_home_session_id,
                             &session.id,
                         );
-                        let viewing_target_bot = this.bot_shell.bot_mode
+                        let viewing_target_bot = this.is_bot_stage_open()
                             && this.bot_shell.space_target.as_ref()
                                 == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
                         if viewing_target_bot && let Some(host) = this.bot_shell.nsh_host.as_ref() {
@@ -3747,7 +3766,7 @@ impl VibexWorkbench {
                 match result {
                     Ok(Ok(session)) => {
                         this.bot_shell.clear_fresh_chat_undo_target(&target_bot_id);
-                        let viewing_target_bot = this.bot_shell.bot_mode
+                        let viewing_target_bot = this.is_bot_stage_open()
                             && this.bot_shell.space_target.as_ref()
                                 == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
                         if viewing_target_bot && let Some(host) = this.bot_shell.nsh_host.as_ref() {
@@ -4021,7 +4040,7 @@ impl VibexWorkbench {
                 self.bot_shell
                     .selected_session_by_bot
                     .remove(&target_bot_id);
-                let viewing_target_bot = self.bot_shell.bot_mode
+                let viewing_target_bot = self.is_bot_stage_open()
                     && self.bot_shell.space_target.as_ref()
                         == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
                 if viewing_target_bot {
@@ -4142,7 +4161,7 @@ impl VibexWorkbench {
                 .remove(&target_bot_id);
         }
         if was_selected_for_bot || was_selected_globally {
-            let viewing_target_bot = self.bot_shell.bot_mode
+            let viewing_target_bot = self.is_bot_stage_open()
                 && self.bot_shell.space_target.as_ref()
                     == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
             if viewing_target_bot {
@@ -5160,7 +5179,16 @@ impl VibexWorkbench {
         self.bot_shell.mode_manually_chosen = true;
         self.settings_open = false;
         self.new_session_open = false;
+        let primary_tab_changed = self.ui_state.workbench.active_tab != "agent";
+        if primary_tab_changed {
+            self.sync_current_navigation_entry();
+            self.usage_session_filter = None;
+            self.ui_state.workbench.active_tab = "agent".to_string();
+            self.queue_ui_state();
+        }
+        self.sync_activity_rail_stage_auto_collapse(false);
         self.sync_agent_streaming_surface_visibility();
+        self.sync_bot_browser_surface_activity(cx);
         self.bot_shell.action_error = None;
         if self.runtime_catalog.is_none() {
             self.load_agent_runtime_catalog(cx);
@@ -5182,7 +5210,13 @@ impl VibexWorkbench {
                 || self.runtime_pool.has_online_client(&target_rt);
             if target_online && self.runtime_switch_pending.is_none() {
                 self.select_scoped_bot_target(target_rt, PendingScopedBotTarget::Default, cx);
+                if primary_tab_changed {
+                    self.push_current_navigation_entry();
+                }
                 return;
+            }
+            if primary_tab_changed {
+                self.push_current_navigation_entry();
             }
             cx.notify();
             return;
@@ -5205,6 +5239,9 @@ impl VibexWorkbench {
         } else if let Some(BotSpaceTarget::Room(room_id)) = self.bot_shell.space_target.clone() {
             self.select_bot_space_room(room_id, cx);
         }
+        if primary_tab_changed {
+            self.push_current_navigation_entry();
+        }
         cx.notify();
     }
 
@@ -5219,6 +5256,14 @@ impl VibexWorkbench {
         } else {
             None
         };
+        let keep_stage_page = !self.ui_state.bot_sidebar.enabled && self.is_stage_page_open();
+        let primary_tab_changed = !keep_stage_page && self.ui_state.workbench.active_tab != "agent";
+        if primary_tab_changed {
+            self.sync_current_navigation_entry();
+            self.usage_session_filter = None;
+            self.ui_state.workbench.active_tab = "agent".to_string();
+            self.queue_ui_state();
+        }
         self.bot_shell.bot_mode = false;
         self.bot_shell.mode_manually_chosen = true;
         self.bot_shell.nsh_subview = None;
@@ -5231,13 +5276,33 @@ impl VibexWorkbench {
             self.stop_bot_nsh_host(cx);
         }
         self.sync_agent_streaming_surface_visibility();
+        self.sync_bot_browser_surface_activity(cx);
+        if !keep_stage_page {
+            self.sync_activity_rail_stage_auto_collapse(false);
+        }
 
         let active_is_bot = self
             .selected_session_id
             .as_ref()
             .or(self.view_session_id.as_ref())
             .is_some_and(|sid| self.is_bot_session(sid));
-        if active_is_bot {
+        if keep_stage_page {
+            if active_is_bot {
+                self.selected_session_id = self
+                    .bot_shell
+                    .last_non_bot_session_id
+                    .clone()
+                    .filter(|sid| {
+                        self.sessions.iter().any(|s| &s.id == sid) && !self.is_bot_session(sid)
+                    })
+                    .or_else(|| {
+                        self.sessions
+                            .iter()
+                            .find(|s| !self.is_bot_session_record(s))
+                            .map(|s| s.id.clone())
+                    });
+            }
+        } else if active_is_bot {
             self.restore_non_bot_session_for_projects(cx);
         } else if self.ui_state.workbench.active_tab == "agent" && !self.new_session_open {
             if let Some(session_id) = self.selected_session_id.clone() {
@@ -5253,6 +5318,9 @@ impl VibexWorkbench {
             } else if !self.sessions.is_empty() {
                 self.restore_non_bot_session_for_projects(cx);
             }
+        }
+        if primary_tab_changed {
+            self.push_current_navigation_entry();
         }
         if let Some(tab_id) = preserved_non_focal_tab {
             self.sidebar_multi_instance_selected_tab_id = Some(tab_id);
@@ -5403,6 +5471,7 @@ impl VibexWorkbench {
         self.bot_shell.mode_manually_chosen = true;
         self.settings_open = false;
         self.new_session_open = false;
+        self.return_to_bot_stage(cx);
         self.bot_shell.pending_scoped_target = Some((runtime_id.clone(), target));
         if already_active {
             self.refresh_bots_snapshot(cx);
@@ -5419,6 +5488,8 @@ impl VibexWorkbench {
     ) {
         if !self.bot_shell.bot_mode {
             self.enter_bot_mode(cx);
+        } else {
+            self.return_to_bot_stage(cx);
         }
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
@@ -5571,6 +5642,7 @@ impl VibexWorkbench {
     }
 
     pub(super) fn select_bot_space_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        self.dismiss_sidebar_for_navigation();
         self.bot_shell.action_error = None;
         self.bot_shell.copy_notice = None;
         self.bot_shell.export_notice = None;
@@ -5598,6 +5670,7 @@ impl VibexWorkbench {
         } else {
             self.bot_shell.unread_bot_counts.remove(&bot_id);
         }
+        self.return_to_bot_stage(cx);
         self.auto_mark_visible_needs_you_read(&bot_id, cx);
         self.notify_sidebar_surface(cx);
         cx.notify();
@@ -5672,19 +5745,24 @@ impl VibexWorkbench {
             || self.view_session_id.as_ref() != Some(&session_id)
         {
             self.select_session(session_id, cx);
+        } else {
+            self.dismiss_sidebar_for_navigation();
         }
+        self.return_to_bot_stage(cx);
         self.auto_mark_visible_needs_you_read(&bot_id_for_read, cx);
         self.notify_sidebar_surface(cx);
         cx.notify();
     }
 
     pub(super) fn select_bot_space_room(&mut self, room_id: String, cx: &mut Context<Self>) {
+        self.dismiss_sidebar_for_navigation();
         self.close_bot_canvas_preview(cx);
         self.reclaim_bot_canvases_outside_session(None, cx);
         self.bot_shell.action_error = None;
         self.bot_shell.unread_room_counts.remove(&room_id);
         self.bot_shell.space_target = Some(BotSpaceTarget::Room(room_id.clone()));
         self.bot_shell.prepare_room_selection(&room_id);
+        self.return_to_bot_stage(cx);
         self.refresh_bot_room_messages(room_id, cx);
         self.notify_sidebar_surface(cx);
         cx.notify();
@@ -6663,7 +6741,7 @@ impl VibexWorkbench {
     }
 
     fn auto_mark_visible_needs_you_read(&mut self, bot_id: &BotId, cx: &mut Context<Self>) {
-        if !self.bot_shell.bot_mode {
+        if !self.is_bot_stage_open() {
             return;
         }
         let unread_keys: Vec<String> = self

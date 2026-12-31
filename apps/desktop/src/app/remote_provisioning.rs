@@ -10243,7 +10243,8 @@ impl VibexWorkbench {
         if target.is_empty() {
             return;
         }
-        let in_bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let in_bot_mode = self.is_bot_sidebar_active();
+        let bot_stage_open = self.is_bot_stage_open();
         let in_tabs_view = self.is_sidebar_instance_tabs_view_active();
         if restore_scroll
             && in_tabs_view
@@ -10264,7 +10265,7 @@ impl VibexWorkbench {
         }
         let target_differs_from_focal = target != self.runtime_registry.active_runtime_id()
             || (target != LOCAL_RUNTIME_ID && self.remote_client.is_none());
-        let should_sync_bot_canvas = in_bot_mode
+        let should_sync_bot_canvas = bot_stage_open
             && in_tabs_view
             && target_differs_from_focal
             && self.runtime_switch_pending.is_none()
@@ -10273,7 +10274,7 @@ impl VibexWorkbench {
                 || self.runtime_pool.has_online_client(target));
         let should_switch_focal_runtime = restore_scroll
             && in_tabs_view
-            && !in_bot_mode
+            && !bot_stage_open
             && target_differs_from_focal
             && self.runtime_switch_pending.is_none();
         let current_tab = self

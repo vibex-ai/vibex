@@ -424,9 +424,8 @@ impl VibexWorkbench {
             initial_bot_shell.bot_mode = true;
             initial_bot_shell.last_non_bot_session_id = selected_session_id.clone();
         }
-        let agent_streaming_surface_visible = Arc::new(AtomicBool::new(
-            initial_bot_mode || ui_state.workbench.active_tab == "agent",
-        ));
+        let agent_streaming_surface_visible =
+            Arc::new(AtomicBool::new(ui_state.workbench.active_tab == "agent"));
         // The view store is built from the persisted content width before
         // `ui_state` moves into the workbench.
         let initial_content_width = ui_state.session.content_width;

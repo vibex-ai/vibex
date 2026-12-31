@@ -2174,7 +2174,7 @@ impl VibexWorkbench {
             return;
         }
         if repaint.shell
-            || (self.bot_shell.bot_mode && (repaint.timeline || repaint.timeline_surface_only))
+            || (self.is_bot_stage_open() && (repaint.timeline || repaint.timeline_surface_only))
         {
             cx.notify();
             return;
@@ -3665,12 +3665,13 @@ impl VibexWorkbench {
             self.ui_state.workbench.active_tab = "agent".to_string();
             self.sync_agent_streaming_surface_visibility();
         }
-        let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
-        let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
-        let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
-        let workflows_open = !bot_mode
-            && self.ui_state.developer.workflows_beta
+        let management_open = self.ui_state.workbench.active_tab == "management";
+        let usage_open = self.ui_state.workbench.active_tab == "usage";
+        let forge_open = self.ui_state.workbench.active_tab == "forge";
+        let workflows_open = self.ui_state.developer.workflows_beta
             && self.ui_state.workbench.active_tab == "workflows";
+        let bot_stage_open =
+            bot_mode && !management_open && !usage_open && !forge_open && !workflows_open;
         let next_stage_vis = (management_open, usage_open, forge_open);
         if next_stage_vis != self.last_nsh_stage_visibility {
             let (prev_mgmt, prev_usage, prev_forge) = self.last_nsh_stage_visibility;
@@ -3842,7 +3843,7 @@ impl VibexWorkbench {
         if management_open || usage_open || forge_open || workflows_open || !new_session_open {
             self.new_session_agent_tabs_revealed = None;
         }
-        let center_content: AnyElement = if bot_mode {
+        let center_content: AnyElement = if bot_stage_open {
             let main = self.render_bot_nsh_main(window, cx);
             if let Some(plugin_slot) = self.plugin_slots.render_bot_plugin_slot(cx) {
                 h_flex()

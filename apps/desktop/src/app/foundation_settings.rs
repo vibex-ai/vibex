@@ -7639,7 +7639,7 @@ impl Render for VibexWorkbench {
                         modifiers.control && !modifiers.platform
                     };
                 if is_copy_shortcut
-                    && this.bot_shell.bot_mode
+                    && this.is_bot_stage_open()
                     && this.copy_active_bot_bubble_selection(window, cx)
                 {
                     cx.stop_propagation();

@@ -8382,6 +8382,7 @@ impl VibexWorkbench {
             self.sync_current_navigation_entry();
             self.usage_session_filter = None;
             self.ui_state.workbench.active_tab = "agent".to_string();
+            self.sync_activity_rail_stage_auto_collapse(false);
             self.queue_ui_state();
         }
         self.select_session_with_history(session_id.clone(), !primary_tab_changed, cx);
@@ -8574,7 +8575,7 @@ impl VibexWorkbench {
             });
         }
         if !navigation_changed
-            && (self.bot_shell.bot_mode
+            && (self.is_bot_stage_open()
                 || !should_defer_timeline_streaming_work(
                     &self.ui_state.workbench.active_tab,
                     self.new_session_open,
@@ -8965,7 +8966,7 @@ impl VibexWorkbench {
                                     cx,
                                 );
                             }
-                            if this.bot_shell.bot_mode
+                            if this.is_bot_stage_open()
                                 || !should_defer_timeline_streaming_work(
                                     &this.ui_state.workbench.active_tab,
                                     this.new_session_open,
@@ -9166,7 +9167,7 @@ impl VibexWorkbench {
                                     cx,
                                 );
                             }
-                            if this.bot_shell.bot_mode
+                            if this.is_bot_stage_open()
                                 || !should_defer_timeline_streaming_work(
                                     &this.ui_state.workbench.active_tab,
                                     this.new_session_open,
@@ -9174,7 +9175,7 @@ impl VibexWorkbench {
                             {
                                 this.rebuild_timeline_sizes();
                             }
-                            if this.bot_shell.bot_mode
+                            if this.is_bot_stage_open()
                                 || !should_defer_timeline_streaming_work(
                                     &this.ui_state.workbench.active_tab,
                                     this.new_session_open,
@@ -9939,7 +9940,7 @@ impl VibexWorkbench {
                                         }
                                     }
                                     if selected_projection_changed
-                                        && (this.bot_shell.bot_mode
+                                        && (this.is_bot_stage_open()
                                             || !should_defer_timeline_streaming_work(
                                                 &this.ui_state.workbench.active_tab,
                                                 this.new_session_open,
@@ -9948,7 +9949,9 @@ impl VibexWorkbench {
                                         this.refresh_last_timeline_size();
                                     }
                                     RuntimeUiRepaint::from_bool(
-                                        (this.bot_shell.bot_mode && (changed || bot_topic_changed))
+                                        (this.is_bot_stage_open()
+                                            && (changed || bot_topic_changed))
+                                            || (this.is_bot_sidebar_active() && bot_topic_changed)
                                             || session_update_should_repaint(
                                                 &this.ui_state.workbench.active_tab,
                                                 this.new_session_open,
@@ -10009,7 +10012,7 @@ impl VibexWorkbench {
         events: Vec<TimelineLiveEvent>,
         cx: &mut Context<Self>,
     ) -> RuntimeUiRepaint {
-        let defer_streaming_work = !self.bot_shell.bot_mode
+        let defer_streaming_work = !self.is_bot_stage_open()
             && should_defer_timeline_streaming_work(
                 &self.ui_state.workbench.active_tab,
                 self.new_session_open,
@@ -10267,9 +10270,12 @@ impl VibexWorkbench {
             }
         }
         // Embedded NSH Bot Space renders from `VibexWorkbench::render` ->
-        // `ensure_bot_nsh_host`, so streaming timeline updates in Bot mode must
-        // request a shell repaint to push live chunks into the NSH bridge.
-        if self.bot_shell.bot_mode && (timeline_changed || refetch_pending || bot_unread_changed) {
+        // `ensure_bot_nsh_host`, so streaming timeline updates in Bot stage (or
+        // unread updates while the Bot sidebar is visible behind a stage page)
+        // must request a shell repaint to push updates into the NSH bridge.
+        if (self.is_bot_stage_open() && (timeline_changed || refetch_pending || bot_unread_changed))
+            || (self.is_bot_sidebar_active() && bot_unread_changed)
+        {
             return RuntimeUiRepaint::shell();
         }
         let mut repaint = timeline_batch_repaint_narrowed(
@@ -10976,7 +10982,7 @@ impl VibexWorkbench {
                         })
                     && self.clear_turn_scoped_active_controls(session_id.as_str());
                 if selected_projection_changed
-                    && (self.bot_shell.bot_mode
+                    && (self.is_bot_stage_open()
                         || !should_defer_timeline_streaming_work(
                             &self.ui_state.workbench.active_tab,
                             self.new_session_open,
@@ -10984,7 +10990,8 @@ impl VibexWorkbench {
                 {
                     self.refresh_last_timeline_size();
                 }
-                (self.bot_shell.bot_mode && (changed || control_cleared || bot_topic_changed))
+                (self.is_bot_stage_open() && (changed || control_cleared || bot_topic_changed))
+                    || (self.is_bot_sidebar_active() && bot_topic_changed)
                     || session_update_should_repaint(
                         &self.ui_state.workbench.active_tab,
                         self.new_session_open,
@@ -11249,7 +11256,7 @@ impl VibexWorkbench {
                 skipped,
                 refetch,
             } => {
-                let defer_streaming_work = !self.bot_shell.bot_mode
+                let defer_streaming_work = !self.is_bot_stage_open()
                     && should_defer_timeline_streaming_work(
                         &self.ui_state.workbench.active_tab,
                         self.new_session_open,

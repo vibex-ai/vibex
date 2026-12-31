@@ -248,6 +248,8 @@ impl VibexWorkbench {
             if hiding_active {
                 self.ui_state.workbench.active_tab = "agent".to_string();
                 self.sync_agent_streaming_surface_visibility();
+                self.sync_activity_rail_stage_auto_collapse(false);
+                self.sync_bot_browser_surface_activity(cx);
             }
         }
         self.queue_ui_state();
@@ -284,8 +286,60 @@ impl VibexWorkbench {
         }
     }
 
+    pub(in crate::app) fn is_bot_sidebar_active(&self) -> bool {
+        self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode
+    }
+
+    pub(in crate::app) fn is_stage_page_open(&self) -> bool {
+        matches!(
+            self.ui_state.workbench.active_tab.as_str(),
+            "management" | "usage" | "forge"
+        ) || (self.ui_state.developer.workflows_beta
+            && self.ui_state.workbench.active_tab == "workflows")
+    }
+
+    pub(in crate::app) fn is_bot_stage_open(&self) -> bool {
+        self.is_bot_sidebar_active() && !self.is_stage_page_open()
+    }
+
+    /// Dismisses transient Bot main-stage surfaces when opening a full-stage
+    /// page (`Config Center`, `Usage Statistics`, `Repo Hub`, `Workflows`)
+    /// while preserving `bot_shell.bot_mode` so the left sidebar stays on Bots.
+    pub(in crate::app) fn prepare_leave_bot_stage_for_page(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let left_bot_stage = self.is_bot_stage_open();
+        if left_bot_stage {
+            self.bot_shell.nsh_idle_review_open = false;
+            self.pause_bot_canvases(cx);
+            if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+                host.bridge
+                    .dismiss_overlays(vibex_bot_ui::OverlayDismissScope::Main);
+            }
+        }
+        left_bot_stage
+    }
+
+    /// Leaves any full-stage page and restores the Bot Space center stage
+    /// without altering the remembered `Bots` sidebar domain.
+    pub(in crate::app) fn return_to_bot_stage(&mut self, cx: &mut Context<Self>) -> bool {
+        let left_stage_page = self.ui_state.workbench.active_tab != "agent";
+        if left_stage_page {
+            self.sync_current_navigation_entry();
+            self.usage_session_filter = None;
+            self.ui_state.workbench.active_tab = "agent".to_string();
+            self.sync_agent_streaming_surface_visibility();
+            self.queue_ui_state();
+            self.push_current_navigation_entry();
+        }
+        self.sync_activity_rail_stage_auto_collapse(false);
+        self.sync_bot_browser_surface_activity(cx);
+        left_stage_page
+    }
+
     pub(in crate::app) fn activate_projects_domain_from_rail(&mut self, cx: &mut Context<Self>) {
-        let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let bot_mode = self.is_bot_sidebar_active();
         let already_projects = !bot_mode && self.ui_state.workbench.active_tab == "agent";
         if already_projects {
             self.sidebar_auto_collapsed_for_stage = false;
@@ -293,13 +347,19 @@ impl VibexWorkbench {
             return;
         }
         self.bot_shell.mode_manually_chosen = true;
-        if bot_mode {
-            self.exit_bot_mode(cx);
-        }
-        if self.ui_state.workbench.active_tab != "agent" {
+        let primary_tab_changed = self.ui_state.workbench.active_tab != "agent";
+        if primary_tab_changed {
+            self.sync_current_navigation_entry();
+            self.usage_session_filter = None;
             self.ui_state.workbench.active_tab = "agent".to_string();
             self.sync_agent_streaming_surface_visibility();
             self.queue_ui_state();
+        }
+        if bot_mode {
+            self.exit_bot_mode(cx);
+        }
+        if primary_tab_changed {
+            self.push_current_navigation_entry();
         }
         self.sync_activity_rail_stage_auto_collapse(false);
         cx.notify();
@@ -309,7 +369,7 @@ impl VibexWorkbench {
         if !self.ui_state.bot_sidebar.enabled {
             return;
         }
-        if self.bot_shell.bot_mode {
+        if self.is_bot_stage_open() {
             self.sidebar_auto_collapsed_for_stage = false;
             self.toggle_sidebar(cx);
             return;
@@ -345,12 +405,15 @@ impl VibexWorkbench {
         let bot_enabled = self.ui_state.bot_sidebar.enabled;
         let bot_mode = bot_enabled && self.bot_shell.bot_mode;
         let active_tab = self.ui_state.workbench.active_tab.as_str();
-        let projects_selected = !bot_mode && active_tab == "agent";
-        let management_selected = !bot_mode && active_tab == "management";
-        let usage_selected = !bot_mode && active_tab == "usage";
-        let forge_selected = !bot_mode && active_tab == "forge";
+        let management_selected = active_tab == "management";
+        let usage_selected = active_tab == "usage";
+        let forge_selected = active_tab == "forge";
         let workflows_selected =
-            !bot_mode && self.ui_state.developer.workflows_beta && active_tab == "workflows";
+            self.ui_state.developer.workflows_beta && active_tab == "workflows";
+        let stage_page_selected =
+            management_selected || usage_selected || forge_selected || workflows_selected;
+        let projects_selected = !bot_mode && !stage_page_selected;
+        let bots_selected = bot_mode && !stage_page_selected;
         let strings = self.strings();
         let btn_variant = sidebar_ghost_variant(cx);
 
@@ -406,7 +469,7 @@ impl VibexWorkbench {
                     .statuses
                     .iter()
                     .any(|status| status.unread_count > 0);
-            let bots_tip = if bot_mode && sidebar_docked {
+            let bots_tip = if bots_selected && sidebar_docked {
                 locale::text(
                     "Bots (click to collapse sidebar)",
                     "Bots（点击收起目录栏）",
@@ -434,7 +497,7 @@ impl VibexWorkbench {
                                 .size(px(34.0))
                                 .px_0()
                                 .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
-                                .selected(bot_mode)
+                                .selected(bots_selected)
                                 .tooltip(bots_tip)
                                 .child(
                                     sidebar_icon("icons/vibex/bot-circle-fill.svg").size(px(16.0)),
@@ -700,11 +763,11 @@ impl VibexWorkbench {
         let strings = self.strings();
         let is_dark = cx.theme().is_dark();
         let active_tab = self.ui_state.workbench.active_tab.as_str();
-        let management_selected = !bot_mode && active_tab == "management";
-        let usage_selected = !bot_mode && active_tab == "usage";
-        let forge_selected = !bot_mode && active_tab == "forge";
+        let management_selected = active_tab == "management";
+        let usage_selected = active_tab == "usage";
+        let forge_selected = active_tab == "forge";
         let workflows_selected =
-            !bot_mode && self.ui_state.developer.workflows_beta && active_tab == "workflows";
+            self.ui_state.developer.workflows_beta && active_tab == "workflows";
         let btn_variant = sidebar_ghost_variant(cx);
 
         let visible_items = self.visible_sidebar_top_nav_items();
