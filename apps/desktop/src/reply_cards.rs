@@ -12,7 +12,6 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use ::markdown::{Constructs, ParseOptions, mdast};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ClipboardItem, Corners, CursorStyle, Edges, Element,
     ElementId, Entity, FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hitbox,
@@ -37,11 +36,12 @@ use gpui_component::{
 };
 use vibex_core::{FileEntryKind, IntelligentUiMode, UiTableColumn};
 use vibex_desktop_model::file_icon_descriptor;
-use vibex_ui::markdown::{CJK_EMPHASIS_MARK, mark_cjk_emphasis};
 use vibex_ui::reply_cards::{
-    ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_reply_card_fence_meta,
-    extract_unit, is_no_token, is_yes_token, lower_is_better_unit, parse_file_diff_counts,
-    parse_numeric_value, parse_reply_card, split_option_list,
+    InlineStyleFlags, ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token,
+    contains_inline_markdown_syntax, extract_reply_card_fence_meta, extract_unit, is_no_token,
+    is_yes_token, lower_is_better_unit, parse_file_diff_counts,
+    parse_inline_markdown as parse_shared_inline_markdown, parse_numeric_value, parse_reply_card,
+    split_option_list,
 };
 use vibex_ui::ui_surface::compute_table_column_weights;
 
@@ -459,21 +459,6 @@ impl Element for ReplyCardSelectionFrame {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct InlineStyleFlags {
-    bold: bool,
-    italic: bool,
-    strikethrough: bool,
-    code: bool,
-    link: bool,
-}
-
-impl InlineStyleFlags {
-    fn is_plain(self) -> bool {
-        !self.bold && !self.italic && !self.strikethrough && !self.code && !self.link
-    }
-}
-
 type InlineSpanSlice = Arc<[(Range<usize>, InlineStyleFlags)]>;
 type InlineCodeRangeSlice = Arc<[Range<usize>]>;
 type InlineLinkSlice = Arc<[(Range<usize>, String)]>;
@@ -510,42 +495,24 @@ impl ParsedInlineMarkdown {
             links: empty_inline_links(),
         }
     }
-}
 
-struct ParsedInlineMarkdownBuilder {
-    text: String,
-    spans: Vec<(Range<usize>, InlineStyleFlags)>,
-    code_ranges: Vec<Range<usize>>,
-    links: Vec<(Range<usize>, String)>,
-}
-
-impl ParsedInlineMarkdownBuilder {
-    fn with_capacity(cap: usize) -> Self {
+    fn from_shared(parsed: vibex_ui::reply_cards::ParsedInlineMarkdown) -> Self {
         Self {
-            text: String::with_capacity(cap),
-            spans: Vec::new(),
-            code_ranges: Vec::new(),
-            links: Vec::new(),
-        }
-    }
-
-    fn finish(self) -> ParsedInlineMarkdown {
-        ParsedInlineMarkdown {
-            text: SharedString::from(self.text),
-            spans: if self.spans.is_empty() {
+            text: SharedString::from(parsed.text),
+            spans: if parsed.spans.is_empty() {
                 empty_inline_spans()
             } else {
-                Arc::from(self.spans)
+                Arc::from(parsed.spans)
             },
-            code_ranges: if self.code_ranges.is_empty() {
+            code_ranges: if parsed.code_ranges.is_empty() {
                 empty_inline_code_ranges()
             } else {
-                Arc::from(self.code_ranges)
+                Arc::from(parsed.code_ranges)
             },
-            links: if self.links.is_empty() {
+            links: if parsed.links.is_empty() {
                 empty_inline_links()
             } else {
-                Arc::from(self.links)
+                Arc::from(parsed.links)
             },
         }
     }
@@ -619,221 +586,11 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-fn contains_inline_markdown_syntax(raw: &str) -> bool {
-    raw.bytes()
-        .any(|b| matches!(b, b'`' | b'*' | b'_' | b'~' | b'[' | b'<' | b'\\' | b'&'))
-        || raw.contains("http://")
-        || raw.contains("https://")
-}
-
-fn inline_markdown_parse_options() -> ParseOptions {
-    ParseOptions {
-        constructs: Constructs {
-            attention: true,
-            autolink: true,
-            character_escape: true,
-            character_reference: true,
-            code_text: true,
-            gfm_autolink_literal: true,
-            gfm_strikethrough: true,
-            hard_break_escape: true,
-            hard_break_trailing: true,
-            label_start_image: true,
-            label_start_link: true,
-            label_end: true,
-            // Keep block syntax inert so table cells like `#9262`, `- item`,
-            // or `1. step` render as inline text rather than headings/lists.
-            block_quote: false,
-            code_indented: false,
-            code_fenced: false,
-            definition: false,
-            frontmatter: false,
-            gfm_footnote_definition: false,
-            gfm_label_start_footnote: false,
-            gfm_table: false,
-            gfm_task_list_item: false,
-            heading_atx: false,
-            heading_setext: false,
-            html_flow: false,
-            html_text: false,
-            list_item: false,
-            math_flow: false,
-            math_text: false,
-            mdx_esm: false,
-            mdx_expression_flow: false,
-            mdx_expression_text: false,
-            mdx_jsx_flow: false,
-            mdx_jsx_text: false,
-            thematic_break: false,
-        },
-        gfm_strikethrough_single_tilde: false,
-        ..ParseOptions::default()
-    }
-}
-
-fn push_inline_leaf(
-    out: &mut ParsedInlineMarkdownBuilder,
-    raw_piece: &str,
-    strip_cjk_marks: bool,
-    flags: InlineStyleFlags,
-    link_url: Option<&str>,
-) {
-    let start = out.text.len();
-    if strip_cjk_marks && raw_piece.contains(CJK_EMPHASIS_MARK) {
-        for ch in raw_piece.chars() {
-            if ch != CJK_EMPHASIS_MARK {
-                out.text.push(ch);
-            }
-        }
-    } else {
-        out.text.push_str(raw_piece);
-    }
-    let end = out.text.len();
-    if end <= start {
-        return;
-    }
-    if !flags.is_plain() {
-        out.spans.push((start..end, flags));
-    }
-    if flags.code {
-        out.code_ranges.push(start..end);
-    }
-    if let Some(url) = link_url.filter(|u| !u.is_empty()) {
-        if let Some((prev_range, prev_url)) = out.links.last_mut()
-            && prev_range.end == start
-            && prev_url == url
-        {
-            prev_range.end = end;
-        } else {
-            out.links.push((start..end, url.to_string()));
-        }
-    }
-}
-
-fn collect_inline_mdast(
-    node: &mdast::Node,
-    out: &mut ParsedInlineMarkdownBuilder,
-    strip_cjk_marks: bool,
-    flags: InlineStyleFlags,
-    link_url: Option<&str>,
-) {
-    match node {
-        mdast::Node::Root(root) => {
-            for (ix, child) in root.children.iter().enumerate() {
-                if ix > 0 && !out.text.is_empty() && !out.text.ends_with('\n') {
-                    out.text.push('\n');
-                }
-                collect_inline_mdast(child, out, strip_cjk_marks, flags, link_url);
-            }
-        }
-        mdast::Node::Paragraph(paragraph) => {
-            for child in &paragraph.children {
-                collect_inline_mdast(child, out, strip_cjk_marks, flags, link_url);
-            }
-        }
-        mdast::Node::Text(text) => {
-            push_inline_leaf(out, &text.value, strip_cjk_marks, flags, link_url);
-        }
-        mdast::Node::InlineCode(code) => {
-            let code_flags = InlineStyleFlags {
-                code: true,
-                ..flags
-            };
-            push_inline_leaf(out, &code.value, strip_cjk_marks, code_flags, link_url);
-        }
-        mdast::Node::Strong(strong) => {
-            let strong_flags = InlineStyleFlags {
-                bold: true,
-                ..flags
-            };
-            for child in &strong.children {
-                collect_inline_mdast(child, out, strip_cjk_marks, strong_flags, link_url);
-            }
-        }
-        mdast::Node::Emphasis(em) => {
-            let em_flags = InlineStyleFlags {
-                italic: true,
-                ..flags
-            };
-            for child in &em.children {
-                collect_inline_mdast(child, out, strip_cjk_marks, em_flags, link_url);
-            }
-        }
-        mdast::Node::Delete(del) => {
-            let del_flags = InlineStyleFlags {
-                strikethrough: true,
-                ..flags
-            };
-            for child in &del.children {
-                collect_inline_mdast(child, out, strip_cjk_marks, del_flags, link_url);
-            }
-        }
-        mdast::Node::Link(link) => {
-            let url = link.url.trim();
-            let link_flags = InlineStyleFlags {
-                link: !url.is_empty(),
-                ..flags
-            };
-            if link.children.is_empty() && !url.is_empty() {
-                push_inline_leaf(out, url, strip_cjk_marks, link_flags, Some(url));
-            } else {
-                for child in &link.children {
-                    collect_inline_mdast(
-                        child,
-                        out,
-                        strip_cjk_marks,
-                        link_flags,
-                        (!url.is_empty()).then_some(url),
-                    );
-                }
-            }
-        }
-        mdast::Node::Image(image) => {
-            let label = if image.alt.is_empty() {
-                image.url.as_str()
-            } else {
-                image.alt.as_str()
-            };
-            push_inline_leaf(out, label, strip_cjk_marks, flags, link_url);
-        }
-        mdast::Node::Break(_) => {
-            out.text.push('\n');
-        }
-        mdast::Node::Html(html) => {
-            push_inline_leaf(out, &html.value, strip_cjk_marks, flags, link_url);
-        }
-        other => {
-            if let Some(children) = other.children() {
-                for child in children {
-                    collect_inline_mdast(child, out, strip_cjk_marks, flags, link_url);
-                }
-            }
-        }
-    }
-}
-
 fn parse_inline_markdown_uncached(raw: &str) -> ParsedInlineMarkdown {
     #[cfg(test)]
     INLINE_MARKDOWN_AST_PARSE_COUNT.with(|count| count.set(count.get() + 1));
 
-    let (marked, marks) = mark_cjk_emphasis(raw);
-    let strip_cjk_marks = !marks.is_empty();
-    let Ok(root) = ::markdown::to_mdast(&marked, &inline_markdown_parse_options()) else {
-        return ParsedInlineMarkdown::plain(raw);
-    };
-
-    let mut out = ParsedInlineMarkdownBuilder::with_capacity(raw.len());
-    collect_inline_mdast(
-        &root,
-        &mut out,
-        strip_cjk_marks,
-        InlineStyleFlags::default(),
-        None,
-    );
-    if out.text.is_empty() && !raw.is_empty() {
-        out.text = raw.to_string();
-    }
-    out.finish()
+    ParsedInlineMarkdown::from_shared(parse_shared_inline_markdown(raw))
 }
 
 fn parse_inline_markdown(raw: &str) -> ParsedInlineMarkdown {
@@ -911,7 +668,6 @@ fn prewarm_reply_card_inline_markdown(card: &ReplyCard) {
         prewarm_inline_markdown_str(line);
     }
 }
-
 fn link_at_position<'a>(
     layout: &TextLayout,
     links: &'a [(Range<usize>, String)],

@@ -17,8 +17,8 @@ use nsh_core::prelude::*;
 use vibex_core::IntelligentUiMode;
 use vibex_ui::reply_cards::{
     ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_unit, is_no_token,
-    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_numeric_value,
-    parse_reply_card, split_option_list,
+    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_inline_markdown,
+    parse_numeric_value, parse_reply_card, split_option_list,
 };
 
 use crate::{
@@ -376,6 +376,95 @@ fn render_wait_rows(count: usize, theme: SpaceTheme) -> AnyElement {
     col.into_element()
 }
 
+#[derive(Clone)]
+struct BotCardTextStyle {
+    theme: SpaceTheme,
+    code_font: SharedString,
+    code_font_weight: u16,
+    inline_code_tint: bool,
+    bridge: Arc<BotSpaceBridge>,
+}
+
+impl BotCardTextStyle {
+    fn from_bridge(theme: SpaceTheme, bridge: &Arc<BotSpaceBridge>) -> Self {
+        let snap = bridge.latest_snapshot();
+        let appearance = &snap.appearance;
+        Self {
+            theme,
+            code_font: SharedString::from(appearance.code_font_family_or_default().to_string()),
+            code_font_weight: appearance.clamped_code_font_weight(),
+            inline_code_tint: appearance.inline_code_highlight_enabled,
+            bridge: Arc::clone(bridge),
+        }
+    }
+
+    fn md(&self, raw: &str) -> Text {
+        self.render_inline(raw, true)
+    }
+
+    fn md_passive(&self, raw: &str) -> Text {
+        self.render_inline(raw, false)
+    }
+
+    fn render_inline(&self, raw: &str, interactive_links: bool) -> Text {
+        let parsed = parse_inline_markdown(raw);
+        if parsed.is_plain() {
+            return text(parsed.text);
+        }
+        let spans: Vec<AnyElement> = parsed
+            .segments()
+            .into_iter()
+            .map(|seg| {
+                let mut span = text(seg.text.to_string());
+                if seg.flags.bold {
+                    span = span.font_weight(FontWeight::SEMIBOLD);
+                }
+                if seg.flags.italic {
+                    span = span.italic();
+                }
+                if seg.flags.strikethrough {
+                    span = span.line_through();
+                }
+                if seg.flags.code {
+                    span = span.font_family(self.code_font.clone());
+                    if !seg.flags.bold {
+                        span = span.font_weight(FontWeight(self.code_font_weight));
+                    }
+                    span = span.rounded(px(4.0)).px(px(4.0)).py(px(0.5));
+                    if self.inline_code_tint {
+                        if !seg.flags.link {
+                            span = span.text_color(self.theme.inline_code_fg);
+                        }
+                        span = span.bg(self.theme.inline_code_bg);
+                    } else {
+                        span = span.bg(self.theme.surface_subtle);
+                    }
+                }
+                if seg.flags.link {
+                    let link_color = self.theme.info;
+                    span = span
+                        .text_color(link_color)
+                        .underline()
+                        .text_decoration_color(with_alpha(link_color, 0.65))
+                        .text_decoration_thickness(px(1.0));
+                    if interactive_links && let Some(url) = seg.link_url {
+                        let url_owned = url.to_string();
+                        let b_open = Arc::clone(&self.bridge);
+                        span = span
+                            .role(AccessibilityRole::Link)
+                            .cursor_pointer()
+                            .on_press(move || {
+                                b_open.send(BotSpaceCommand::OpenExternalUrl(url_owned.clone()));
+                            });
+                    }
+                }
+                span.into_element()
+            })
+            .collect();
+        text("").children(spans)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_reply_card_frame(
     card: &ReplyCard,
@@ -387,6 +476,8 @@ fn render_reply_card_frame(
     locale: BotSpaceLocale,
     bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
+    let style = BotCardTextStyle::from_bridge(theme, bridge);
+
     // Pure fallback text when card had no rows or raw body.
     if !card.fallback_text.is_empty() && card.rows.is_empty() && card.raw_body.is_none() {
         let mut box_v = view()
@@ -402,7 +493,8 @@ fn render_reply_card_frame(
             .gap(px(4.0));
         if let Some(title) = card.title() {
             box_v = box_v.child(
-                text(title.to_string())
+                style
+                    .md(title)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -413,7 +505,8 @@ fn render_reply_card_frame(
         }
         for line in &card.fallback_text {
             box_v = box_v.child(
-                text(line.clone())
+                style
+                    .md(line)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -446,14 +539,16 @@ fn render_reply_card_frame(
             );
         if let Some(title) = card.title() {
             left = left.child(
-                text(title.to_string())
+                style
+                    .md_passive(title)
                     .text_size(px(12.0))
                     .text_color(theme.fg_muted)
                     .truncate(),
             );
         }
         left = left.child(
-            text(answer.to_string())
+            style
+                .md_passive(answer)
                 .flex_1()
                 .min_w(px(0.0))
                 .text_size(px(12.0))
@@ -613,7 +708,8 @@ fn render_reply_card_frame(
             .gap(px(10.0));
         if let Some(title_text) = title {
             header = header.child(
-                text(title_text)
+                style
+                    .md(&title_text)
                     .flex_1()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -630,40 +726,38 @@ fn render_reply_card_frame(
     }
 
     let body = if plain || (can_toggle_table && memory.show_table) {
-        render_plain_fallback(card, theme, locale, bridge)
+        render_plain_fallback(card, &style, locale)
     } else {
         match card.kind {
-            ReplyCardKind::Matrix => render_compare_card(card, theme, locale),
-            ReplyCardKind::Kpi => render_stats_card(card, theme),
-            ReplyCardKind::Chart => render_chart_card(card, theme),
-            ReplyCardKind::Quota => render_usage_card(card, theme),
-            ReplyCardKind::Status => render_state_list_card(card, theme),
+            ReplyCardKind::Matrix => render_compare_card(card, &style, locale),
+            ReplyCardKind::Kpi => render_stats_card(card, &style),
+            ReplyCardKind::Chart => render_chart_card(card, &style),
+            ReplyCardKind::Quota => render_usage_card(card, &style),
+            ReplyCardKind::Status => render_state_list_card(card, &style),
             ReplyCardKind::Summary => {
                 if card.summary_uses_points_layout() {
-                    render_points_card(card, theme)
+                    render_points_card(card, &style)
                 } else {
-                    render_facts_card(card, theme)
+                    render_facts_card(card, &style)
                 }
             }
-            ReplyCardKind::Refs => render_links_card(card, theme, bridge),
-            ReplyCardKind::Changeset => render_files_card(card, theme, bridge),
-            ReplyCardKind::Milestones => render_timeline_card(card, theme),
-            ReplyCardKind::Snippet => render_code_card(card, theme, locale, bridge),
-            ReplyCardKind::Checklist => render_todo_card(card, card_key, memory, store, theme),
+            ReplyCardKind::Refs => render_links_card(card, &style),
+            ReplyCardKind::Changeset => render_files_card(card, &style),
+            ReplyCardKind::Milestones => render_timeline_card(card, &style),
+            ReplyCardKind::Snippet => render_code_card(card, &style, locale),
+            ReplyCardKind::Checklist => render_todo_card(card, card_key, memory, store, &style),
             ReplyCardKind::Compose => {
-                render_draft_card(card, card_key, memory, store, theme, locale, bridge)
+                render_draft_card(card, card_key, memory, store, &style, locale)
             }
             ReplyCardKind::Pick => {
-                render_choice_card(card, card_key, memory, store, theme, locale, bridge)
+                render_choice_card(card, card_key, memory, store, &style, locale)
             }
-            ReplyCardKind::Survey => {
-                render_ask_card(card, card_key, memory, store, theme, locale, bridge)
-            }
+            ReplyCardKind::Survey => render_ask_card(card, card_key, memory, store, &style, locale),
             ReplyCardKind::Params => {
-                render_form_card(card, card_key, memory, store, theme, locale, bridge)
+                render_form_card(card, card_key, memory, store, &style, locale)
             }
-            ReplyCardKind::Widget => render_app_card(card, theme, locale, bridge),
-            ReplyCardKind::Table => render_data_table(card, theme, locale),
+            ReplyCardKind::Widget => render_app_card(card, &style, locale),
+            ReplyCardKind::Table => render_data_table(card, &style, locale),
         }
     };
     container = container.child(body);
@@ -672,7 +766,8 @@ fn render_reply_card_frame(
         && let Some(caption) = card.caption()
     {
         container = container.child(
-            text(caption.to_string())
+            style
+                .md(caption)
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -687,12 +782,11 @@ fn render_reply_card_frame(
 
 fn render_plain_fallback(
     card: &ReplyCard,
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
     locale: BotSpaceLocale,
-    bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
     if matches!(card.kind, ReplyCardKind::Snippet | ReplyCardKind::Widget) {
-        return render_code_card(card, theme, locale, bridge);
+        return render_code_card(card, style, locale);
     }
     if card.kind == ReplyCardKind::Compose {
         let empty = BotReplyCardMemory::default();
@@ -701,29 +795,30 @@ fn render_plain_fallback(
             "plain",
             &empty,
             BotReplyCardStore::new(),
-            theme,
+            style,
             locale,
-            bridge,
         );
     }
-    render_data_table(card, theme, locale)
+    render_data_table(card, style, locale)
 }
 
-fn render_state_list_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
+fn render_state_list_card(card: &ReplyCard, style: &BotCardTextStyle) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(3, theme);
     }
     let mut list = view().w_full().min_w(px(0.0));
     let total = card.rows.len();
     for (idx, row) in card.rows.iter().enumerate() {
-        let name = row.first().cloned().unwrap_or_default();
+        let name = row.first().map(String::as_str).unwrap_or("");
         let state_raw = row.get(1).map(String::as_str).unwrap_or("");
-        let detail = row.get(2).cloned().unwrap_or_default();
+        let detail = row.get(2).map(String::as_str).unwrap_or("");
         let state = classify_state_token(state_raw);
         let is_last = idx + 1 == total;
 
         let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-            text(name)
+            style
+                .md(name)
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -734,7 +829,8 @@ fn render_state_list_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
         );
         if !detail.is_empty() {
             text_col = text_col.child(
-                text(detail)
+                style
+                    .md(detail)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -779,7 +875,8 @@ fn render_state_list_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
                     .py(px(1.5))
                     .bg(with_alpha(color, 0.12))
                     .child(
-                        text(state_raw.to_string())
+                        style
+                            .md(state_raw)
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color),
@@ -791,7 +888,8 @@ fn render_state_list_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
     list.into_element()
 }
 
-fn render_stats_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
+fn render_stats_card(card: &ReplyCard, style: &BotCardTextStyle) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(2, theme);
     }
@@ -802,10 +900,10 @@ fn render_stats_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
         .flex_wrap()
         .gap(px(8.0));
     for row in &card.rows {
-        let name = row.first().cloned().unwrap_or_default();
-        let value = row.get(1).cloned().unwrap_or_default();
-        let change = row.get(2).cloned().unwrap_or_default();
-        let delta_color = classify_delta_color(&change, theme);
+        let name = row.first().map(String::as_str).unwrap_or("");
+        let value = row.get(1).map(String::as_str).unwrap_or("");
+        let change = row.get(2).map(String::as_str).unwrap_or("");
+        let delta_color = classify_delta_color(change, theme);
 
         let mut tile = view()
             .flex_grow(1.0)
@@ -819,7 +917,8 @@ fn render_stats_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
             .py(px(10.0))
             .gap(px(4.0))
             .child(
-                text(name)
+                style
+                    .md(name)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -827,7 +926,8 @@ fn render_stats_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
                     .text_color(theme.fg_muted),
             )
             .child(
-                text(value)
+                style
+                    .md(value)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -838,7 +938,8 @@ fn render_stats_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
             );
         if !change.is_empty() {
             tile = tile.child(
-                text(change)
+                style
+                    .md(change)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -863,11 +964,20 @@ fn classify_delta_color(change: &str, theme: SpaceTheme) -> Hsla {
     }
 }
 
-fn render_compare_card(card: &ReplyCard, theme: SpaceTheme, locale: BotSpaceLocale) -> AnyElement {
-    render_data_table(card, theme, locale)
+fn render_compare_card(
+    card: &ReplyCard,
+    style: &BotCardTextStyle,
+    locale: BotSpaceLocale,
+) -> AnyElement {
+    render_data_table(card, style, locale)
 }
 
-fn render_data_table(card: &ReplyCard, theme: SpaceTheme, locale: BotSpaceLocale) -> AnyElement {
+fn render_data_table(
+    card: &ReplyCard,
+    style: &BotCardTextStyle,
+    locale: BotSpaceLocale,
+) -> AnyElement {
+    let theme = style.theme;
     let headers = card.headers.as_deref().unwrap_or(&[]);
     let col_count = headers
         .len()
@@ -923,7 +1033,8 @@ fn render_data_table(card: &ReplyCard, theme: SpaceTheme, locale: BotSpaceLocale
                 .items_center()
                 .gap(px(5.0))
                 .child(
-                    text(label.clone())
+                    style
+                        .md(label)
                         .whitespace_normal()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -991,7 +1102,8 @@ fn render_data_table(card: &ReplyCard, theme: SpaceTheme, locale: BotSpaceLocale
                     .text_color(theme.fg_muted)
                     .into_element()
             } else {
-                text(val.to_string())
+                style
+                    .md(val)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1026,7 +1138,8 @@ fn render_data_table(card: &ReplyCard, theme: SpaceTheme, locale: BotSpaceLocale
     }
 }
 
-fn render_chart_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
+fn render_chart_card(card: &ReplyCard, style: &BotCardTextStyle) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(4, theme);
     }
@@ -1044,10 +1157,10 @@ fn render_chart_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
     let palette = chart_palette(theme);
 
     if kind == "donut" || kind == "pie" {
-        return render_share_chart(card, &unit, palette, theme);
+        return render_share_chart(card, &unit, palette, style);
     }
     if kind == "column" {
-        return render_column_chart(card, &unit, palette, theme);
+        return render_column_chart(card, &unit, palette, style);
     }
 
     let headers = card.headers.as_deref().unwrap_or(&[]);
@@ -1108,7 +1221,12 @@ fn render_chart_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
                     .items_center()
                     .gap(px(4.0))
                     .child(view().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(color))
-                    .child(text(label).text_size(px(11.0)).text_color(theme.fg_muted)),
+                    .child(
+                        style
+                            .md(&label)
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_muted),
+                    ),
             );
         }
         root = root.child(legend);
@@ -1156,7 +1274,8 @@ fn render_chart_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
                             .justify_between()
                             .gap(px(8.0))
                             .child(
-                                text(label)
+                                style
+                                    .md(&label)
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .whitespace_normal()
@@ -1208,7 +1327,8 @@ fn render_chart_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(
-                                    text(row_label)
+                                    style
+                                        .md(&row_label)
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .whitespace_normal()
@@ -1249,8 +1369,9 @@ fn render_column_chart(
     card: &ReplyCard,
     unit: &str,
     palette: [Hsla; 5],
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
 ) -> AnyElement {
+    let theme = style.theme;
     let max_val = card
         .rows
         .iter()
@@ -1266,7 +1387,7 @@ fn render_column_chart(
         .gap(px(8.0))
         .pt(px(8.0));
     for (idx, row) in card.rows.iter().enumerate() {
-        let label = row.first().cloned().unwrap_or_default();
+        let label = row.first().map(String::as_str).unwrap_or("");
         let raw_val = row.get(1).map(String::as_str).unwrap_or("");
         let num = parse_numeric_value(raw_val).unwrap_or(0.0);
         let h_px = ((num.abs() / max_val) as f32 * 96.0).clamp(6.0, 96.0);
@@ -1296,7 +1417,8 @@ fn render_column_chart(
                         .bg(palette[idx % palette.len()]),
                 )
                 .child(
-                    text(label)
+                    style
+                        .md_passive(label)
                         .text_size(px(11.0))
                         .text_color(theme.fg_muted)
                         .truncate(),
@@ -1310,8 +1432,9 @@ fn render_share_chart(
     card: &ReplyCard,
     unit: &str,
     palette: [Hsla; 5],
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
 ) -> AnyElement {
+    let theme = style.theme;
     let items: Vec<(String, f64, String)> = card
         .rows
         .iter()
@@ -1359,7 +1482,8 @@ fn render_share_chart(
                 .gap(px(5.0))
                 .child(view().w(px(8.0)).h(px(8.0)).rounded_full().bg(color))
                 .child(
-                    text(label.clone())
+                    style
+                        .md(label)
                         .text_size(px(11.5))
                         .text_color(theme.fg_secondary),
                 )
@@ -1393,16 +1517,17 @@ fn format_number_with_unit(val: f64, unit: &str) -> String {
     }
 }
 
-fn render_usage_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
+fn render_usage_card(card: &ReplyCard, style: &BotCardTextStyle) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(3, theme);
     }
     let mut col = view().w_full().min_w(px(0.0)).gap(px(10.0));
     for row in &card.rows {
-        let what = row.first().cloned().unwrap_or_default();
+        let what = row.first().map(String::as_str).unwrap_or("");
         let used_raw = row.get(1).map(String::as_str).unwrap_or("");
         let limit_raw = row.get(2).map(String::as_str).unwrap_or("");
-        let note = row.get(3).cloned().unwrap_or_default();
+        let note = row.get(3).map(String::as_str).unwrap_or("");
 
         let used = parse_numeric_value(used_raw).unwrap_or(0.0).max(0.0);
         let limit = parse_numeric_value(limit_raw).unwrap_or(100.0).max(1e-6);
@@ -1426,7 +1551,8 @@ fn render_usage_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
                     .justify_between()
                     .gap(px(8.0))
                     .child(
-                        text(what)
+                        style
+                            .md(what)
                             .flex_1()
                             .min_w(px(0.0))
                             .whitespace_normal()
@@ -1460,7 +1586,8 @@ fn render_usage_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
             );
         if !note.is_empty() {
             item = item.child(
-                text(note)
+                style
+                    .md(note)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1473,18 +1600,20 @@ fn render_usage_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
     col.into_element()
 }
 
-fn render_points_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
+fn render_points_card(card: &ReplyCard, style: &BotCardTextStyle) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(3, theme);
     }
     let mut col = view().w_full().min_w(px(0.0));
     let total = card.rows.len();
     for (idx, row) in card.rows.iter().enumerate() {
-        let point = row.first().cloned().unwrap_or_default();
-        let why = row.get(1).cloned().unwrap_or_default();
-        let figure = row.get(2).cloned().unwrap_or_default();
+        let point = row.first().map(String::as_str).unwrap_or("");
+        let why = row.get(1).map(String::as_str).unwrap_or("");
+        let figure = row.get(2).map(String::as_str).unwrap_or("");
         let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
-            text(point)
+            style
+                .md(point)
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -1494,7 +1623,8 @@ fn render_points_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
         );
         if !why.is_empty() {
             left = left.child(
-                text(why)
+                style
+                    .md(why)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1517,7 +1647,8 @@ fn render_points_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
         }
         if !figure.is_empty() {
             row_v = row_v.child(
-                text(figure)
+                style
+                    .md(figure)
                     .flex_shrink_0()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1529,15 +1660,16 @@ fn render_points_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
     col.into_element()
 }
 
-fn render_facts_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
+fn render_facts_card(card: &ReplyCard, style: &BotCardTextStyle) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(3, theme);
     }
     let mut col = view().w_full().min_w(px(0.0));
     let total = card.rows.len();
     for (idx, row) in card.rows.iter().enumerate() {
-        let name = row.first().cloned().unwrap_or_default();
-        let value = row.get(1).cloned().unwrap_or_default();
+        let name = row.first().map(String::as_str).unwrap_or("");
+        let value = row.get(1).map(String::as_str).unwrap_or("");
         let mut row_v = view()
             .w_full()
             .min_w(px(0.0))
@@ -1547,7 +1679,8 @@ fn render_facts_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
             .justify_between()
             .gap(px(12.0))
             .child(
-                text(name)
+                style
+                    .md(name)
                     .w(px(130.0))
                     .flex_shrink_0()
                     .whitespace_normal()
@@ -1555,7 +1688,8 @@ fn render_facts_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
                     .text_color(theme.fg_muted),
             )
             .child(
-                text(value)
+                style
+                    .md(value)
                     .flex_1()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1571,23 +1705,25 @@ fn render_facts_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
     col.into_element()
 }
 
-fn render_links_card(
-    card: &ReplyCard,
-    theme: SpaceTheme,
-    bridge: &Arc<BotSpaceBridge>,
-) -> AnyElement {
+fn render_links_card(card: &ReplyCard, style: &BotCardTextStyle) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(2, theme);
     }
     let mut col = view().w_full().min_w(px(0.0)).gap(px(4.0));
     for row in &card.rows {
-        let name = row.first().cloned().unwrap_or_default();
+        let name = row.first().map(String::as_str).unwrap_or("");
         let url = row.get(1).cloned().unwrap_or_default();
-        let state_raw = row.get(2).cloned().unwrap_or_default();
-        let note = row.get(3).cloned().unwrap_or_default();
+        let state_raw = row.get(2).map(String::as_str).unwrap_or("");
+        let note = row.get(3).map(String::as_str).unwrap_or("");
 
+        let title_el = if name.is_empty() {
+            text(url.clone())
+        } else {
+            style.md_passive(name)
+        };
         let mut mid = view().flex_1().min_w(px(0.0)).gap(px(1.5)).child(
-            text(if name.is_empty() { url.clone() } else { name })
+            title_el
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -1597,7 +1733,8 @@ fn render_links_card(
         );
         if !note.is_empty() {
             mid = mid.child(
-                text(note)
+                style
+                    .md_passive(note)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1615,7 +1752,7 @@ fn render_links_card(
             );
         }
 
-        let b_open = Arc::clone(bridge);
+        let b_open = Arc::clone(&style.bridge);
         let target_url = url.clone();
         let mut row_btn = button()
             .on_press(move || {
@@ -1651,7 +1788,7 @@ fn render_links_card(
                     .child(mid),
             );
         if !state_raw.is_empty() {
-            let state = classify_state_token(&state_raw);
+            let state = classify_state_token(state_raw);
             let color = state_color(state, theme);
             row_btn = row_btn.child(
                 view()
@@ -1661,7 +1798,8 @@ fn render_links_card(
                     .py(px(1.5))
                     .bg(with_alpha(color, 0.12))
                     .child(
-                        text(state_raw)
+                        style
+                            .md_passive(state_raw)
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color),
@@ -1673,11 +1811,8 @@ fn render_links_card(
     col.into_element()
 }
 
-fn render_files_card(
-    card: &ReplyCard,
-    theme: SpaceTheme,
-    bridge: &Arc<BotSpaceBridge>,
-) -> AnyElement {
+fn render_files_card(card: &ReplyCard, style: &BotCardTextStyle) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(3, theme);
     }
@@ -1685,7 +1820,7 @@ fn render_files_card(
     for row in &card.rows {
         let path = row.first().cloned().unwrap_or_default();
         let diff_raw = row.get(1).map(String::as_str).unwrap_or("");
-        let note = row.get(2).cloned().unwrap_or_default();
+        let note = row.get(2).map(String::as_str).unwrap_or("");
         let (added, removed) = parse_file_diff_counts(diff_raw);
 
         let mut mid = view().flex_1().min_w(px(0.0)).gap(px(1.5)).child(
@@ -1699,7 +1834,8 @@ fn render_files_card(
         );
         if !note.is_empty() {
             mid = mid.child(
-                text(note)
+                style
+                    .md_passive(note)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1730,7 +1866,7 @@ fn render_files_card(
             );
         }
 
-        let b_open = Arc::clone(bridge);
+        let b_open = Arc::clone(&style.bridge);
         let open_path = path.clone();
         col = col.child(
             button()
@@ -1776,7 +1912,8 @@ fn render_files_card(
     col.into_element()
 }
 
-fn render_timeline_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
+fn render_timeline_card(card: &ReplyCard, style: &BotCardTextStyle) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(3, theme);
     }
@@ -1784,8 +1921,8 @@ fn render_timeline_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
     let total = card.rows.len();
     for (idx, row) in card.rows.iter().enumerate() {
         let time = row.first().cloned().unwrap_or_default();
-        let what = row.get(1).cloned().unwrap_or_default();
-        let detail = row.get(2).cloned().unwrap_or_default();
+        let what = row.get(1).map(String::as_str).unwrap_or("");
+        let detail = row.get(2).map(String::as_str).unwrap_or("");
         let state_raw = row.get(3).map(String::as_str).unwrap_or("");
         let state = if state_raw.is_empty() {
             ReplyCardState::Pending
@@ -1828,7 +1965,8 @@ fn render_timeline_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
             );
         }
         top = top.child(
-            text(what)
+            style
+                .md(what)
                 .whitespace_normal()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
@@ -1842,7 +1980,8 @@ fn render_timeline_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
                     .py(px(1.0))
                     .bg(with_alpha(dot_color, 0.12))
                     .child(
-                        text(state_raw.to_string())
+                        style
+                            .md(state_raw)
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(dot_color),
@@ -1858,7 +1997,8 @@ fn render_timeline_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
             .child(top);
         if !detail.is_empty() {
             body = body.child(
-                text(detail)
+                style
+                    .md(detail)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -1883,16 +2023,16 @@ fn render_timeline_card(card: &ReplyCard, theme: SpaceTheme) -> AnyElement {
 
 fn render_code_card(
     card: &ReplyCard,
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
     locale: BotSpaceLocale,
-    bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
+    let theme = style.theme;
     let raw = card.raw_body.as_deref().unwrap_or("");
     let lang = card.syntax().unwrap_or("");
     let mut root = view().w_full().min_w(px(0.0)).gap(px(8.0));
 
     let code_copy = raw.to_string();
-    let b_copy = Arc::clone(bridge);
+    let b_copy = Arc::clone(&style.bridge);
     let mut code_box = view()
         .w_full()
         .min_w(px(0.0))
@@ -1962,7 +2102,7 @@ fn render_code_card(
         let mut notes = view().w_full().min_w(px(0.0)).gap(px(4.0));
         for row in &card.rows {
             let mark = row.first().cloned().unwrap_or_default();
-            let note = row.get(1).cloned().unwrap_or_default();
+            let note = row.get(1).map(String::as_str).unwrap_or("");
             notes = notes.child(
                 view()
                     .w_full()
@@ -1986,7 +2126,8 @@ fn render_code_card(
                             ),
                     )
                     .child(
-                        text(note)
+                        style
+                            .md(note)
                             .flex_1()
                             .min_w(px(0.0))
                             .whitespace_normal()
@@ -2006,15 +2147,16 @@ fn render_todo_card(
     card_key: &str,
     memory: &BotReplyCardMemory,
     store: BotReplyCardStore,
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
 ) -> AnyElement {
+    let theme = style.theme;
     if card.rows.is_empty() {
         return render_wait_rows(3, theme);
     }
     let mut col = view().w_full().min_w(px(0.0)).gap(px(3.0));
     for (idx, row) in card.rows.iter().enumerate() {
-        let what = row.first().cloned().unwrap_or_default();
-        let how = row.get(1).cloned().unwrap_or_default();
+        let what = row.first().map(String::as_str).unwrap_or("");
+        let how = row.get(1).map(String::as_str).unwrap_or("");
         let ticked = memory.ticked_todos.contains(&idx);
         let key_toggle = card_key.to_string();
 
@@ -2046,7 +2188,8 @@ fn render_todo_card(
             });
 
         let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(1.5)).child(
-            text(what)
+            style
+                .md_passive(what)
                 .w_full()
                 .min_w(px(0.0))
                 .whitespace_normal()
@@ -2056,7 +2199,8 @@ fn render_todo_card(
         );
         if !how.is_empty() {
             text_col = text_col.child(
-                text(how)
+                style
+                    .md_passive(how)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -2096,10 +2240,11 @@ fn render_draft_card(
     card_key: &str,
     memory: &BotReplyCardMemory,
     store: BotReplyCardStore,
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
     locale: BotSpaceLocale,
-    bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
+    let theme = style.theme;
+    let bridge = &style.bridge;
     let to = card.recipient().unwrap_or("");
     let subject = card.subject().unwrap_or("");
     let body = card.raw_body.as_deref().unwrap_or("");
@@ -2238,10 +2383,11 @@ fn render_choice_card(
     card_key: &str,
     memory: &BotReplyCardMemory,
     store: BotReplyCardStore,
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
     locale: BotSpaceLocale,
-    bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
+    let theme = style.theme;
+    let bridge = &style.bridge;
     if card.rows.is_empty() {
         return render_wait_rows(2, theme);
     }
@@ -2251,8 +2397,8 @@ fn render_choice_card(
 
     for row in &card.rows {
         let option = row.first().cloned().unwrap_or_default();
-        let why = row.get(1).cloned().unwrap_or_default();
-        let cost = row.get(2).cloned().unwrap_or_default();
+        let why = row.get(1).map(String::as_str).unwrap_or("");
+        let cost = row.get(2).map(String::as_str).unwrap_or("");
         let is_best = best
             .as_deref()
             .is_some_and(|b| option.trim().to_ascii_lowercase() == b);
@@ -2266,7 +2412,8 @@ fn render_choice_card(
             .items_center()
             .gap(px(6.0))
             .child(
-                text(option.clone())
+                style
+                    .md_passive(&option)
                     .whitespace_normal()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -2291,7 +2438,8 @@ fn render_choice_card(
         let mut left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(head);
         if !why.is_empty() {
             left = left.child(
-                text(why)
+                style
+                    .md_passive(why)
                     .w_full()
                     .min_w(px(0.0))
                     .whitespace_normal()
@@ -2330,7 +2478,8 @@ fn render_choice_card(
             .child(left);
         if !cost.is_empty() {
             item = item.child(
-                text(cost)
+                style
+                    .md_passive(cost)
                     .flex_shrink_0()
                     .text_size(px(11.0))
                     .text_color(theme.fg_muted),
@@ -2359,10 +2508,11 @@ fn render_ask_card(
     card_key: &str,
     memory: &BotReplyCardMemory,
     store: BotReplyCardStore,
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
     locale: BotSpaceLocale,
-    bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
+    let theme = style.theme;
+    let bridge = &style.bridge;
     if card.rows.is_empty() {
         return render_wait_rows(2, theme);
     }
@@ -2409,7 +2559,8 @@ fn render_ask_card(
                     theme.surface_subtle
                 })
                 .child(
-                    text(opt)
+                    style
+                        .md_passive(&opt)
                         .text_size(px(11.5))
                         .font_weight(if is_sel {
                             FontWeight::MEDIUM
@@ -2441,7 +2592,8 @@ fn render_ask_card(
                 .min_w(px(0.0))
                 .gap(px(5.0))
                 .child(
-                    text(question)
+                    style
+                        .md(&question)
                         .w_full()
                         .min_w(px(0.0))
                         .whitespace_normal()
@@ -2502,10 +2654,11 @@ fn render_form_card(
     card_key: &str,
     memory: &BotReplyCardMemory,
     store: BotReplyCardStore,
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
     locale: BotSpaceLocale,
-    bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
+    let theme = style.theme;
+    let bridge = &style.bridge;
     if card.rows.is_empty() {
         return render_wait_rows(2, theme);
     }
@@ -2566,7 +2719,8 @@ fn render_form_card(
             .child(field_input);
         if !unit.is_empty() {
             field_box = field_box.child(
-                text(unit)
+                style
+                    .md_passive(&unit)
                     .flex_shrink_0()
                     .text_size(px(11.0))
                     .text_color(theme.fg_muted),
@@ -2579,7 +2733,8 @@ fn render_form_card(
                 .min_w(px(0.0))
                 .gap(px(3.5))
                 .child(
-                    text(name)
+                    style
+                        .md(&name)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.fg_secondary),
@@ -2643,11 +2798,10 @@ fn render_form_card(
 
 fn render_app_card(
     card: &ReplyCard,
-    theme: SpaceTheme,
+    style: &BotCardTextStyle,
     locale: BotSpaceLocale,
-    bridge: &Arc<BotSpaceBridge>,
 ) -> AnyElement {
-    render_code_card(card, theme, locale, bridge)
+    render_code_card(card, style, locale)
 }
 
 #[cfg(test)]
@@ -2687,5 +2841,96 @@ mod tests {
         );
         assert_eq!(node.attributes.get("done").map(String::as_str), Some("1"));
         assert!(node.text.contains("PR #145"));
+    }
+
+    #[test]
+    fn bot_reply_card_renders_inline_markdown_without_raw_delimiters() {
+        use std::sync::Mutex;
+
+        use nsh_core::element::Root;
+        use nsh_core::{AttributedText, Core, Points, Size, TextEngine, TextLayout};
+
+        use crate::bridge::BotSpaceSnapshot;
+
+        #[derive(Clone, Default)]
+        struct RecordingTextEngine {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl TextEngine for RecordingTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                self.seen.lock().unwrap().push(text.text.to_string());
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points(chars as f32 * 8.0),
+                    height: Points(16.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn BotInlineMarkdownCardRoot() -> impl IntoElement {
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let src = concat!(
+                "title: `0.12.0` **升级评估**\n",
+                "| Field | Value |\n",
+                "| --- | --- |\n",
+                "| 风险 | **无 P0 崩溃**，见 [session/mod.rs](file:///work/session/mod.rs#L5555) 与 `top_glass`（卡顿 ~0.5s 而非 ~~旧方案~~） |\n",
+            );
+            let node = custom_node_for_reply_card(Some("summary"), src, false);
+            provide_context(BotReplyCardStore::new());
+            render_bot_reply_card_node(
+                &node,
+                theme,
+                IntelligentUiMode::Full,
+                BotSpaceLocale::ZhCn,
+                &bridge,
+            )
+        }
+
+        let engine = RecordingTextEngine::default();
+        let seen = Arc::clone(&engine.seen);
+        let mut core = Core::new(
+            engine,
+            Size {
+                width: Points(640.0),
+                height: Points(480.0),
+            },
+        );
+        let root = Root::new::<BotInlineMarkdownCardRoot>(|| ());
+        core.mount_root(&root);
+        for _ in 0..6 {
+            if core.commit().is_none() {
+                break;
+            }
+        }
+
+        let rendered = seen.lock().unwrap();
+        assert!(
+            rendered.iter().any(|s| s == "0.12.0 升级评估"),
+            "card title should strip inline markdown delimiters, got {rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|s| {
+                s.contains("无 P0 崩溃")
+                    && s.contains("session/mod.rs")
+                    && s.contains("top_glass")
+                    && s.contains("~0.5s")
+                    && s.contains("旧方案")
+                    && !s.contains("**")
+                    && !s.contains('`')
+                    && !s.contains("~~")
+                    && !s.contains("file:///")
+            }),
+            "card value should render inline markdown without raw delimiters, got {rendered:?}"
+        );
     }
 }

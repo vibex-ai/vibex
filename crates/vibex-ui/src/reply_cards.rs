@@ -7,6 +7,12 @@
 //! (Ratatui) all share this parser and degrade cleanly to plain Markdown when
 //! cards are disabled or partially streamed.
 
+use std::ops::Range;
+
+use ::markdown::{Constructs, ParseOptions, mdast};
+
+use crate::markdown::{CJK_EMPHASIS_MARK, mark_cjk_emphasis};
+
 /// Canonical fenced code-block language tag for Vibex inline cards.
 pub const REPLY_CARD_LANGUAGE: &str = "vibex-card";
 
@@ -1061,6 +1067,351 @@ pub fn split_option_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Inline text styling flags extracted from a Vibex card cell or title.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InlineStyleFlags {
+    pub bold: bool,
+    pub italic: bool,
+    pub strikethrough: bool,
+    pub code: bool,
+    pub link: bool,
+}
+
+impl InlineStyleFlags {
+    /// Returns true when no inline Markdown formatting applies.
+    pub const fn is_plain(self) -> bool {
+        !self.bold && !self.italic && !self.strikethrough && !self.code && !self.link
+    }
+}
+
+/// One contiguous inline-styled slice of a [`ParsedInlineMarkdown`] string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineMarkdownSegment<'a> {
+    pub text: &'a str,
+    pub flags: InlineStyleFlags,
+    pub link_url: Option<&'a str>,
+}
+
+/// Parsed inline-only Markdown result with stripped display text, styled byte
+/// ranges, inline-code pill ranges, and clickable link destinations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedInlineMarkdown {
+    pub text: String,
+    pub spans: Vec<(Range<usize>, InlineStyleFlags)>,
+    pub code_ranges: Vec<Range<usize>>,
+    pub links: Vec<(Range<usize>, String)>,
+}
+
+impl ParsedInlineMarkdown {
+    /// Returns true when the parsed text has neither inline styles nor links.
+    pub fn is_plain(&self) -> bool {
+        self.spans.is_empty() && self.links.is_empty()
+    }
+
+    /// Splits [`Self::text`] into ordered, contiguous styled segments covering
+    /// the full display text for rich text renderers.
+    pub fn segments(&self) -> Vec<InlineMarkdownSegment<'_>> {
+        if self.text.is_empty() {
+            return Vec::new();
+        }
+        if self.is_plain() {
+            return vec![InlineMarkdownSegment {
+                text: self.text.as_str(),
+                flags: InlineStyleFlags::default(),
+                link_url: None,
+            }];
+        }
+
+        let len = self.text.len();
+        let mut cuts = Vec::with_capacity(self.spans.len() * 2 + self.links.len() * 2 + 2);
+        cuts.push(0);
+        cuts.push(len);
+        for (range, _) in &self.spans {
+            cuts.push(range.start.min(len));
+            cuts.push(range.end.min(len));
+        }
+        for (range, _) in &self.links {
+            cuts.push(range.start.min(len));
+            cuts.push(range.end.min(len));
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+
+        let mut out = Vec::with_capacity(cuts.len().saturating_sub(1));
+        for win in cuts.windows(2) {
+            let (start, end) = (win[0], win[1]);
+            if start >= end
+                || !self.text.is_char_boundary(start)
+                || !self.text.is_char_boundary(end)
+            {
+                continue;
+            }
+            let mut flags = InlineStyleFlags::default();
+            for (range, span_flags) in &self.spans {
+                if range.start <= start && end <= range.end {
+                    flags.bold |= span_flags.bold;
+                    flags.italic |= span_flags.italic;
+                    flags.strikethrough |= span_flags.strikethrough;
+                    flags.code |= span_flags.code;
+                    flags.link |= span_flags.link;
+                }
+            }
+            let link_url = self
+                .links
+                .iter()
+                .find(|(range, _)| range.start <= start && end <= range.end)
+                .map(|(_, url)| url.as_str());
+            if link_url.is_some() {
+                flags.link = true;
+            }
+            out.push(InlineMarkdownSegment {
+                text: &self.text[start..end],
+                flags,
+                link_url,
+            });
+        }
+        out
+    }
+}
+
+/// Returns true when `raw` may contain inline Markdown syntax requiring AST parsing.
+pub fn contains_inline_markdown_syntax(raw: &str) -> bool {
+    raw.bytes()
+        .any(|b| matches!(b, b'`' | b'*' | b'_' | b'~' | b'[' | b'<' | b'\\' | b'&'))
+        || raw.contains("http://")
+        || raw.contains("https://")
+}
+
+fn inline_markdown_parse_options() -> ParseOptions {
+    ParseOptions {
+        constructs: Constructs {
+            attention: true,
+            autolink: true,
+            character_escape: true,
+            character_reference: true,
+            code_text: true,
+            gfm_autolink_literal: true,
+            gfm_strikethrough: true,
+            hard_break_escape: true,
+            hard_break_trailing: true,
+            label_start_image: true,
+            label_start_link: true,
+            label_end: true,
+            // Keep block syntax inert so table cells like `#9262`, `- item`,
+            // or `1. step` render as inline text rather than headings/lists.
+            block_quote: false,
+            code_indented: false,
+            code_fenced: false,
+            definition: false,
+            frontmatter: false,
+            gfm_footnote_definition: false,
+            gfm_label_start_footnote: false,
+            gfm_table: false,
+            gfm_task_list_item: false,
+            heading_atx: false,
+            heading_setext: false,
+            html_flow: false,
+            html_text: false,
+            list_item: false,
+            math_flow: false,
+            math_text: false,
+            mdx_esm: false,
+            mdx_expression_flow: false,
+            mdx_expression_text: false,
+            mdx_jsx_flow: false,
+            mdx_jsx_text: false,
+            thematic_break: false,
+        },
+        gfm_strikethrough_single_tilde: false,
+        ..ParseOptions::default()
+    }
+}
+
+fn push_inline_leaf(
+    out: &mut ParsedInlineMarkdown,
+    raw_piece: &str,
+    strip_cjk_marks: bool,
+    flags: InlineStyleFlags,
+    link_url: Option<&str>,
+) {
+    let start = out.text.len();
+    if strip_cjk_marks && raw_piece.contains(CJK_EMPHASIS_MARK) {
+        for ch in raw_piece.chars() {
+            if ch != CJK_EMPHASIS_MARK {
+                out.text.push(ch);
+            }
+        }
+    } else {
+        out.text.push_str(raw_piece);
+    }
+    let end = out.text.len();
+    if end <= start {
+        return;
+    }
+    if !flags.is_plain() {
+        out.spans.push((start..end, flags));
+    }
+    if flags.code {
+        out.code_ranges.push(start..end);
+    }
+    if let Some(url) = link_url.filter(|u| !u.is_empty()) {
+        if let Some((prev_range, prev_url)) = out.links.last_mut()
+            && prev_range.end == start
+            && prev_url == url
+        {
+            prev_range.end = end;
+        } else {
+            out.links.push((start..end, url.to_string()));
+        }
+    }
+}
+
+fn collect_inline_mdast(
+    node: &mdast::Node,
+    out: &mut ParsedInlineMarkdown,
+    strip_cjk_marks: bool,
+    flags: InlineStyleFlags,
+    link_url: Option<&str>,
+) {
+    match node {
+        mdast::Node::Root(root) => {
+            for (ix, child) in root.children.iter().enumerate() {
+                if ix > 0 && !out.text.is_empty() && !out.text.ends_with('\n') {
+                    out.text.push('\n');
+                }
+                collect_inline_mdast(child, out, strip_cjk_marks, flags, link_url);
+            }
+        }
+        mdast::Node::Paragraph(paragraph) => {
+            for child in &paragraph.children {
+                collect_inline_mdast(child, out, strip_cjk_marks, flags, link_url);
+            }
+        }
+        mdast::Node::Text(text) => {
+            push_inline_leaf(out, &text.value, strip_cjk_marks, flags, link_url);
+        }
+        mdast::Node::InlineCode(code) => {
+            let code_flags = InlineStyleFlags {
+                code: true,
+                ..flags
+            };
+            push_inline_leaf(out, &code.value, strip_cjk_marks, code_flags, link_url);
+        }
+        mdast::Node::Strong(strong) => {
+            let strong_flags = InlineStyleFlags {
+                bold: true,
+                ..flags
+            };
+            for child in &strong.children {
+                collect_inline_mdast(child, out, strip_cjk_marks, strong_flags, link_url);
+            }
+        }
+        mdast::Node::Emphasis(em) => {
+            let em_flags = InlineStyleFlags {
+                italic: true,
+                ..flags
+            };
+            for child in &em.children {
+                collect_inline_mdast(child, out, strip_cjk_marks, em_flags, link_url);
+            }
+        }
+        mdast::Node::Delete(del) => {
+            let del_flags = InlineStyleFlags {
+                strikethrough: true,
+                ..flags
+            };
+            for child in &del.children {
+                collect_inline_mdast(child, out, strip_cjk_marks, del_flags, link_url);
+            }
+        }
+        mdast::Node::Link(link) => {
+            let url = link.url.trim();
+            let link_flags = InlineStyleFlags {
+                link: !url.is_empty(),
+                ..flags
+            };
+            if link.children.is_empty() && !url.is_empty() {
+                push_inline_leaf(out, url, strip_cjk_marks, link_flags, Some(url));
+            } else {
+                for child in &link.children {
+                    collect_inline_mdast(
+                        child,
+                        out,
+                        strip_cjk_marks,
+                        link_flags,
+                        (!url.is_empty()).then_some(url),
+                    );
+                }
+            }
+        }
+        mdast::Node::Image(image) => {
+            let label = if image.alt.is_empty() {
+                image.url.as_str()
+            } else {
+                image.alt.as_str()
+            };
+            push_inline_leaf(out, label, strip_cjk_marks, flags, link_url);
+        }
+        mdast::Node::Break(_) => {
+            out.text.push('\n');
+        }
+        mdast::Node::Html(html) => {
+            push_inline_leaf(out, &html.value, strip_cjk_marks, flags, link_url);
+        }
+        other => {
+            if let Some(children) = other.children() {
+                for child in children {
+                    collect_inline_mdast(child, out, strip_cjk_marks, flags, link_url);
+                }
+            }
+        }
+    }
+}
+
+/// Parses inline Markdown syntax (code spans, bold including CJK punctuation
+/// boundaries, italics, double-tilde strikethrough, and links/autolinks) while
+/// keeping block constructs inert so card labels like `#9262` or `- item` stay
+/// inline.
+pub fn parse_inline_markdown(raw: &str) -> ParsedInlineMarkdown {
+    if raw.is_empty() || !contains_inline_markdown_syntax(raw) {
+        return ParsedInlineMarkdown {
+            text: raw.to_string(),
+            spans: Vec::new(),
+            code_ranges: Vec::new(),
+            links: Vec::new(),
+        };
+    }
+
+    let (marked, marks) = mark_cjk_emphasis(raw);
+    let strip_cjk_marks = !marks.is_empty();
+    let Ok(root) = ::markdown::to_mdast(&marked, &inline_markdown_parse_options()) else {
+        return ParsedInlineMarkdown {
+            text: raw.to_string(),
+            spans: Vec::new(),
+            code_ranges: Vec::new(),
+            links: Vec::new(),
+        };
+    };
+
+    let mut out = ParsedInlineMarkdown {
+        text: String::with_capacity(raw.len()),
+        spans: Vec::new(),
+        code_ranges: Vec::new(),
+        links: Vec::new(),
+    };
+    collect_inline_mdast(
+        &root,
+        &mut out,
+        strip_cjk_marks,
+        InlineStyleFlags::default(),
+        None,
+    );
+    if out.text.is_empty() && !raw.is_empty() {
+        out.text = raw.to_string();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,5 +1545,82 @@ return hit;
         );
         assert_eq!(card.rows.len(), 1);
         assert_eq!(card.rows[0][0], "(1)");
+    }
+
+    #[test]
+    fn parses_inline_markdown_and_contiguous_segments() {
+        let plain = parse_inline_markdown("Plain label 42ms");
+        assert!(plain.is_plain());
+        assert_eq!(
+            plain.segments(),
+            vec![InlineMarkdownSegment {
+                text: "Plain label 42ms",
+                flags: InlineStyleFlags::default(),
+                link_url: None,
+            }]
+        );
+
+        let rich = parse_inline_markdown(
+            "由 `0.12.0` **直接命中 Vibex**：[session/mod.rs](file:///work/session/mod.rs#L5555)，卡顿 ~0.5s 而非 ~20ms（~~旧结论~~）",
+        );
+        assert_eq!(
+            rich.text,
+            "由 0.12.0 直接命中 Vibex：session/mod.rs，卡顿 ~0.5s 而非 ~20ms（旧结论）"
+        );
+        let segs = rich.segments();
+        assert_eq!(
+            segs.iter().map(|s| s.text).collect::<String>(),
+            rich.text,
+            "segments must concatenate back to the exact stripped text"
+        );
+        assert!(
+            segs.iter()
+                .any(|s| s.text == "0.12.0" && s.flags.code && s.link_url.is_none())
+        );
+        assert!(
+            segs.iter()
+                .any(|s| s.text == "直接命中 Vibex" && s.flags.bold)
+        );
+        assert!(segs.iter().any(|s| {
+            s.text == "session/mod.rs"
+                && s.flags.link
+                && s.link_url == Some("file:///work/session/mod.rs#L5555")
+        }));
+        assert!(
+            segs.iter()
+                .any(|s| s.text == "旧结论" && s.flags.strikethrough)
+        );
+        assert!(
+            !segs
+                .iter()
+                .any(|s| s.flags.strikethrough && s.text.contains("0.5s")),
+            "single tildes must not trigger strikethrough"
+        );
+
+        let linked_nested = parse_inline_markdown(
+            "See [**PR** `#9272`](https://github.com/example/repo/pull/9272) *now*",
+        );
+        let linked_segs = linked_nested.segments();
+        assert_eq!(
+            linked_segs.iter().map(|s| s.text).collect::<String>(),
+            "See PR #9272 now"
+        );
+        assert!(linked_segs.iter().any(|s| {
+            s.text == "PR"
+                && s.flags.bold
+                && s.flags.link
+                && s.link_url == Some("https://github.com/example/repo/pull/9272")
+        }));
+        assert!(linked_segs.iter().any(|s| {
+            s.text == "#9272"
+                && s.flags.code
+                && s.flags.link
+                && s.link_url == Some("https://github.com/example/repo/pull/9272")
+        }));
+        assert!(
+            linked_segs
+                .iter()
+                .any(|s| s.text == "now" && s.flags.italic && s.link_url.is_none())
+        );
     }
 }
