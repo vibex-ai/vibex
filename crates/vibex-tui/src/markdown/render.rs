@@ -402,7 +402,7 @@ pub(super) struct Builder<'a> {
     pub(super) width: usize,
     /// The style ordinary prose is drawn in.
     pub(super) prose: Style,
-    known: &'a [vibex_ui::inline_token::KnownInlineEntity],
+    pub(super) known: &'a [vibex_ui::inline_token::KnownInlineEntity],
     streaming: bool,
     lines: Vec<(Line<'static>, String)>,
 }
@@ -1307,6 +1307,20 @@ fn take_styled_segment(cursor: &mut RunCursor<'_>, segment: &str) -> Vec<Span<'s
         }
     }
     spans
+}
+
+/// Wrap pre-styled spans to `width` display columns while preserving each
+/// span's style across wrapped lines.
+pub(super) fn wrap_styled_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
+    let plain: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    if plain.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut cursor = RunCursor::new(spans);
+    wrap_text(&plain, width.max(1))
+        .into_iter()
+        .map(|line| take_styled_segment(&mut cursor, &line.text))
+        .collect()
 }
 
 /// Append a character, merging it into the previous span when the style is the

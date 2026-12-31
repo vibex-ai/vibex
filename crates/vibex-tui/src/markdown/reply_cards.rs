@@ -11,13 +11,13 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use vibex_ui::reply_cards::{
     ReplyCard, ReplyCardKind, ReplyCardState, classify_state_token, extract_unit, is_no_token,
-    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_numeric_value,
-    parse_reply_card, split_option_list,
+    is_yes_token, lower_is_better_unit, parse_file_diff_counts, parse_inline_markdown,
+    parse_numeric_value, parse_reply_card, split_option_list,
 };
 
 use crate::glyphs::{self, GlyphTier};
-use crate::markdown::render::Builder;
-use crate::text::{display_width, take_width, wrap_text};
+use crate::markdown::render::{Builder, LiteralKind, classify_literal, wrap_styled_spans};
+use crate::text::{display_width, take_width};
 use crate::theme::TuiTheme;
 
 pub(super) fn render_reply_card(
@@ -40,7 +40,7 @@ pub(super) fn render_reply_card(
                 builder,
                 indent,
                 tier,
-                vec![Span::styled(line.clone(), builder.prose)],
+                inline_markdown_spans(line, builder.prose, builder, true),
             );
         }
         return;
@@ -88,9 +88,157 @@ pub(super) fn render_reply_card(
             builder,
             indent,
             tier,
-            vec![Span::styled(caption.to_string(), builder.theme.muted())],
+            inline_markdown_spans(caption, builder.theme.muted(), builder, true),
         );
     }
+}
+
+/// Renders inline Markdown syntax (inline code with literal-kind palette,
+/// bold/CJK bold, italic, double-tilde strikethrough, and links/file tokens)
+/// into styled `ratatui` spans matching TUI prose conventions.
+fn inline_markdown_spans(
+    raw: &str,
+    base: Style,
+    builder: &Builder<'_>,
+    show_link_targets: bool,
+) -> Vec<Span<'static>> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let parsed = parse_inline_markdown(raw);
+    if parsed.is_plain() {
+        return vec![Span::styled(parsed.text, base)];
+    }
+
+    let segments = parsed.segments();
+    let mut out: Vec<Span<'static>> = Vec::with_capacity(segments.len());
+    let mut idx = 0usize;
+    while idx < segments.len() {
+        if let Some(url) = segments[idx].link_url {
+            let start = idx;
+            while idx < segments.len() && segments[idx].link_url == Some(url) {
+                idx += 1;
+            }
+            let group = &segments[start..idx];
+            let label: String = group.iter().map(|seg| seg.text).collect();
+            if let Some(token) =
+                vibex_ui::inline_token::classify_markdown_link(url, &label, builder.known)
+            {
+                out.extend(crate::inline_tokens::token_spans(
+                    &token,
+                    builder.theme,
+                    base,
+                ));
+                continue;
+            }
+            for seg in group {
+                let mut style = base
+                    .fg(builder.theme.roles.link)
+                    .add_modifier(Modifier::UNDERLINED);
+                if seg.flags.bold {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if seg.flags.italic {
+                    style = style.add_modifier(Modifier::ITALIC);
+                }
+                if seg.flags.strikethrough {
+                    style = style.add_modifier(Modifier::CROSSED_OUT);
+                }
+                out.push(Span::styled(seg.text.to_string(), style));
+            }
+            if show_link_targets && !url.is_empty() && !label.contains(url) {
+                out.push(Span::styled(
+                    format!(" <{url}>"),
+                    Style::default().fg(builder.theme.markdown.link_target),
+                ));
+            }
+            continue;
+        }
+
+        let seg = segments[idx];
+        idx += 1;
+        let mut style = base;
+        if seg.flags.bold {
+            style = style
+                .fg(builder.theme.roles.foreground)
+                .add_modifier(Modifier::BOLD);
+        }
+        if seg.flags.italic {
+            style = style.add_modifier(Modifier::ITALIC);
+        }
+        if seg.flags.strikethrough {
+            style = style.add_modifier(Modifier::CROSSED_OUT);
+        }
+        if seg.flags.code {
+            let palette = builder.theme.markdown;
+            let colour = match classify_literal(seg.text) {
+                LiteralKind::Number => palette.code_number,
+                LiteralKind::Path => palette.code_path,
+                LiteralKind::Code => palette.code,
+            };
+            style = style.fg(colour);
+        }
+        out.push(Span::styled(seg.text.to_string(), style));
+    }
+    out
+}
+
+fn spans_display_width(spans: &[Span<'_>]) -> usize {
+    spans
+        .iter()
+        .map(|span| display_width(span.content.as_ref()))
+        .sum()
+}
+
+fn pad_styled_spans(
+    mut spans: Vec<Span<'static>>,
+    width: usize,
+    tier: GlyphTier,
+    pad_style: Style,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let current = spans_display_width(&spans);
+    if current <= width {
+        let pad = width - current;
+        if pad > 0 {
+            spans.push(Span::styled(" ".repeat(pad), pad_style));
+        }
+        return spans;
+    }
+
+    let ellipsis = match tier {
+        GlyphTier::Full => "…",
+        GlyphTier::Legacy => ".",
+    };
+    let ellipsis_w = display_width(ellipsis);
+    let mut remaining = width.saturating_sub(ellipsis_w);
+    let mut out: Vec<Span<'static>> = Vec::with_capacity(spans.len() + 2);
+    for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let span_w = display_width(span.content.as_ref());
+        if span_w <= remaining {
+            remaining -= span_w;
+            out.push(span);
+        } else {
+            let (prefix, _) = take_width(span.content.as_ref(), remaining);
+            if !prefix.is_empty() {
+                out.push(Span::styled(prefix.to_string(), span.style));
+            }
+            break;
+        }
+    }
+    if ellipsis_w <= width {
+        out.push(Span::styled(ellipsis.to_string(), pad_style));
+    }
+    let final_w = spans_display_width(&out);
+    if final_w < width {
+        out.push(Span::styled(" ".repeat(width - final_w), pad_style));
+    }
+    out
 }
 
 fn rail_header_marker(theme: &TuiTheme, tier: GlyphTier) -> Vec<Span<'static>> {
@@ -114,7 +262,7 @@ fn push_header_line(
     title: &str,
     aside: Option<&str>,
 ) {
-    let mut spans = vec![Span::styled(title.to_string(), builder.theme.strong())];
+    let mut spans = inline_markdown_spans(title, builder.theme.strong(), builder, true);
     if let Some(aside) = aside.filter(|s| !s.is_empty()) {
         spans.push(Span::styled(
             format!("  {}", glyphs::separator(tier)),
@@ -276,24 +424,6 @@ fn card_header_aside(card: &ReplyCard) -> Option<String> {
     }
 }
 
-fn truncate_cell(text: &str, width: usize, tier: GlyphTier) -> String {
-    if display_width(text) <= width {
-        return text.to_string();
-    }
-    let ellipsis = match tier {
-        GlyphTier::Full => "…",
-        GlyphTier::Legacy => ".",
-    };
-    let keep = width.saturating_sub(display_width(ellipsis));
-    format!("{}{ellipsis}", take_width(text, keep).0)
-}
-
-fn pad_left(text: &str, width: usize, tier: GlyphTier) -> String {
-    let text = truncate_cell(text, width, tier);
-    let pad = width.saturating_sub(display_width(&text));
-    format!("{text}{}", " ".repeat(pad))
-}
-
 fn format_number_with_unit(val: f64, unit: &str) -> String {
     let formatted = if val.fract().abs() < 1e-6 {
         format!("{}", val.round() as i64)
@@ -313,34 +443,34 @@ fn render_state_list(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize,
         return;
     }
     for row in &card.rows {
-        let name = row.first().cloned().unwrap_or_default();
+        let name = row.first().map(String::as_str).unwrap_or("");
         let state_raw = row.get(1).map(String::as_str).unwrap_or("");
-        let detail = row.get(2).cloned().unwrap_or_default();
+        let detail = row.get(2).map(String::as_str).unwrap_or("");
         let state = classify_state_token(state_raw);
         let (glyph, state_style) = state_glyph_and_style(state, builder.theme, tier);
 
-        let mut spans = vec![
-            Span::styled(format!("{glyph} "), state_style),
-            Span::styled(
-                name,
-                Style::default()
-                    .fg(builder.theme.roles.foreground)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
+        let name_style = Style::default()
+            .fg(builder.theme.roles.foreground)
+            .add_modifier(Modifier::BOLD);
+        let mut spans = vec![Span::styled(format!("{glyph} "), state_style)];
+        spans.extend(inline_markdown_spans(name, name_style, builder, true));
         if !state_raw.is_empty() {
             spans.push(Span::raw("  "));
-            spans.push(Span::styled(format!("[{state_raw}]"), state_style));
+            spans.push(Span::styled("[", state_style));
+            spans.extend(inline_markdown_spans(state_raw, state_style, builder, true));
+            spans.push(Span::styled("]", state_style));
         }
         push_body_line(builder, indent, tier, spans);
 
         if !detail.is_empty() {
-            push_body_line(
+            let mut detail_spans = vec![Span::raw("  ")];
+            detail_spans.extend(inline_markdown_spans(
+                detail,
+                builder.theme.muted(),
                 builder,
-                indent,
-                tier,
-                vec![Span::raw("  "), Span::styled(detail, builder.theme.muted())],
-            );
+                true,
+            ));
+            push_body_line(builder, indent, tier, detail_spans);
         }
     }
 }
@@ -356,15 +486,25 @@ fn render_stats(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
     let mut line_width = 0usize;
 
     for row in &card.rows {
-        let name = row.first().cloned().unwrap_or_default();
-        let value = row.get(1).cloned().unwrap_or_default();
-        let change = row.get(2).cloned().unwrap_or_default();
+        let name = row.first().map(String::as_str).unwrap_or("");
+        let value = row.get(1).map(String::as_str).unwrap_or("");
+        let change = row.get(2).map(String::as_str).unwrap_or("");
 
-        let mut item_text = format!("{name}: {value}");
+        let mut item_spans = inline_markdown_spans(name, builder.theme.muted(), builder, true);
+        item_spans.push(Span::styled(": ", builder.theme.muted()));
+        item_spans.extend(inline_markdown_spans(
+            value,
+            builder.theme.strong(),
+            builder,
+            true,
+        ));
         if !change.is_empty() {
-            item_text.push_str(&format!(" ({change})"));
+            let ch_style = delta_style(change, builder.theme);
+            item_spans.push(Span::styled(" (", ch_style));
+            item_spans.extend(inline_markdown_spans(change, ch_style, builder, true));
+            item_spans.push(Span::styled(")", ch_style));
         }
-        let item_w = display_width(&item_text);
+        let item_w = spans_display_width(&item_spans);
         let sep_w = if line_spans.is_empty() {
             0
         } else {
@@ -379,14 +519,7 @@ fn render_stats(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
             line_spans.push(Span::styled(sep.clone(), builder.theme.muted()));
             line_width += display_width(&sep);
         }
-        line_spans.push(Span::styled(format!("{name}: "), builder.theme.muted()));
-        line_spans.push(Span::styled(value, builder.theme.strong()));
-        if !change.is_empty() {
-            line_spans.push(Span::styled(
-                format!(" ({change})"),
-                delta_style(&change, builder.theme),
-            ));
-        }
+        line_spans.extend(item_spans);
         line_width += item_w;
     }
     if !line_spans.is_empty() {
@@ -404,10 +537,12 @@ fn render_data_table(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize,
         return;
     }
 
-    let best_name = card.recommended().map(|b| b.trim().to_ascii_lowercase());
+    let best_name = card
+        .recommended()
+        .map(|b| parse_inline_markdown(b).text.trim().to_ascii_lowercase());
     let best_col = best_name.as_deref().and_then(|target| {
         headers.iter().position(|h| {
-            let clean = h.trim().to_ascii_lowercase();
+            let clean = parse_inline_markdown(h).text.trim().to_ascii_lowercase();
             clean == target || clean.contains(target)
         })
     });
@@ -433,24 +568,43 @@ fn render_data_table(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize,
     );
 
     let has_header = !headers.is_empty();
-    let mut cells: Vec<Vec<String>> = Vec::with_capacity(card.rows.len() + usize::from(has_header));
+    let mut header_spans: Vec<Vec<Span<'static>>> = Vec::with_capacity(col_count);
     if has_header {
-        let mut hrow = Vec::with_capacity(col_count);
         for c_idx in 0..col_count {
-            let mut label = headers.get(c_idx).cloned().unwrap_or_default();
-            if best_col == Some(c_idx) {
-                label.push_str(&best_badge);
+            let raw = headers.get(c_idx).map(String::as_str).unwrap_or("");
+            let is_best = best_col == Some(c_idx);
+            let hdr_style = if is_best {
+                Style::default()
+                    .fg(builder.theme.roles.accent_running)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                builder.theme.strong()
+            };
+            let mut spans = inline_markdown_spans(raw, hdr_style, builder, true);
+            if is_best {
+                spans.push(Span::styled(best_badge.clone(), hdr_style));
             }
-            hrow.push(label);
+            header_spans.push(spans);
         }
-        cells.push(hrow);
     }
+
+    let mut body_cells: Vec<Vec<(Vec<Span<'static>>, Style)>> = Vec::with_capacity(card.rows.len());
     for row in &card.rows {
         let mut r = Vec::with_capacity(col_count);
         for c_idx in 0..col_count {
-            r.push(row.get(c_idx).cloned().unwrap_or_default());
+            let raw = row.get(c_idx).map(String::as_str).unwrap_or("");
+            let is_best = best_col == Some(c_idx);
+            let base_style = table_cell_style(raw, c_idx == 0, is_best, builder);
+            let spans = if is_yes_token(raw)
+                || (is_no_token(raw) && raw.trim() != "-" && raw.trim() != "—")
+            {
+                vec![Span::styled(raw.to_string(), base_style)]
+            } else {
+                inline_markdown_spans(raw, base_style, builder, true)
+            };
+            r.push((spans, base_style));
         }
-        cells.push(r);
+        body_cells.push(r);
     }
 
     let inner_indent = indent + 2;
@@ -458,9 +612,14 @@ fn render_data_table(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize,
     let available = builder.width.saturating_sub(inner_indent);
     if available < separators + col_count * 3 {
         // Narrow terminal fallback: vertical key: value records so no cell clips.
-        let offset = usize::from(has_header);
-        for row in cells.iter().skip(offset) {
-            for (c_idx, cell) in row.iter().enumerate() {
+        for (r_idx, row) in body_cells.iter().enumerate() {
+            for (c_idx, (cell_spans, base_style)) in row.iter().enumerate() {
+                let raw = card
+                    .rows
+                    .get(r_idx)
+                    .and_then(|r| r.get(c_idx))
+                    .map(String::as_str)
+                    .unwrap_or("");
                 let mut spans = Vec::new();
                 if has_header {
                     let hdr_style = if best_col == Some(c_idx) {
@@ -470,15 +629,17 @@ fn render_data_table(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize,
                     } else {
                         builder.theme.strong()
                     };
-                    spans.push(Span::styled(format!("{}: ", cells[0][c_idx]), hdr_style));
+                    spans.extend(header_spans[c_idx].clone());
+                    spans.push(Span::styled(": ", hdr_style));
                 }
-                spans.push(format_table_cell_span(
-                    cell,
-                    c_idx == 0,
-                    best_col == Some(c_idx),
-                    builder,
-                    tier,
-                ));
+                if is_yes_token(raw) {
+                    spans.push(Span::styled(
+                        format!("{} {raw}", glyphs::check_mark(tier)),
+                        *base_style,
+                    ));
+                } else {
+                    spans.extend(cell_spans.clone());
+                }
                 push_body_line(builder, indent, tier, spans);
             }
         }
@@ -487,9 +648,14 @@ fn render_data_table(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize,
 
     let budget = available - separators;
     let mut widths = vec![3usize; col_count];
-    for row in &cells {
-        for (c_idx, cell) in row.iter().enumerate() {
-            widths[c_idx] = widths[c_idx].max(display_width(cell).min(budget));
+    if has_header {
+        for (c_idx, spans) in header_spans.iter().enumerate() {
+            widths[c_idx] = widths[c_idx].max(spans_display_width(spans).min(budget));
+        }
+    }
+    for row in &body_cells {
+        for (c_idx, (spans, _)) in row.iter().enumerate() {
+            widths[c_idx] = widths[c_idx].max(spans_display_width(spans).min(budget));
         }
     }
     while widths.iter().sum::<usize>() > budget {
@@ -528,35 +694,26 @@ fn render_data_table(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize,
     };
 
     push_row(builder, vec![Span::styled(rule("┌", "┬", "┐"), border)]);
-    for (r_idx, row) in cells.iter().enumerate() {
-        let is_head = r_idx == 0 && has_header;
-        let wrapped: Vec<Vec<_>> = row
+    if has_header {
+        let wrapped: Vec<Vec<Vec<Span<'static>>>> = header_spans
             .iter()
             .zip(&widths)
-            .map(|(cell, w)| wrap_text(cell, (*w).max(1)))
+            .map(|(cell, w)| wrap_styled_spans(cell, (*w).max(1)))
             .collect();
         let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
         for line_idx in 0..height {
             let mut spans = vec![Span::styled(format!("{vertical} "), border)];
             for (c_idx, w) in widths.iter().enumerate() {
-                let raw = wrapped[c_idx]
-                    .get(line_idx)
-                    .map(|l| l.text.as_str())
-                    .unwrap_or_default();
                 let is_best = best_col == Some(c_idx);
-                let style = if is_head {
-                    if is_best {
-                        Style::default()
-                            .fg(builder.theme.roles.accent_running)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        builder.theme.strong()
-                    }
+                let pad_style = if is_best {
+                    Style::default()
+                        .fg(builder.theme.roles.accent_running)
+                        .add_modifier(Modifier::BOLD)
                 } else {
-                    table_cell_style(raw, c_idx == 0, is_best, builder)
+                    builder.theme.strong()
                 };
-                let padded = pad_left(raw, *w, tier);
-                spans.push(Span::styled(padded, style));
+                let line = wrapped[c_idx].get(line_idx).cloned().unwrap_or_default();
+                spans.extend(pad_styled_spans(line, *w, tier, pad_style));
                 let edge = if c_idx + 1 == widths.len() {
                     format!(" {vertical}")
                 } else {
@@ -566,8 +723,29 @@ fn render_data_table(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize,
             }
             push_row(builder, spans);
         }
-        if is_head {
-            push_row(builder, vec![Span::styled(rule("├", "┼", "┤"), border)]);
+        push_row(builder, vec![Span::styled(rule("├", "┼", "┤"), border)]);
+    }
+    for row in &body_cells {
+        let wrapped: Vec<Vec<Vec<Span<'static>>>> = row
+            .iter()
+            .zip(&widths)
+            .map(|((cell, _), w)| wrap_styled_spans(cell, (*w).max(1)))
+            .collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line_idx in 0..height {
+            let mut spans = vec![Span::styled(format!("{vertical} "), border)];
+            for (c_idx, w) in widths.iter().enumerate() {
+                let pad_style = row[c_idx].1;
+                let line = wrapped[c_idx].get(line_idx).cloned().unwrap_or_default();
+                spans.extend(pad_styled_spans(line, *w, tier, pad_style));
+                let edge = if c_idx + 1 == widths.len() {
+                    format!(" {vertical}")
+                } else {
+                    format!(" {vertical} ")
+                };
+                spans.push(Span::styled(edge, border));
+            }
+            push_row(builder, spans);
         }
     }
     push_row(builder, vec![Span::styled(rule("└", "┴", "┘"), border)]);
@@ -587,22 +765,6 @@ fn table_cell_style(raw: &str, is_first_col: bool, is_best: bool, builder: &Buil
     } else {
         builder.prose
     }
-}
-
-fn format_table_cell_span(
-    raw: &str,
-    is_first_col: bool,
-    is_best: bool,
-    builder: &Builder<'_>,
-    tier: GlyphTier,
-) -> Span<'static> {
-    let style = table_cell_style(raw, is_first_col, is_best, builder);
-    let label = if is_yes_token(raw) {
-        format!("{} {raw}", glyphs::check_mark(tier))
-    } else {
-        raw.to_string()
-    };
-    Span::styled(label, style)
 }
 
 fn render_chart(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier: GlyphTier) {
@@ -681,23 +843,34 @@ fn render_chart(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
                 format!("{fill_ch} "),
                 Style::default().fg(palette[s_idx % palette.len()]),
             ));
-            legend.push(Span::styled(lbl, builder.theme.muted()));
+            legend.extend(inline_markdown_spans(
+                &lbl,
+                builder.theme.muted(),
+                builder,
+                false,
+            ));
         }
         push_body_line(builder, indent, tier, legend);
     }
 
     let available = builder.width.saturating_sub(indent + 2);
-    let label_col = card
+    let row_labels: Vec<Vec<Span<'static>>> = card
         .rows
         .iter()
-        .map(|r| display_width(r.first().map(String::as_str).unwrap_or("")))
+        .map(|r| {
+            let raw = r.first().map(String::as_str).unwrap_or("");
+            inline_markdown_spans(raw, builder.prose, builder, false)
+        })
+        .collect();
+    let label_col = row_labels
+        .iter()
+        .map(|spans| spans_display_width(spans))
         .max()
         .unwrap_or(6)
         .clamp(4, available.saturating_div(3).clamp(6, 18));
     let bar_width = available.saturating_sub(label_col + 16).clamp(6, 28);
 
-    for row in &card.rows {
-        let label = row.first().cloned().unwrap_or_default();
+    for (row, label_spans) in card.rows.iter().zip(row_labels) {
         if is_stacked {
             let vals: Vec<f64> = (1..=series_count)
                 .map(|i| {
@@ -708,10 +881,8 @@ fn render_chart(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
                 })
                 .collect();
             let sum: f64 = vals.iter().sum();
-            let mut spans = vec![
-                Span::styled(pad_left(&label, label_col, tier), builder.prose),
-                Span::raw(" "),
-            ];
+            let mut spans = pad_styled_spans(label_spans, label_col, tier, builder.prose);
+            spans.push(Span::raw(" "));
             let mut used_cells = 0usize;
             for (s_idx, v) in vals.iter().enumerate() {
                 if *v > 0.0 && used_cells < bar_width {
@@ -753,23 +924,18 @@ fn render_chart(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
                 } else {
                     format!("{raw_val} {unit}")
                 };
-                let row_label = if s_idx == 0 {
-                    label.clone()
+                let mut spans = if s_idx == 0 {
+                    pad_styled_spans(label_spans.clone(), label_col, tier, builder.prose)
                 } else {
-                    headers
+                    let series_lbl = headers
                         .get(s_idx + 1)
                         .cloned()
-                        .unwrap_or_else(|| format!("S{}", s_idx + 1))
+                        .unwrap_or_else(|| format!("S{}", s_idx + 1));
+                    let series_spans =
+                        inline_markdown_spans(&series_lbl, builder.theme.muted(), builder, false);
+                    pad_styled_spans(series_spans, label_col, tier, builder.theme.muted())
                 };
-                let spans = vec![
-                    Span::styled(
-                        pad_left(&row_label, label_col, tier),
-                        if s_idx == 0 {
-                            builder.prose
-                        } else {
-                            builder.theme.muted()
-                        },
-                    ),
+                spans.extend([
                     Span::raw(" "),
                     Span::styled(
                         fill_ch.repeat(filled.min(bar_width)),
@@ -781,7 +947,7 @@ fn render_chart(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
                     ),
                     Span::raw(" "),
                     Span::styled(value_display, builder.theme.strong()),
-                ];
+                ]);
                 push_body_line(builder, indent, tier, spans);
             }
         }
@@ -849,7 +1015,8 @@ fn render_share_chart(
             format!("{fill_ch} "),
             Style::default().fg(palette[idx % palette.len()]),
         ));
-        legend.push(Span::styled(format!("{label} "), builder.prose));
+        legend.extend(inline_markdown_spans(label, builder.prose, builder, false));
+        legend.push(Span::raw(" "));
         legend.push(Span::styled(suffix, builder.theme.strong()));
     }
     push_body_line(builder, indent, tier, legend);
@@ -864,10 +1031,10 @@ fn render_usage(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
     let bar_width = builder.width.saturating_sub(indent + 28).clamp(8, 22);
 
     for row in &card.rows {
-        let what = row.first().cloned().unwrap_or_default();
+        let what = row.first().map(String::as_str).unwrap_or("");
         let used_raw = row.get(1).map(String::as_str).unwrap_or("");
         let limit_raw = row.get(2).map(String::as_str).unwrap_or("");
-        let note = row.get(3).cloned().unwrap_or_default();
+        let note = row.get(3).map(String::as_str).unwrap_or("");
 
         let used = parse_numeric_value(used_raw).unwrap_or(0.0).max(0.0);
         let limit = parse_numeric_value(limit_raw).unwrap_or(100.0).max(1e-6);
@@ -882,13 +1049,11 @@ fn render_usage(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
             Style::default().fg(builder.theme.roles.accent_running)
         };
 
-        let spans = vec![
-            Span::styled(
-                what,
-                Style::default()
-                    .fg(builder.theme.roles.foreground)
-                    .add_modifier(Modifier::BOLD),
-            ),
+        let what_style = Style::default()
+            .fg(builder.theme.roles.foreground)
+            .add_modifier(Modifier::BOLD);
+        let mut spans = inline_markdown_spans(what, what_style, builder, true);
+        spans.extend([
             Span::raw("  "),
             Span::styled("[", builder.theme.muted()),
             Span::styled(fill_ch.repeat(filled.min(bar_width)), bar_style),
@@ -899,15 +1064,17 @@ fn render_usage(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
             Span::styled("]", builder.theme.muted()),
             Span::raw(" "),
             Span::styled(format!("{used_raw} / {limit_raw} ({pct}%)"), bar_style),
-        ];
+        ]);
         push_body_line(builder, indent, tier, spans);
         if !note.is_empty() {
-            push_body_line(
+            let mut note_spans = vec![Span::raw("  ")];
+            note_spans.extend(inline_markdown_spans(
+                note,
+                builder.theme.muted(),
                 builder,
-                indent,
-                tier,
-                vec![Span::raw("  "), Span::styled(note, builder.theme.muted())],
-            );
+                true,
+            ));
+            push_body_line(builder, indent, tier, note_spans);
         }
     }
 }
@@ -923,34 +1090,37 @@ fn render_points(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tie
         "* "
     };
     for row in &card.rows {
-        let point = row.first().cloned().unwrap_or_default();
-        let why = row.get(1).cloned().unwrap_or_default();
-        let figure = row.get(2).cloned().unwrap_or_default();
+        let point = row.first().map(String::as_str).unwrap_or("");
+        let why = row.get(1).map(String::as_str).unwrap_or("");
+        let figure = row.get(2).map(String::as_str).unwrap_or("");
 
-        let mut spans = vec![
-            Span::styled(
-                bullet.to_string(),
-                Style::default().fg(builder.theme.markdown.marker),
-            ),
-            Span::styled(point, builder.theme.strong()),
-        ];
+        let mut spans = vec![Span::styled(
+            bullet.to_string(),
+            Style::default().fg(builder.theme.markdown.marker),
+        )];
+        spans.extend(inline_markdown_spans(
+            point,
+            builder.theme.strong(),
+            builder,
+            true,
+        ));
         if !figure.is_empty() {
+            let fig_style = Style::default()
+                .fg(builder.theme.roles.accent_running)
+                .add_modifier(Modifier::BOLD);
             spans.push(Span::raw("  "));
-            spans.push(Span::styled(
-                figure,
-                Style::default()
-                    .fg(builder.theme.roles.accent_running)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            spans.extend(inline_markdown_spans(figure, fig_style, builder, true));
         }
         push_body_line(builder, indent, tier, spans);
         if !why.is_empty() {
-            push_body_line(
+            let mut why_spans = vec![Span::raw("  ")];
+            why_spans.extend(inline_markdown_spans(
+                why,
+                builder.theme.muted(),
                 builder,
-                indent,
-                tier,
-                vec![Span::raw("  "), Span::styled(why, builder.theme.muted())],
-            );
+                true,
+            ));
+            push_body_line(builder, indent, tier, why_spans);
         }
     }
 }
@@ -960,26 +1130,31 @@ fn render_facts(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
         push_loading_placeholder(builder, indent, tier);
         return;
     }
-    let key_w = card
+    let key_spans_list: Vec<Vec<Span<'static>>> = card
         .rows
         .iter()
-        .map(|r| display_width(r.first().map(String::as_str).unwrap_or("")))
+        .map(|r| {
+            let raw = r.first().map(String::as_str).unwrap_or("");
+            inline_markdown_spans(raw, builder.theme.muted(), builder, false)
+        })
+        .collect();
+    let key_w = key_spans_list
+        .iter()
+        .map(|spans| spans_display_width(spans))
         .max()
         .unwrap_or(6)
         .clamp(4, 20);
-    for row in &card.rows {
-        let name = row.first().cloned().unwrap_or_default();
-        let value = row.get(1).cloned().unwrap_or_default();
-        push_body_line(
+    for (row, key_spans) in card.rows.iter().zip(key_spans_list) {
+        let value = row.get(1).map(String::as_str).unwrap_or("");
+        let mut spans = pad_styled_spans(key_spans, key_w, tier, builder.theme.muted());
+        spans.push(Span::styled(" : ", builder.theme.muted()));
+        spans.extend(inline_markdown_spans(
+            value,
+            Style::default().fg(builder.theme.roles.foreground),
             builder,
-            indent,
-            tier,
-            vec![
-                Span::styled(pad_left(&name, key_w, tier), builder.theme.muted()),
-                Span::styled(" : ", builder.theme.muted()),
-                Span::styled(value, Style::default().fg(builder.theme.roles.foreground)),
-            ],
-        );
+            true,
+        ));
+        push_body_line(builder, indent, tier, spans);
     }
 }
 
@@ -989,18 +1164,19 @@ fn render_links(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
         return;
     }
     for row in &card.rows {
-        let name = row.first().cloned().unwrap_or_default();
+        let name = row.first().map(String::as_str).unwrap_or("");
         let url = row.get(1).cloned().unwrap_or_default();
-        let state_raw = row.get(2).cloned().unwrap_or_default();
-        let note = row.get(3).cloned().unwrap_or_default();
+        let state_raw = row.get(2).map(String::as_str).unwrap_or("");
+        let note = row.get(3).map(String::as_str).unwrap_or("");
 
-        let label = if name.is_empty() { url.clone() } else { name };
-        let mut spans = vec![Span::styled(
-            label,
-            Style::default()
-                .fg(builder.theme.roles.link)
-                .add_modifier(Modifier::UNDERLINED),
-        )];
+        let link_style = Style::default()
+            .fg(builder.theme.roles.link)
+            .add_modifier(Modifier::UNDERLINED);
+        let mut spans = if name.is_empty() {
+            vec![Span::styled(url.clone(), link_style)]
+        } else {
+            inline_markdown_spans(name, link_style, builder, false)
+        };
         if !url.is_empty() {
             spans.push(Span::styled(
                 format!(" <{url}>"),
@@ -1008,19 +1184,23 @@ fn render_links(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
             ));
         }
         if !state_raw.is_empty() {
-            let state = classify_state_token(&state_raw);
+            let state = classify_state_token(state_raw);
             let (_, style) = state_glyph_and_style(state, builder.theme, tier);
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(format!("[{state_raw}]"), style));
+            spans.push(Span::styled("[", style));
+            spans.extend(inline_markdown_spans(state_raw, style, builder, true));
+            spans.push(Span::styled("]", style));
         }
         push_body_line(builder, indent, tier, spans);
         if !note.is_empty() {
-            push_body_line(
+            let mut note_spans = vec![Span::raw("  ")];
+            note_spans.extend(inline_markdown_spans(
+                note,
+                builder.theme.muted(),
                 builder,
-                indent,
-                tier,
-                vec![Span::raw("  "), Span::styled(note, builder.theme.muted())],
-            );
+                true,
+            ));
+            push_body_line(builder, indent, tier, note_spans);
         }
     }
 }
@@ -1033,7 +1213,7 @@ fn render_files(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
     for row in &card.rows {
         let path = row.first().cloned().unwrap_or_default();
         let diff_raw = row.get(1).map(String::as_str).unwrap_or("");
-        let note = row.get(2).cloned().unwrap_or_default();
+        let note = row.get(2).map(String::as_str).unwrap_or("");
         let (added, removed) = parse_file_diff_counts(diff_raw);
 
         let mut spans = vec![Span::styled(
@@ -1050,12 +1230,14 @@ fn render_files(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier
         }
         push_body_line(builder, indent, tier, spans);
         if !note.is_empty() {
-            push_body_line(
+            let mut note_spans = vec![Span::raw("  ")];
+            note_spans.extend(inline_markdown_spans(
+                note,
+                builder.theme.muted(),
                 builder,
-                indent,
-                tier,
-                vec![Span::raw("  "), Span::styled(note, builder.theme.muted())],
-            );
+                true,
+            ));
+            push_body_line(builder, indent, tier, note_spans);
         }
     }
 }
@@ -1067,8 +1249,8 @@ fn render_timeline(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, t
     }
     for row in &card.rows {
         let time = row.first().cloned().unwrap_or_default();
-        let what = row.get(1).cloned().unwrap_or_default();
-        let detail = row.get(2).cloned().unwrap_or_default();
+        let what = row.get(1).map(String::as_str).unwrap_or("");
+        let detail = row.get(2).map(String::as_str).unwrap_or("");
         let state_raw = row.get(3).map(String::as_str).unwrap_or("");
         let state = if state_raw.is_empty() {
             ReplyCardState::Pending
@@ -1081,19 +1263,28 @@ fn render_timeline(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, t
         if !time.is_empty() {
             spans.push(Span::styled(format!("{time} "), builder.theme.muted()));
         }
-        spans.push(Span::styled(what, builder.theme.strong()));
+        spans.extend(inline_markdown_spans(
+            what,
+            builder.theme.strong(),
+            builder,
+            true,
+        ));
         if !state_raw.is_empty() {
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(format!("[{state_raw}]"), style));
+            spans.push(Span::styled("[", style));
+            spans.extend(inline_markdown_spans(state_raw, style, builder, true));
+            spans.push(Span::styled("]", style));
         }
         push_body_line(builder, indent, tier, spans);
         if !detail.is_empty() {
-            push_body_line(
+            let mut detail_spans = vec![Span::raw("  ")];
+            detail_spans.extend(inline_markdown_spans(
+                detail,
+                builder.theme.muted(),
                 builder,
-                indent,
-                tier,
-                vec![Span::raw("  "), Span::styled(detail, builder.theme.muted())],
-            );
+                true,
+            ));
+            push_body_line(builder, indent, tier, detail_spans);
         }
     }
 }
@@ -1130,21 +1321,15 @@ fn render_code(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier:
 
     for row in &card.rows {
         let mark = row.first().cloned().unwrap_or_default();
-        let note = row.get(1).cloned().unwrap_or_default();
-        push_body_line(
-            builder,
-            indent,
-            tier,
-            vec![
-                Span::styled(
-                    format!("[{mark}] "),
-                    Style::default()
-                        .fg(builder.theme.roles.accent_running)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(note, builder.prose),
-            ],
-        );
+        let note = row.get(1).map(String::as_str).unwrap_or("");
+        let mut spans = vec![Span::styled(
+            format!("[{mark}] "),
+            Style::default()
+                .fg(builder.theme.roles.accent_running)
+                .add_modifier(Modifier::BOLD),
+        )];
+        spans.extend(inline_markdown_spans(note, builder.prose, builder, true));
+        push_body_line(builder, indent, tier, spans);
     }
 }
 
@@ -1154,27 +1339,28 @@ fn render_todo(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier:
         return;
     }
     for row in &card.rows {
-        let what = row.first().cloned().unwrap_or_default();
-        let how = row.get(1).cloned().unwrap_or_default();
-        push_body_line(
+        let what = row.first().map(String::as_str).unwrap_or("");
+        let how = row.get(1).map(String::as_str).unwrap_or("");
+        let mut spans = vec![Span::styled(
+            format!("{} ", glyphs::checkbox(false, tier)),
+            Style::default().fg(builder.theme.markdown.task_todo),
+        )];
+        spans.extend(inline_markdown_spans(
+            what,
+            builder.theme.strong(),
             builder,
-            indent,
-            tier,
-            vec![
-                Span::styled(
-                    format!("{} ", glyphs::checkbox(false, tier)),
-                    Style::default().fg(builder.theme.markdown.task_todo),
-                ),
-                Span::styled(what, builder.theme.strong()),
-            ],
-        );
+            true,
+        ));
+        push_body_line(builder, indent, tier, spans);
         if !how.is_empty() {
-            push_body_line(
+            let mut how_spans = vec![Span::raw("    ")];
+            how_spans.extend(inline_markdown_spans(
+                how,
+                builder.theme.muted(),
                 builder,
-                indent,
-                tier,
-                vec![Span::raw("    "), Span::styled(how, builder.theme.muted())],
-            );
+                true,
+            ));
+            push_body_line(builder, indent, tier, how_spans);
         }
     }
 }
@@ -1226,24 +1412,33 @@ fn render_choice(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tie
         push_loading_placeholder(builder, indent, tier);
         return;
     }
-    let best = card.recommended().map(|s| s.trim().to_ascii_lowercase());
+    let best = card
+        .recommended()
+        .map(|s| parse_inline_markdown(s).text.trim().to_ascii_lowercase());
     let loc = builder.strings.locale;
 
     for (idx, row) in card.rows.iter().enumerate() {
-        let option = row.first().cloned().unwrap_or_default();
-        let why = row.get(1).cloned().unwrap_or_default();
-        let cost = row.get(2).cloned().unwrap_or_default();
-        let is_best = best
-            .as_deref()
-            .is_some_and(|b| option.trim().to_ascii_lowercase() == b);
+        let option = row.first().map(String::as_str).unwrap_or("");
+        let why = row.get(1).map(String::as_str).unwrap_or("");
+        let cost = row.get(2).map(String::as_str).unwrap_or("");
+        let is_best = best.as_deref().is_some_and(|b| {
+            parse_inline_markdown(option)
+                .text
+                .trim()
+                .to_ascii_lowercase()
+                == b
+        });
 
-        let mut spans = vec![
-            Span::styled(
-                format!("{}. ", idx + 1),
-                Style::default().fg(builder.theme.markdown.marker),
-            ),
-            Span::styled(option, builder.theme.strong()),
-        ];
+        let mut spans = vec![Span::styled(
+            format!("{}. ", idx + 1),
+            Style::default().fg(builder.theme.markdown.marker),
+        )];
+        spans.extend(inline_markdown_spans(
+            option,
+            builder.theme.strong(),
+            builder,
+            true,
+        ));
         if is_best {
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
@@ -1258,16 +1453,25 @@ fn render_choice(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tie
             ));
         }
         if !cost.is_empty() {
-            spans.push(Span::styled(format!("  ({cost})"), builder.theme.muted()));
+            spans.push(Span::styled("  (", builder.theme.muted()));
+            spans.extend(inline_markdown_spans(
+                cost,
+                builder.theme.muted(),
+                builder,
+                true,
+            ));
+            spans.push(Span::styled(")", builder.theme.muted()));
         }
         push_body_line(builder, indent, tier, spans);
         if !why.is_empty() {
-            push_body_line(
+            let mut why_spans = vec![Span::raw("   ")];
+            why_spans.extend(inline_markdown_spans(
+                why,
+                builder.theme.muted(),
                 builder,
-                indent,
-                tier,
-                vec![Span::raw("   "), Span::styled(why, builder.theme.muted())],
-            );
+                true,
+            ));
+            push_body_line(builder, indent, tier, why_spans);
         }
     }
 }
@@ -1278,22 +1482,21 @@ fn render_ask(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier: 
         return;
     }
     for row in &card.rows {
-        let question = row.first().cloned().unwrap_or_default();
+        let question = row.first().map(String::as_str).unwrap_or("");
         let options = split_option_list(row.get(1).map(String::as_str).unwrap_or(""));
         let suggested = row.get(2).map(|s| s.trim()).unwrap_or("");
 
-        push_body_line(
+        let mut q_spans = vec![Span::styled(
+            "? ",
+            Style::default().fg(builder.theme.roles.accent_running),
+        )];
+        q_spans.extend(inline_markdown_spans(
+            question,
+            builder.theme.strong(),
             builder,
-            indent,
-            tier,
-            vec![
-                Span::styled(
-                    "? ",
-                    Style::default().fg(builder.theme.roles.accent_running),
-                ),
-                Span::styled(question, builder.theme.strong()),
-            ],
-        );
+            true,
+        ));
+        push_body_line(builder, indent, tier, q_spans);
         if !options.is_empty() {
             let mut spans = vec![Span::raw("  ")];
             for (idx, opt) in options.iter().enumerate() {
@@ -1309,9 +1512,10 @@ fn render_ask(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier: 
                     builder.prose
                 };
                 spans.push(Span::styled(
-                    format!("{} {opt}", glyphs::radio(chosen, tier)),
+                    format!("{} ", glyphs::radio(chosen, tier)),
                     style,
                 ));
+                spans.extend(inline_markdown_spans(opt, style, builder, true));
             }
             push_body_line(builder, indent, tier, spans);
         }
@@ -1323,28 +1527,38 @@ fn render_form(builder: &mut Builder<'_>, card: &ReplyCard, indent: usize, tier:
         push_loading_placeholder(builder, indent, tier);
         return;
     }
-    let key_w = card
+    let key_spans_list: Vec<Vec<Span<'static>>> = card
         .rows
         .iter()
-        .map(|r| display_width(r.first().map(String::as_str).unwrap_or("")))
+        .map(|r| {
+            let raw = r.first().map(String::as_str).unwrap_or("");
+            inline_markdown_spans(raw, builder.theme.muted(), builder, false)
+        })
+        .collect();
+    let key_w = key_spans_list
+        .iter()
+        .map(|spans| spans_display_width(spans))
         .max()
         .unwrap_or(6)
         .clamp(4, 20);
-    for row in &card.rows {
-        let name = row.first().cloned().unwrap_or_default();
+    for (row, key_spans) in card.rows.iter().zip(key_spans_list) {
         let value = row.get(1).cloned().unwrap_or_default();
-        let unit = row.get(2).cloned().unwrap_or_default();
+        let unit = row.get(2).map(String::as_str).unwrap_or("");
 
-        let mut spans = vec![
-            Span::styled(pad_left(&name, key_w, tier), builder.theme.muted()),
-            Span::styled(" : ", builder.theme.muted()),
-            Span::styled(
-                format!("[{}]", if value.is_empty() { " " } else { &value }),
-                Style::default().fg(builder.theme.roles.foreground),
-            ),
-        ];
+        let mut spans = pad_styled_spans(key_spans, key_w, tier, builder.theme.muted());
+        spans.push(Span::styled(" : ", builder.theme.muted()));
+        spans.push(Span::styled(
+            format!("[{}]", if value.is_empty() { " " } else { &value }),
+            Style::default().fg(builder.theme.roles.foreground),
+        ));
         if !unit.is_empty() {
-            spans.push(Span::styled(format!(" {unit}"), builder.theme.muted()));
+            spans.push(Span::styled(" ", builder.theme.muted()));
+            spans.extend(inline_markdown_spans(
+                unit,
+                builder.theme.muted(),
+                builder,
+                false,
+            ));
         }
         push_body_line(builder, indent, tier, spans);
     }
@@ -1493,5 +1707,99 @@ mod tests {
         );
         assert!(stream.rendered().text().contains("1 / 1"));
         assert!(stream.rendered().text().contains("Compile"));
+    }
+
+    #[test]
+    fn renders_inline_markdown_styles_and_tokens_inside_cards_for_unicode_and_ascii() {
+        use ratatui::style::Modifier;
+
+        let md = concat!(
+            "```vibex-card status\n",
+            "title: `0.12.0` **发布评估**\n",
+            "| Item | Status | Detail |\n",
+            "| --- | --- | --- |\n",
+            "| `#9262` Android *blur* | 高风险（PR `#9272` 待合并） | **直接命中 Vibex**：[session/mod.rs](file:///work/session/mod.rs#L5555)，卡顿 ~0.5s 而非 ~20ms（~~旧方案~~） |\n",
+            "```\n\n",
+            "```vibex-card matrix\n",
+            "title: **依赖对比**\n",
+            "recommended: `v0.12.0`\n",
+            "| 维度 | `v0.12.0` | `v0.11.1` |\n",
+            "| --- | --- | --- |\n",
+            "| 状态 | **可用**，见 [notes](https://example.com/notes) | ~~旧版~~ |\n",
+            "```\n",
+        );
+
+        let theme = test_theme(GlyphMode::Unicode, ColorMode::TrueColor);
+        let rendered = render_markdown(md, &theme, 100, Strings::for_locale(Locale::ZhCn));
+        let plain = rendered.text();
+
+        assert!(plain.contains("0.12.0 发布评估"), "got:\n{plain}");
+        assert!(plain.contains("#9262 Android blur"), "got:\n{plain}");
+        assert!(plain.contains("高风险（PR #9272 待合并）"), "got:\n{plain}");
+        assert!(plain.contains("直接命中 Vibex"), "got:\n{plain}");
+        assert!(plain.contains("▤ session/mod.rs"), "got:\n{plain}");
+        assert!(
+            plain.contains("~0.5s") && plain.contains("~20ms") && plain.contains("旧方案"),
+            "got:\n{plain}"
+        );
+        assert!(plain.contains("v0.12.0 ★ 推荐"), "got:\n{plain}");
+        assert!(
+            plain.contains("notes <https://example.com/notes>"),
+            "got:\n{plain}"
+        );
+        for raw_syntax in ["**", "~~", "`", "file:///"] {
+            assert!(
+                !plain.contains(raw_syntax),
+                "raw markdown delimiter {raw_syntax:?} leaked in:\n{plain}"
+            );
+        }
+
+        let all_spans: Vec<_> = rendered
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect();
+        assert!(all_spans.iter().any(|span| {
+            span.content.as_ref().contains("blur")
+                && span.style.add_modifier.contains(Modifier::ITALIC)
+        }));
+        assert!(all_spans.iter().any(|span| {
+            span.content.as_ref().contains("旧方案")
+                && span.style.add_modifier.contains(Modifier::CROSSED_OUT)
+        }));
+        assert!(
+            !all_spans.iter().any(|span| {
+                span.content.as_ref().contains("0.5s")
+                    && span.style.add_modifier.contains(Modifier::CROSSED_OUT)
+            }),
+            "single tildes (~0.5s ... ~20ms) must not become strikethrough"
+        );
+        assert!(all_spans.iter().any(|span| {
+            span.content.as_ref() == "0.12.0" && span.style.fg == Some(theme.markdown.code_number)
+        }));
+        assert!(all_spans.iter().any(|span| {
+            span.content.as_ref() == "notes"
+                && span.style.add_modifier.contains(Modifier::UNDERLINED)
+                && span.style.fg == Some(theme.roles.link)
+        }));
+
+        // ASCII + NO_COLOR fallback must stay strictly ASCII with `F session/mod.rs`.
+        let ascii = render_markdown(
+            md,
+            &test_theme(GlyphMode::Ascii, ColorMode::None),
+            100,
+            Strings::for_locale(Locale::En),
+        );
+        let ascii_text = ascii.text();
+        assert!(
+            ascii_text.contains("F session/mod.rs"),
+            "got:\n{ascii_text}"
+        );
+        for forbidden in ["▤", "┃", "│", "★", "…"] {
+            assert!(
+                !ascii_text.contains(forbidden),
+                "ASCII fallback leaked {forbidden:?} in:\n{ascii_text}"
+            );
+        }
     }
 }
