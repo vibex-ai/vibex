@@ -35,9 +35,11 @@ use vibex_core::{
     VibexError, VibexResult, acp_agent_verified_version, acp_registry_agent_id, unix_timestamp_ms,
 };
 use vibex_db::{
-    AgentManagedInstallationRecord, AgentManagedInstallationRepository, apply_migrations,
-    database_is_current, open_database,
+    AgentManagedInstallationRecord, AgentManagedInstallationRepository, DbConnectionPool,
+    PooledDbConnection,
 };
+#[cfg(test)]
+use vibex_db::{apply_migrations, open_database};
 
 mod deepseek_runtime;
 
@@ -386,7 +388,7 @@ impl<R: Read> Read for ProgressReader<R> {
 
 #[derive(Clone)]
 pub struct AgentInstallService {
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     root: PathBuf,
     config_service: ProviderConfigService,
     node_runtime_options: AgentNodeRuntimeOptions,
@@ -440,8 +442,13 @@ impl AgentInstallService {
             ));
         }
         Self::build_http_client()?;
+        let db_pool = if config_service.database_path() == db_path {
+            config_service.database_pool().clone()
+        } else {
+            DbConnectionPool::new(&db_path)
+        };
         let service = Self {
-            db_path,
+            db_pool,
             root,
             config_service,
             node_runtime_options,
@@ -3456,12 +3463,8 @@ impl AgentInstallService {
         .await
     }
 
-    fn open_connection(&self) -> VibexResult<vibex_db::DbConnection> {
-        let mut conn = open_database(&self.db_path)?;
-        if !database_is_current(&conn)? {
-            apply_migrations(&mut conn)?;
-        }
-        Ok(conn)
+    fn open_connection(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 
     fn read_record(

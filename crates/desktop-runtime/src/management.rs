@@ -38,8 +38,10 @@ use vibex_core::{
 };
 use vibex_db::{
     AutomationGraphRepository, RemoteAuditRepository, RemoteDeviceRepository,
-    ScheduledTaskRepository, apply_migrations, database_is_current, open_database,
+    ScheduledTaskRepository,
 };
+#[cfg(test)]
+use vibex_db::{apply_migrations, database_is_current, open_database};
 use vibex_diagnostics::assert_no_sensitive_sentinels;
 use vibex_remote::RemoteTrustService;
 
@@ -1084,13 +1086,7 @@ impl Drop for ManagementMutationClaim {
     }
 }
 
-/// Opens the shared database, migrating it only when it is behind this build.
-///
-/// The Config Center reads several repositories per snapshot and each one
-/// opened a fresh connection. Running the whole migration chain for every read
-/// made the bundle take seconds, so the recorded schema version — which lives in
-/// the database itself and therefore follows a restored or replaced file — is
-/// what decides whether the chain has to run again.
+#[cfg(test)]
 fn migrated(path: &Path) -> VibexResult<rusqlite::Connection> {
     let mut connection = open_database(path)?;
     if !database_is_current(&connection)? {
@@ -1101,61 +1097,70 @@ fn migrated(path: &Path) -> VibexResult<rusqlite::Connection> {
 
 impl ScheduledHandle {
     pub fn list(&self, request: ScheduledTaskListRequest) -> VibexResult<Vec<ScheduledTask>> {
-        ScheduledTaskRepository::list(&migrated(&self.db_path)?, request)
+        let conn = self.db_pool.open_migrated()?;
+        ScheduledTaskRepository::list(&conn, request)
     }
 
     pub fn create(&self, request: ScheduledTaskCreateRequest) -> VibexResult<ScheduledTask> {
         let _claim = self.mutation_guard.claim("scheduled:create")?;
-        ScheduledTaskRepository::create(&migrated(&self.db_path)?, request)
+        let conn = self.db_pool.open_migrated()?;
+        ScheduledTaskRepository::create(&conn, request)
     }
 
     pub fn update(&self, request: ScheduledTaskUpdateRequest) -> VibexResult<ScheduledTask> {
         let _claim = self
             .mutation_guard
             .claim(format!("scheduled:update:{}", request.id))?;
-        ScheduledTaskRepository::update(&migrated(&self.db_path)?, request)
+        let conn = self.db_pool.open_migrated()?;
+        ScheduledTaskRepository::update(&conn, request)
     }
 
     pub fn pause(&self, task_id: &ScheduledTaskId) -> VibexResult<ScheduledTask> {
         let _claim = self
             .mutation_guard
             .claim(format!("scheduled:pause:{task_id}"))?;
-        ScheduledTaskRepository::pause(&migrated(&self.db_path)?, task_id)
+        let conn = self.db_pool.open_migrated()?;
+        ScheduledTaskRepository::pause(&conn, task_id)
     }
 
     pub fn resume(&self, task_id: &ScheduledTaskId) -> VibexResult<ScheduledTask> {
         let _claim = self
             .mutation_guard
             .claim(format!("scheduled:resume:{task_id}"))?;
-        ScheduledTaskRepository::resume(&migrated(&self.db_path)?, task_id)
+        let conn = self.db_pool.open_migrated()?;
+        ScheduledTaskRepository::resume(&conn, task_id)
     }
 
     pub fn delete(&self, task_id: &ScheduledTaskId) -> VibexResult<ScheduledTask> {
         let _claim = self
             .mutation_guard
             .claim(format!("scheduled:delete:{task_id}"))?;
-        ScheduledTaskRepository::soft_delete(&migrated(&self.db_path)?, task_id)
+        let conn = self.db_pool.open_migrated()?;
+        ScheduledTaskRepository::soft_delete(&conn, task_id)
     }
 
     pub fn list_runs(
         &self,
         request: ScheduledTaskRunListRequest,
     ) -> VibexResult<Vec<ScheduledTaskRun>> {
-        ScheduledTaskRepository::list_runs(&migrated(&self.db_path)?, request)
+        let conn = self.db_pool.open_migrated()?;
+        ScheduledTaskRepository::list_runs(&conn, request)
     }
 
     pub fn list_attention(
         &self,
         request: ScheduledTaskAttentionListRequest,
     ) -> VibexResult<Vec<ScheduledTaskAttentionSummary>> {
-        ScheduledTaskRepository::list_attention(&migrated(&self.db_path)?, request)
+        let conn = self.db_pool.open_migrated()?;
+        ScheduledTaskRepository::list_attention(&conn, request)
     }
 
     pub fn list_audit(
         &self,
         request: ScheduledTaskAuditListRequest,
     ) -> VibexResult<Vec<ScheduledTaskAuditRecord>> {
-        ScheduledTaskRepository::list_audit(&migrated(&self.db_path)?, request)
+        let conn = self.db_pool.open_migrated()?;
+        ScheduledTaskRepository::list_audit(&conn, request)
     }
 
     /// Claims one due task through the same atomic path used by the scheduler.
@@ -1168,7 +1173,7 @@ impl ScheduledHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("scheduled:claim:{task_id}"))?;
-        let mut connection = migrated(&self.db_path)?;
+        let mut connection = self.db_pool.open_migrated()?;
         Ok(
             ScheduledTaskRepository::claim_due(&mut connection, task_id, now_ms)?
                 .map(|(_, run)| run),
@@ -1182,12 +1187,13 @@ impl AutomationHandle {
     }
 
     pub fn list(&self, request: AutomationGraphListRequest) -> VibexResult<Vec<AutomationGraph>> {
-        AutomationGraphRepository::list(&migrated(&self.db_path)?, request)
+        let conn = self.manager.database_pool().open_migrated()?;
+        AutomationGraphRepository::list(&conn, request)
     }
 
     pub fn create(&self, request: AutomationGraphCreateRequest) -> VibexResult<AutomationGraph> {
         let _claim = self.mutation_guard.claim("automation:create")?;
-        let mut connection = migrated(&self.db_path)?;
+        let mut connection = self.manager.database_pool().open_migrated()?;
         AutomationGraphRepository::create(&mut connection, request)
     }
 
@@ -1195,7 +1201,8 @@ impl AutomationHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("automation:update:{}", request.id))?;
-        AutomationGraphRepository::update(&migrated(&self.db_path)?, request)
+        let conn = self.manager.database_pool().open_migrated()?;
+        AutomationGraphRepository::update(&conn, request)
     }
 
     pub fn replace_definition(
@@ -1205,7 +1212,7 @@ impl AutomationHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("automation:replace:{}", request.graph_id))?;
-        let mut connection = migrated(&self.db_path)?;
+        let mut connection = self.manager.database_pool().open_migrated()?;
         AutomationGraphRepository::replace_definition(
             &mut connection,
             &request.graph_id,
@@ -1233,7 +1240,8 @@ impl AutomationHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("automation:archive:{graph_id}"))?;
-        AutomationGraphRepository::soft_delete(&migrated(&self.db_path)?, graph_id)
+        let conn = self.manager.database_pool().open_migrated()?;
+        AutomationGraphRepository::soft_delete(&conn, graph_id)
     }
 
     pub async fn start_run(
@@ -1331,14 +1339,16 @@ impl AutomationHandle {
     }
 
     pub fn list_runs(&self, request: AutomationRunListRequest) -> VibexResult<Vec<AutomationRun>> {
-        AutomationGraphRepository::list_runs(&migrated(&self.db_path)?, request)
+        let conn = self.manager.database_pool().open_migrated()?;
+        AutomationGraphRepository::list_runs(&conn, request)
     }
 
     pub fn list_steps(
         &self,
         request: AutomationRunStepListRequest,
     ) -> VibexResult<Vec<AutomationRunStep>> {
-        AutomationGraphRepository::list_run_steps(&migrated(&self.db_path)?, request)
+        let conn = self.manager.database_pool().open_migrated()?;
+        AutomationGraphRepository::list_run_steps(&conn, request)
     }
 
     fn update_status(
@@ -1346,8 +1356,9 @@ impl AutomationHandle {
         graph_id: &AutomationGraphId,
         status: vibex_core::AutomationGraphStatus,
     ) -> VibexResult<AutomationGraph> {
+        let conn = self.manager.database_pool().open_migrated()?;
         AutomationGraphRepository::update(
-            &migrated(&self.db_path)?,
+            &conn,
             AutomationGraphUpdateRequest {
                 id: graph_id.clone(),
                 title: None,
@@ -1513,7 +1524,7 @@ impl crate::RemoteHandle {
         request: RemoteCreatePairingCodeRequest,
     ) -> VibexResult<RemoteCreatePairingCodeResponse> {
         let _claim = self.mutation_guard.claim("remote:pairing:create")?;
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         RemoteTrustService::create_pairing_code(&connection, request)
     }
 
@@ -1526,7 +1537,7 @@ impl crate::RemoteHandle {
         let _claim = self
             .mutation_guard
             .claim("remote:pairing:create-compute-worker")?;
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         RemoteTrustService::create_compute_worker_pairing_code(&connection, ttl_ms)
     }
 
@@ -1545,12 +1556,12 @@ impl crate::RemoteHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("remote:pairing-offer:cancel:{}", request.offer_id))?;
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         RemoteTrustService::cancel_pairing_offer(&connection, request)
     }
 
     pub fn list_devices(&self) -> VibexResult<Vec<RemoteDeviceDetail>> {
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         Ok(RemoteDeviceRepository::list(&connection)?
             .into_iter()
             .map(|record| record.detail)
@@ -1564,7 +1575,7 @@ impl crate::RemoteHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("remote:revoke:{}", request.device_id))?;
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         let device_id = request.device_id.clone();
         let revoked = RemoteTrustService::revoke_device(&connection, request)?;
         self.gateway.disconnect_device(&device_id);
@@ -1581,7 +1592,7 @@ impl crate::RemoteHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("remote:delete:{}", request.device_id))?;
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         let device_id = request.device_id.clone();
         let deleted = RemoteTrustService::delete_device(&connection, request)?;
         self.gateway.disconnect_device(&device_id);
@@ -1596,7 +1607,7 @@ impl crate::RemoteHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("remote:restore:{}", request.device_id))?;
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         RemoteTrustService::restore_device(&connection, request)
     }
 
@@ -1611,7 +1622,7 @@ impl crate::RemoteHandle {
         let _claim = self
             .mutation_guard
             .claim(format!("remote:rename-device:{}", request.device_id))?;
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         RemoteTrustService::rename_device(&connection, request)
     }
 
@@ -1621,14 +1632,14 @@ impl crate::RemoteHandle {
     /// so this is the desktop-hosted runtime's half of the rename contract.
     pub fn rename_runtime(&self, display_name: &str) -> VibexResult<String> {
         let _claim = self.mutation_guard.claim("remote:rename-runtime")?;
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         RemoteTrustService::rename_runtime(&connection, display_name)?;
         RemoteTrustService::runtime_display_name(&connection, &self.config.service_name)
     }
 
     /// The name this runtime currently publishes.
     pub fn runtime_display_name(&self) -> VibexResult<String> {
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         RemoteTrustService::runtime_display_name(&connection, &self.config.service_name)
     }
 
@@ -1642,7 +1653,7 @@ impl crate::RemoteHandle {
         &self,
         request: RemoteAuditListRequest,
     ) -> VibexResult<Vec<RemoteAuditRecord>> {
-        let connection = migrated(&self.db_path)?;
+        let connection = self.db_pool.open_migrated()?;
         RemoteAuditRepository::list(&connection, &request)
     }
 }

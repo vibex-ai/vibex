@@ -1,3 +1,4 @@
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use vibex_core::{
@@ -29,7 +30,7 @@ pub struct RemotePairingOfferRepository;
 impl RemotePairingOfferRepository {
     pub fn insert(conn: &Connection, record: &RemotePairingOfferRecord) -> VibexResult<()> {
         let summary = &record.summary;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO remote_pairing_codes (
                 pairing_id, code_hash, permission_level, expires_at_ms,
@@ -87,7 +88,7 @@ impl RemotePairingOfferRepository {
         conn: &Connection,
         offer_id: &RequestId,
     ) -> VibexResult<Option<RemotePairingOfferRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT pairing_id, code_hash, permission_level, expires_at_ms,
                 claimed_device_id, created_at_ms, claimed_at_ms,
@@ -114,7 +115,7 @@ impl RemotePairingOfferRepository {
 
     pub fn cancel(conn: &Connection, offer_id: &RequestId, now_ms: i64) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE remote_pairing_codes
                 SET canceled_at_ms = ?2
@@ -146,7 +147,7 @@ impl RemotePairingOfferRepository {
         now_ms: i64,
     ) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE remote_pairing_codes
                 SET claimed_device_id = ?3, claimed_at_ms = ?5,

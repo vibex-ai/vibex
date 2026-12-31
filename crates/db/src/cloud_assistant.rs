@@ -1,6 +1,7 @@
 //! SQLite schema migration (`v115`) and durable repository for third-party
 //! hosted Cloud Assistants inside Vibex Bot Space.
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use vibex_core::{
     BotId, BotItemId, BotWaitId, CLOUD_ASSISTANT_SEEN_RETENTION_LIMIT, CloudAssistantAccountId,
@@ -11,7 +12,7 @@ use vibex_core::{
     VibexResult, VibexSessionId, unix_timestamp_ms,
 };
 
-use crate::{migration_applied, storage_err};
+use crate::{AppliedMigrations, storage_err};
 
 const CLOUD_ASSISTANTS_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS cloud_assistant_accounts (
@@ -178,14 +179,14 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> VibexResult
 
 pub(crate) fn apply_cloud_assistants(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 115;
     const NAME: &str = "cloud_assistants_phase1";
 
     let has_backing_kind = table_has_column(conn, "bots", "backing_kind")?;
     let has_cloud_account_id = table_has_column(conn, "bots", "cloud_assistant_account_id")?;
-    if migration_applied(conn, VERSION)? && has_backing_kind && has_cloud_account_id {
+    if migrations.contains(VERSION) && has_backing_kind && has_cloud_account_id {
         conn.execute_batch(CLOUD_ASSISTANTS_SCHEMA_SQL)
             .map_err(storage_err(
                 "migration_apply_failed",
@@ -238,13 +239,13 @@ pub(crate) fn apply_cloud_assistants(
         "migration_commit_failed",
         "failed to commit cloud assistants migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
 pub(crate) fn apply_cloud_assistants_phase2(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 116;
     const NAME: &str = "cloud_assistants_phase2";
@@ -253,7 +254,7 @@ pub(crate) fn apply_cloud_assistants_phase2(
     let has_plugin_version = table_has_column(conn, "cloud_assistant_accounts", "plugin_version")?;
     let has_handoff_source_room_id =
         table_has_column(conn, "cloud_assistant_handoffs", "source_room_id")?;
-    if migration_applied(conn, VERSION)?
+    if migrations.contains(VERSION)
         && has_plugin_id
         && has_plugin_version
         && has_handoff_source_room_id
@@ -346,7 +347,7 @@ pub(crate) fn apply_cloud_assistants_phase2(
         "migration_commit_failed",
         "failed to commit cloud assistants phase 2 migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -554,7 +555,7 @@ impl CloudAssistantRepository {
                 "cloud_assistant_tx_failed",
                 "failed to start cloud assistant account insert transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO cloud_assistant_accounts (
                 account_id, connector_id, plugin_id, plugin_version, bot_id, remote_account_id,
                 display_name, account_email, accent_color, secret_ref, connection_state,
@@ -600,7 +601,7 @@ impl CloudAssistantRepository {
         conn: &Connection,
         account_id: &CloudAssistantAccountId,
     ) -> VibexResult<Option<CloudAssistantAccountRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_accounts WHERE account_id = ?1",
             params![account_id.as_str()],
             map_account_row,
@@ -616,7 +617,7 @@ impl CloudAssistantRepository {
         conn: &Connection,
         bot_id: &BotId,
     ) -> VibexResult<Option<CloudAssistantAccountRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_accounts WHERE bot_id = ?1",
             params![bot_id.as_str()],
             map_account_row,
@@ -633,7 +634,7 @@ impl CloudAssistantRepository {
         connector_id: &CloudAssistantConnectorId,
         remote_account_id: &str,
     ) -> VibexResult<Option<CloudAssistantAccountRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_accounts
              WHERE connector_id = ?1 AND remote_account_id = ?2",
             params![connector_id.as_str(), remote_account_id],
@@ -648,7 +649,7 @@ impl CloudAssistantRepository {
 
     pub fn list_accounts(conn: &Connection) -> VibexResult<Vec<CloudAssistantAccountRecord>> {
         let mut stmt = conn
-            .prepare("SELECT * FROM cloud_assistant_accounts ORDER BY created_at_ms ASC")
+            .prepare_cached("SELECT * FROM cloud_assistant_accounts ORDER BY created_at_ms ASC")
             .map_err(storage_err(
                 "cloud_assistant_account_list_failed",
                 "failed to prepare cloud assistant account list",
@@ -672,7 +673,7 @@ impl CloudAssistantRepository {
         plugin_id: &str,
     ) -> VibexResult<Vec<CloudAssistantAccountRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM cloud_assistant_accounts
                  WHERE plugin_id = ?1
                  ORDER BY created_at_ms ASC",
@@ -701,7 +702,7 @@ impl CloudAssistantRepository {
         conn: &Connection,
     ) -> VibexResult<Vec<CloudAssistantAccountRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM cloud_assistant_accounts
                  WHERE plugin_id IS NOT NULL
                  ORDER BY created_at_ms ASC",
@@ -744,7 +745,7 @@ impl CloudAssistantRepository {
             ))?;
         let existing = {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT * FROM cloud_assistant_accounts
                      WHERE plugin_id = ?1
                      ORDER BY created_at_ms ASC",
@@ -783,7 +784,7 @@ impl CloudAssistantRepository {
             if !state_changed && !detail_changed && !version_changed {
                 continue;
             }
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE cloud_assistant_accounts SET
                     connection_state = ?2,
                     state_detail = ?3,
@@ -829,7 +830,7 @@ impl CloudAssistantRepository {
                 "failed to start cloud assistant account update transaction",
             ))?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE cloud_assistant_accounts SET
                     plugin_id = ?2,
                     plugin_version = ?3,
@@ -891,7 +892,7 @@ impl CloudAssistantRepository {
                 "failed to start cloud assistant state update transaction",
             ))?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE cloud_assistant_accounts SET
                     connection_state = ?2,
                     state_detail = ?3,
@@ -914,7 +915,7 @@ impl CloudAssistantRepository {
             return Ok(None);
         }
         let updated = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT * FROM cloud_assistant_accounts WHERE account_id = ?1",
                 params![account_id.as_str()],
                 map_account_row,
@@ -942,7 +943,7 @@ impl CloudAssistantRepository {
                 "failed to start cloud assistant delete transaction",
             ))?;
         let removed = tx
-            .execute(
+            .execute_cached(
                 "DELETE FROM cloud_assistant_accounts WHERE account_id = ?1",
                 params![account_id.as_str()],
             )
@@ -969,7 +970,7 @@ impl CloudAssistantRepository {
                 "cloud_assistant_tx_failed",
                 "failed to start cloud assistant conversation upsert",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO cloud_assistant_conversations (
                 account_id, remote_conversation_id, session_id, title, is_primary,
                 initial_imported, asking_in_flight, active_handoff_id, remote_cursor,
@@ -1022,7 +1023,7 @@ impl CloudAssistantRepository {
         account_id: &CloudAssistantAccountId,
         remote_conversation_id: &str,
     ) -> VibexResult<Option<CloudAssistantConversationRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_conversations
              WHERE account_id = ?1 AND remote_conversation_id = ?2",
             params![account_id.as_str(), remote_conversation_id],
@@ -1039,7 +1040,7 @@ impl CloudAssistantRepository {
         conn: &Connection,
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<CloudAssistantConversationRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_conversations WHERE session_id = ?1",
             params![session_id.as_str()],
             map_conversation_row,
@@ -1065,7 +1066,7 @@ impl CloudAssistantRepository {
              WHERE account_id = ?1 AND archived = 0
              ORDER BY is_primary DESC, last_used_at_ms DESC"
         };
-        let mut stmt = conn.prepare(sql).map_err(storage_err(
+        let mut stmt = conn.prepare_cached(sql).map_err(storage_err(
             "cloud_assistant_conversation_list_failed",
             "failed to prepare cloud assistant conversation list",
         ))?;
@@ -1092,7 +1093,7 @@ impl CloudAssistantRepository {
         limit: usize,
     ) -> VibexResult<Vec<CloudAssistantConversationRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM cloud_assistant_conversations
                  WHERE account_id = ?1
                    AND archived = 0
@@ -1146,7 +1147,7 @@ impl CloudAssistantRepository {
                 "failed to start cloud conversation flag update",
             ))?;
         if let Some(val) = initial_imported {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE cloud_assistant_conversations
                  SET initial_imported = ?3, updated_at_ms = ?4
                  WHERE account_id = ?1 AND remote_conversation_id = ?2",
@@ -1163,7 +1164,7 @@ impl CloudAssistantRepository {
             ))?;
         }
         if let Some(val) = asking_in_flight {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE cloud_assistant_conversations
                  SET asking_in_flight = ?3, updated_at_ms = ?4
                  WHERE account_id = ?1 AND remote_conversation_id = ?2",
@@ -1180,7 +1181,7 @@ impl CloudAssistantRepository {
             ))?;
         }
         if let Some(handoff_opt) = active_handoff_id {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE cloud_assistant_conversations
                  SET active_handoff_id = ?3, updated_at_ms = ?4
                  WHERE account_id = ?1 AND remote_conversation_id = ?2",
@@ -1197,7 +1198,7 @@ impl CloudAssistantRepository {
             ))?;
         }
         if let Some(used_at) = last_used_at_ms {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE cloud_assistant_conversations
                  SET last_used_at_ms = ?3, updated_at_ms = ?4
                  WHERE account_id = ?1 AND remote_conversation_id = ?2",
@@ -1209,7 +1210,7 @@ impl CloudAssistantRepository {
             ))?;
         }
         if let Some(polled_at) = last_polled_at_ms {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE cloud_assistant_conversations
                  SET last_polled_at_ms = ?3, updated_at_ms = ?4
                  WHERE account_id = ?1 AND remote_conversation_id = ?2",
@@ -1238,7 +1239,7 @@ impl CloudAssistantRepository {
                 "failed to start cloud conversation mirror delete",
             ))?;
         let conv = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT account_id, remote_conversation_id
                  FROM cloud_assistant_conversations WHERE session_id = ?1",
                 params![session_id.as_str()],
@@ -1252,7 +1253,7 @@ impl CloudAssistantRepository {
         let Some((account_id, remote_conv_id)) = conv else {
             return Ok(false);
         };
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM cloud_assistant_seen_messages
              WHERE account_id = ?1 AND remote_conversation_id = ?2",
             params![account_id, remote_conv_id],
@@ -1261,7 +1262,7 @@ impl CloudAssistantRepository {
             "cloud_assistant_seen_delete_failed",
             "failed to clear seen messages for conversation mirror",
         ))?;
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM cloud_assistant_pending_echoes
              WHERE account_id = ?1 AND remote_conversation_id = ?2",
             params![account_id, remote_conv_id],
@@ -1270,7 +1271,7 @@ impl CloudAssistantRepository {
             "cloud_assistant_echo_delete_failed",
             "failed to clear pending echoes for conversation mirror",
         ))?;
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM cloud_assistant_conversations WHERE session_id = ?1",
             params![session_id.as_str()],
         )
@@ -1293,7 +1294,7 @@ impl CloudAssistantRepository {
         remote_conversation_id: &str,
         remote_message_id: &str,
     ) -> VibexResult<Option<CloudAssistantSeenMessageRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_seen_messages
              WHERE account_id = ?1
                AND remote_conversation_id = ?2
@@ -1318,7 +1319,7 @@ impl CloudAssistantRepository {
         remote_conversation_id: &str,
     ) -> VibexResult<usize> {
         let count: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM cloud_assistant_seen_messages
                  WHERE account_id = ?1 AND remote_conversation_id = ?2",
                 params![account_id.as_str(), remote_conversation_id],
@@ -1371,7 +1372,7 @@ impl CloudAssistantRepository {
                 "failed to start seen cloud message transaction",
             ))?;
         let next_seq: i64 = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT COALESCE(MAX(seen_seq), 0) + 1
                  FROM cloud_assistant_seen_messages
                  WHERE account_id = ?1 AND remote_conversation_id = ?2",
@@ -1382,7 +1383,7 @@ impl CloudAssistantRepository {
                 "cloud_assistant_seen_seq_failed",
                 "failed to compute seen_seq",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO cloud_assistant_seen_messages (
                 account_id, remote_conversation_id, remote_message_id,
                 timeline_item_id, content_hash, is_streaming, seen_seq, updated_at_ms
@@ -1410,7 +1411,7 @@ impl CloudAssistantRepository {
         ))?;
 
         let keep = i64::try_from(retention_limit.max(1)).unwrap_or(1_000);
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM cloud_assistant_seen_messages
              WHERE account_id = ?1
                AND remote_conversation_id = ?2
@@ -1444,7 +1445,7 @@ impl CloudAssistantRepository {
                 "cloud_assistant_tx_failed",
                 "failed to start pending echo insert",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO cloud_assistant_pending_echoes (
                 echo_id, account_id, remote_conversation_id, timeline_item_id,
                 client_ref, normalized_text_sha256, created_at_ms, expires_at_ms
@@ -1484,7 +1485,7 @@ impl CloudAssistantRepository {
                 "cloud_assistant_tx_failed",
                 "failed to start pending echo match transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM cloud_assistant_pending_echoes WHERE expires_at_ms <= ?1",
             params![now_ms],
         )
@@ -1494,7 +1495,7 @@ impl CloudAssistantRepository {
         ))?;
 
         let matched = if let Some(cref) = client_ref.filter(|v| !v.is_empty()) {
-            tx.query_row(
+            tx.query_row_cached(
                 "SELECT * FROM cloud_assistant_pending_echoes
                  WHERE account_id = ?1
                    AND remote_conversation_id = ?2
@@ -1516,7 +1517,7 @@ impl CloudAssistantRepository {
         let matched = match matched {
             Some(found) => Some(found),
             None => tx
-                .query_row(
+                .query_row_cached(
                     "SELECT * FROM cloud_assistant_pending_echoes
                      WHERE account_id = ?1
                        AND remote_conversation_id = ?2
@@ -1538,7 +1539,7 @@ impl CloudAssistantRepository {
         };
 
         if let Some(ref echo) = matched {
-            tx.execute(
+            tx.execute_cached(
                 "DELETE FROM cloud_assistant_pending_echoes WHERE echo_id = ?1",
                 params![echo.echo_id],
             )
@@ -1561,7 +1562,7 @@ impl CloudAssistantRepository {
                 "cloud_assistant_tx_failed",
                 "failed to start pending echo delete",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM cloud_assistant_pending_echoes WHERE echo_id = ?1",
             params![echo_id],
         )
@@ -1593,7 +1594,7 @@ impl CloudAssistantRepository {
                 "cloud_assistant_tx_failed",
                 "failed to start cloud approval upsert",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO cloud_assistant_approval_tickets (
                 ticket_id, account_id, remote_conversation_id, remote_ask_id,
                 remote_ask_kind, bot_item_id, handoff_id, title, detail,
@@ -1636,7 +1637,7 @@ impl CloudAssistantRepository {
             "failed to upsert cloud approval ticket",
         ))?;
         let stored = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT * FROM cloud_assistant_approval_tickets
                  WHERE account_id = ?1 AND remote_conversation_id = ?2 AND remote_ask_id = ?3",
                 params![
@@ -1661,7 +1662,7 @@ impl CloudAssistantRepository {
         conn: &Connection,
         ticket_id: &str,
     ) -> VibexResult<Option<CloudAssistantApprovalTicket>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_approval_tickets WHERE ticket_id = ?1",
             params![ticket_id],
             map_approval_row,
@@ -1680,7 +1681,7 @@ impl CloudAssistantRepository {
         let mut out = Vec::new();
         if let Some(acc) = account_id {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT * FROM cloud_assistant_approval_tickets
                      WHERE status = 'pending' AND account_id = ?1
                      ORDER BY created_at_ms ASC",
@@ -1703,7 +1704,7 @@ impl CloudAssistantRepository {
             }
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT * FROM cloud_assistant_approval_tickets
                      WHERE status = 'pending'
                      ORDER BY created_at_ms ASC",
@@ -1732,7 +1733,7 @@ impl CloudAssistantRepository {
         remote_conversation_id: &str,
     ) -> VibexResult<Vec<CloudAssistantApprovalTicket>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM cloud_assistant_approval_tickets
                  WHERE status = 'pending'
                    AND account_id = ?1
@@ -1777,7 +1778,7 @@ impl CloudAssistantRepository {
                 "failed to start approval CAS resolution",
             ))?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE cloud_assistant_approval_tickets
                  SET status = ?2, updated_at_ms = ?3
                  WHERE ticket_id = ?1 AND status = 'pending'",
@@ -1791,7 +1792,7 @@ impl CloudAssistantRepository {
             return Ok(None);
         }
         let updated = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT * FROM cloud_assistant_approval_tickets WHERE ticket_id = ?1",
                 params![ticket_id],
                 map_approval_row,
@@ -1820,7 +1821,7 @@ impl CloudAssistantRepository {
                 "cloud_assistant_tx_failed",
                 "failed to start handoff insert transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO cloud_assistant_handoffs (
                 handoff_id, idempotency_key, source_bot_id, source_session_id,
                 source_room_id, source_origin, target_account_id, target_bot_id,
@@ -1875,7 +1876,7 @@ impl CloudAssistantRepository {
         conn: &Connection,
         handoff_id: &str,
     ) -> VibexResult<Option<CloudAssistantHandoffRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_handoffs WHERE handoff_id = ?1",
             params![handoff_id],
             map_handoff_row,
@@ -1891,7 +1892,7 @@ impl CloudAssistantRepository {
         conn: &Connection,
         idempotency_key: &str,
     ) -> VibexResult<Option<CloudAssistantHandoffRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_handoffs WHERE idempotency_key = ?1",
             params![idempotency_key],
             map_handoff_row,
@@ -1911,7 +1912,7 @@ impl CloudAssistantRepository {
         target_account_id: &CloudAssistantAccountId,
         source_room_id: &str,
     ) -> VibexResult<Option<String>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT h.remote_conversation_id
              FROM cloud_assistant_handoffs h
              INNER JOIN cloud_assistant_conversations c
@@ -1943,7 +1944,7 @@ impl CloudAssistantRepository {
         now_ms: i64,
     ) -> VibexResult<Vec<CloudAssistantHandoffRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM cloud_assistant_handoffs
                  WHERE redeemed_at_ms IS NULL
                    AND phase IN ('awaiting_consent', 'dispatching', 'running', 'awaiting_approval')
@@ -1986,7 +1987,7 @@ impl CloudAssistantRepository {
                 "failed to start timeline payload update transaction",
             ))?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_timeline_items
                  SET kind = ?3,
                      payload_json = ?4,
@@ -2008,7 +2009,7 @@ impl CloudAssistantRepository {
             return Ok(None);
         }
         let updated = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT session_id, sequence, timeline_item_id, kind, source, timestamp_ms,
                         correlation_id, provider_correlation_id, payload_json, redaction_state,
                         execution_attribution_json
@@ -2034,7 +2035,7 @@ impl CloudAssistantRepository {
         account_id: &CloudAssistantAccountId,
     ) -> VibexResult<u32> {
         let count: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM cloud_assistant_handoffs
                  WHERE target_account_id = ?1
                    AND redeemed_at_ms IS NULL
@@ -2054,7 +2055,7 @@ impl CloudAssistantRepository {
         account_id: &CloudAssistantAccountId,
     ) -> VibexResult<u32> {
         let count: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM cloud_assistant_approval_tickets
                  WHERE account_id = ?1 AND status = 'pending'",
                 params![account_id.as_str()],
@@ -2077,7 +2078,7 @@ impl CloudAssistantRepository {
         since_ms: i64,
     ) -> VibexResult<u32> {
         let count: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM cloud_assistant_handoffs
                  WHERE source_bot_id = ?1
                    AND target_account_id = ?2
@@ -2099,7 +2100,7 @@ impl CloudAssistantRepository {
         source_session_id: &VibexSessionId,
     ) -> VibexResult<Vec<CloudAssistantHandoffRecord>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT * FROM cloud_assistant_handoffs
                  WHERE source_session_id = ?1
                  ORDER BY created_at_ms ASC",
@@ -2200,7 +2201,7 @@ impl CloudAssistantRepository {
                 "failed to start handoff update transaction",
             ))?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE cloud_assistant_handoffs SET
                     phase = ?2,
                     remote_conversation_id = COALESCE(?3, remote_conversation_id),
@@ -2229,7 +2230,7 @@ impl CloudAssistantRepository {
             return Ok(None);
         }
         let updated = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT * FROM cloud_assistant_handoffs WHERE handoff_id = ?1",
                 params![handoff_id],
                 map_handoff_row,
@@ -2270,7 +2271,7 @@ impl CloudAssistantRepository {
                 "failed to start handoff CAS redemption",
             ))?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE cloud_assistant_handoffs SET
                     phase = ?2,
                     result_summary = COALESCE(?3, result_summary),
@@ -2296,7 +2297,7 @@ impl CloudAssistantRepository {
             return Ok(None);
         }
         let updated = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT * FROM cloud_assistant_handoffs WHERE handoff_id = ?1",
                 params![handoff_id],
                 map_handoff_row,
@@ -2320,7 +2321,7 @@ impl CloudAssistantRepository {
         source_bot_id: &BotId,
         target_account_id: &CloudAssistantAccountId,
     ) -> VibexResult<Option<CloudAssistantHandoffGrant>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT * FROM cloud_assistant_handoff_grants
              WHERE source_bot_id = ?1 AND target_account_id = ?2",
             params![source_bot_id.as_str(), target_account_id.as_str()],
@@ -2340,7 +2341,7 @@ impl CloudAssistantRepository {
         let mut out = Vec::new();
         if let Some(acc) = target_account_id {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT * FROM cloud_assistant_handoff_grants
                      WHERE target_account_id = ?1
                      ORDER BY updated_at_ms DESC",
@@ -2363,7 +2364,9 @@ impl CloudAssistantRepository {
             }
         } else {
             let mut stmt = conn
-                .prepare("SELECT * FROM cloud_assistant_handoff_grants ORDER BY updated_at_ms DESC")
+                .prepare_cached(
+                    "SELECT * FROM cloud_assistant_handoff_grants ORDER BY updated_at_ms DESC",
+                )
                 .map_err(storage_err(
                     "cloud_assistant_grant_list_failed",
                     "failed to prepare cloud assistant grant list",
@@ -2392,7 +2395,7 @@ impl CloudAssistantRepository {
                 "cloud_assistant_tx_failed",
                 "failed to start grant upsert transaction",
             ))?;
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO cloud_assistant_handoff_grants (
                 source_bot_id, target_account_id, auto_approve_handoff,
                 allow_in_routines, max_routine_runs_day, granted_at_ms, updated_at_ms
@@ -2417,7 +2420,7 @@ impl CloudAssistantRepository {
             "failed to upsert cloud assistant grant",
         ))?;
         let stored = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT * FROM cloud_assistant_handoff_grants
                  WHERE source_bot_id = ?1 AND target_account_id = ?2",
                 params![
@@ -2449,7 +2452,7 @@ impl CloudAssistantRepository {
                 "failed to start grant delete transaction",
             ))?;
         let removed = tx
-            .execute(
+            .execute_cached(
                 "DELETE FROM cloud_assistant_handoff_grants
                  WHERE source_bot_id = ?1 AND target_account_id = ?2",
                 params![source_bot_id.as_str(), target_account_id.as_str()],

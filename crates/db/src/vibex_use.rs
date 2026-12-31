@@ -9,6 +9,7 @@
 //! statement, and an idempotency key that was already used with a different
 //! payload is reported as a conflict rather than silently reused.
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use vibex_core::{
     AgentDelegation, AgentDelegationId, DelegationBlockedOn, DelegationContextRef,
@@ -60,7 +61,7 @@ pub fn vibex_use_delegation_depth(conn: &Connection, session: &VibexSessionId) -
             Some(task.parent_session_id)
         } else {
             let provenance: Option<String> = conn
-                .query_row(
+                .query_row_cached(
                     "SELECT e.provenance_json FROM vibex_use_executions e
                  JOIN agent_message_submissions s ON s.submission_id = e.submission_id
                  WHERE e.session_id = ?1 AND e.outcome = 'running'
@@ -118,7 +119,7 @@ pub fn vibex_use_root_session(
             return Ok(root);
         }
         let active_root: Option<String> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT e.root_session_id FROM vibex_use_executions e
              JOIN agent_message_submissions s ON s.submission_id = e.submission_id
              WHERE e.session_id = ?1 AND e.outcome = 'running'
@@ -137,7 +138,7 @@ pub fn vibex_use_root_session(
             return VibexSessionId::parse(root);
         }
         let origin: Option<String> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COALESCE(e.root_session_id, d.root_session_id) FROM session_ownership_edges e
              LEFT JOIN agent_delegations d ON d.delegation_id = e.created_by_task_id
              WHERE e.child_session_id = ?1",
@@ -182,7 +183,7 @@ pub fn vibex_use_session_scope(
     let mut seen = std::collections::BTreeSet::new();
     let root = vibex_use_root_session(conn, actor)?;
     let target_root: Option<String> = conn
-        .query_row(
+        .query_row_cached(
             "SELECT COALESCE(e.root_session_id, d.root_session_id) FROM session_ownership_edges e
          LEFT JOIN agent_delegations d ON d.delegation_id = e.created_by_task_id
          WHERE e.child_session_id = ?1",
@@ -914,7 +915,7 @@ impl VibexUseExecutionRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<DelegationExecution>> {
         let id: Option<String> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT execution_id FROM vibex_use_executions
             WHERE session_id = ?1 ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
                 params![session_id.as_str()],
@@ -1002,7 +1003,7 @@ impl VibexUseExecutionRepository {
         submission_id: &MessageSubmissionId,
         reason: &str,
     ) -> VibexResult<()> {
-        conn.execute("UPDATE vibex_use_executions SET stop_reason = ?2 WHERE submission_id = ?1 AND outcome IN ('queued', 'running')",
+        conn.execute_cached("UPDATE vibex_use_executions SET stop_reason = ?2 WHERE submission_id = ?1 AND outcome IN ('queued', 'running')",
             params![submission_id.as_str(), vibex_core::bounded_chars(reason, 128).0])
             .map_err(storage_err("vibex_use_execution_update_failed", "failed to record execution stop reason"))?;
         Ok(())
@@ -1035,7 +1036,7 @@ impl VibexUseExecutionRepository {
         // already claimed, which is what distinguishes a first execution from a
         // retry of the same one.
         let inserted = conn
-            .execute(
+            .execute_cached(
                 "
             INSERT OR IGNORE INTO vibex_use_executions (
                 execution_id, task_id, session_id, submission_id, input_idempotency_key,
@@ -1111,7 +1112,7 @@ impl VibexUseExecutionRepository {
         conn: &Connection,
         execution_id: &VibexExecutionId,
     ) -> VibexResult<Option<DelegationExecution>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &execution_select_sql("WHERE execution_id = ?1"),
             params![execution_id.as_str()],
             map_execution,
@@ -1132,7 +1133,7 @@ impl VibexUseExecutionRepository {
         conn: &Connection,
         submission_id: &MessageSubmissionId,
     ) -> VibexResult<Option<DelegationExecution>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &execution_select_sql("WHERE submission_id = ?1"),
             params![submission_id.as_str()],
             map_execution,
@@ -1157,7 +1158,7 @@ impl VibexUseExecutionRepository {
         let Some(session_id) = session_id else {
             return Ok(None);
         };
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &execution_select_sql("WHERE session_id = ?1 AND input_idempotency_key = ?2"),
             params![session_id.as_str(), input_idempotency_key],
             map_execution,
@@ -1241,7 +1242,7 @@ impl VibexUseExecutionRepository {
         execution_id: &VibexExecutionId,
         start_sequence: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE vibex_use_executions
             SET outcome = ?2,
@@ -1284,7 +1285,7 @@ impl VibexUseExecutionRepository {
         finished_at_ms: i64,
     ) -> VibexResult<Option<DelegationExecution>> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE vibex_use_executions
                 SET outcome = ?2,
@@ -1337,7 +1338,7 @@ impl VibexUseExecutionRepository {
         error_code: &str,
     ) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE vibex_use_executions
                 SET error_code = COALESCE(error_code, ?2), updated_at_ms = ?3
@@ -1357,7 +1358,7 @@ impl VibexUseExecutionRepository {
         execution_id: &VibexExecutionId,
         blocked_on: Option<&DelegationBlockedOn>,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE vibex_use_executions
             SET blocked_on_json = ?2, updated_at_ms = ?3
@@ -1523,7 +1524,7 @@ impl VibexUseOperationRepository {
         }
         let now = unix_timestamp_ms();
         let inserted = conn
-            .execute(
+            .execute_cached(
                 "
             INSERT INTO vibex_use_operations (
                 operation_id, authority, actor_key, tool_kind, caller_key,
@@ -1593,7 +1594,7 @@ impl VibexUseOperationRepository {
         conn: &Connection,
         operation_id: &VibexOperationId,
     ) -> VibexResult<Option<VibexUseOperation>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &operation_select_sql("WHERE operation_id = ?1"),
             params![operation_id.as_str()],
             map_operation,
@@ -1611,7 +1612,7 @@ impl VibexUseOperationRepository {
         tool: &str,
         caller_key: &str,
     ) -> VibexResult<Option<VibexUseOperation>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &operation_select_sql(
                 "WHERE authority || '\u{1f}' || actor_key = ?1 AND tool_kind = ?2 AND caller_key = ?3",
             ),
@@ -1663,7 +1664,7 @@ impl VibexUseOperationRepository {
         retryable: bool,
     ) -> VibexResult<Option<VibexUseOperation>> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE vibex_use_operations
                 SET state = ?2,
@@ -1699,7 +1700,7 @@ impl VibexUseOperationRepository {
         operation_id: &VibexOperationId,
         resource: &VibexUseOperationResource,
     ) -> VibexResult<Option<VibexUseOperation>> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE vibex_use_operations
              SET resources_json = json_insert(resources_json, '$[#]', json(?2)), updated_at_ms = ?3
              WHERE operation_id = ?1 AND NOT EXISTS (
@@ -1724,7 +1725,7 @@ impl VibexUseOperationRepository {
         key: &str,
         value: &str,
     ) -> VibexResult<Option<VibexUseOperation>> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE vibex_use_operations
              SET checkpoint_json = json_patch(checkpoint_json, json_object(?2, ?3)), updated_at_ms = ?4
              WHERE operation_id = ?1",
@@ -1741,7 +1742,7 @@ impl VibexUseOperationRepository {
         key: &str,
         value: &str,
     ) -> VibexResult<VibexUseOperation> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE vibex_use_operations
              SET checkpoint_json = json_patch(checkpoint_json, json_object(?2, ?3)), updated_at_ms = ?4
              WHERE operation_id = ?1 AND NOT EXISTS (
@@ -1821,7 +1822,7 @@ impl SessionOwnershipRepository {
             .with_diagnostic("childSessionId", child_session_id.as_str())
             .with_diagnostic("parentSessionId", existing.as_str()));
         }
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO session_ownership_edges (
                 child_session_id, parent_session_id, origin, created_by_task_id,
@@ -1854,7 +1855,7 @@ impl SessionOwnershipRepository {
         conn: &Connection,
         child_session_id: &VibexSessionId,
     ) -> VibexResult<Option<VibexSessionId>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT parent_session_id FROM session_ownership_edges WHERE child_session_id = ?1",
             params![child_session_id.as_str()],
             |row| row.get::<_, String>(0),
@@ -1909,7 +1910,7 @@ impl SessionOwnershipRepository {
         parent_session_id: &VibexSessionId,
     ) -> VibexResult<usize> {
         let count = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM session_ownership_edges WHERE parent_session_id = ?1",
                 params![parent_session_id.as_str()],
                 |row| row.get::<_, i64>(0),
@@ -2030,7 +2031,7 @@ impl SessionOwnershipRepository {
         if crate::BotSessionRepository::is_bot_session(conn, &delegation.parent_session_id)?
             && !crate::BotSessionRepository::is_bot_session(conn, child)?
         {
-            conn.execute(
+            conn.execute_cached(
                 "DELETE FROM session_ownership_edges
                  WHERE child_session_id = ?1 AND parent_session_id = ?2",
                 params![child.as_str(), delegation.parent_session_id.as_str()],
@@ -2088,7 +2089,7 @@ impl SessionOwnershipRepository {
                 && !crate::BotSessionRepository::is_bot_session(conn, &child)?
             {
                 detached += conn
-                    .execute(
+                    .execute_cached(
                         "DELETE FROM session_ownership_edges
                          WHERE child_session_id = ?1 AND parent_session_id = ?2",
                         params![child.as_str(), parent.as_str()],
@@ -2126,7 +2127,7 @@ impl SessionControllerRepository {
         conn: &Connection,
         session_id: &VibexSessionId,
     ) -> VibexResult<SessionController> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT OR IGNORE INTO vibex_use_session_controllers (
                 session_id, owner_task_id, owner_parent_session_id, revision,
@@ -2152,7 +2153,7 @@ impl SessionControllerRepository {
         conn: &Connection,
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<SessionController>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT session_id, owner_task_id, owner_parent_session_id, revision,
                 human_controlled, updated_at_ms
@@ -2210,7 +2211,7 @@ impl SessionControllerRepository {
         }
         let next_revision = current.revision.saturating_add(1);
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE vibex_use_session_controllers
                 SET owner_task_id = ?2,
@@ -2253,7 +2254,7 @@ impl SessionControllerRepository {
             return Ok(current);
         }
         let next_revision = current.revision.saturating_add(1);
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE vibex_use_session_controllers
             SET human_controlled = 1, revision = ?2, updated_at_ms = ?3
@@ -2286,7 +2287,7 @@ impl SessionControllerRepository {
             return Ok(());
         }
         if current.is_none() {
-            let involved: bool = conn.query_row(
+            let involved: bool = conn.query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM session_ownership_edges WHERE child_session_id = ?1)
                     OR EXISTS(SELECT 1 FROM vibex_use_session_grants
                         WHERE target_session_id = ?1 AND scope = 'controlled')
@@ -2326,7 +2327,7 @@ impl SessionControllerRepository {
             ));
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE vibex_use_session_controllers
              SET human_controlled = 0, revision = revision + 1, updated_at_ms = ?3
              WHERE session_id = ?1 AND revision = ?2 AND human_controlled = 1",
@@ -2365,7 +2366,7 @@ impl SessionControllerRepository {
             return Ok(false);
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE vibex_use_session_controllers
                  SET human_controlled = 0,
                      owner_task_id = NULL,
@@ -2398,7 +2399,7 @@ impl SessionControllerRepository {
         request: &vibex_core::SendAgentMessageRequest,
     ) -> VibexResult<()> {
         let unchanged: bool = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM vibex_use_executions execution
              JOIN vibex_use_session_controllers controller USING(session_id)
              WHERE execution.session_id = ?1 AND execution.input_idempotency_key = ?2
@@ -2497,7 +2498,7 @@ impl SessionControllerRepository {
         session_id: &VibexSessionId,
         task_id: &AgentDelegationId,
     ) -> VibexResult<SessionController> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE vibex_use_session_controllers
             SET owner_task_id = NULL,
@@ -2541,7 +2542,7 @@ impl VibexUseEventRepository {
         if let Some(existing) = Self::get(conn, event_id)? {
             return Ok(existing);
         }
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT OR IGNORE INTO vibex_use_task_events (
                 event_id, root_session_id, task_id, session_id, kind, revision,
@@ -2573,7 +2574,7 @@ impl VibexUseEventRepository {
     }
 
     pub fn get(conn: &Connection, event_id: &str) -> VibexResult<Option<DelegationTaskEvent>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &event_select_sql("WHERE event_id = ?1"),
             params![event_id],
             map_event,
@@ -2690,7 +2691,7 @@ impl VibexUseEventRepository {
         let mut delivered = 0;
         for event_id in event_ids {
             delivered += conn
-                .execute(
+                .execute_cached(
                     "
                     INSERT INTO vibex_use_event_deliveries (
                         event_id, consumer_key, delivered_at_ms, acknowledged_at_ms
@@ -2718,7 +2719,7 @@ impl VibexUseEventRepository {
         let mut acknowledged = 0;
         for event_id in event_ids {
             acknowledged += conn
-                .execute(
+                .execute_cached(
                     "
                     UPDATE vibex_use_event_deliveries
                     SET acknowledged_at_ms = ?3
@@ -2741,7 +2742,7 @@ impl VibexUseEventRepository {
         through_cursor: i64,
     ) -> VibexResult<usize> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE vibex_use_event_deliveries
             SET acknowledged_at_ms = ?2
@@ -3076,7 +3077,7 @@ impl GroupPresentationRepository {
             SessionGroupScope::ProjectTeam { project_id } => (project_id.clone(), String::new()),
         };
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO vibex_use_group_presentations (
                 group_id, operation_id, actor_key, name, workspace_id, project_id,
@@ -3119,7 +3120,7 @@ impl GroupPresentationRepository {
         actor_key: &str,
         fingerprint: &str,
     ) -> VibexResult<Option<GroupPresentationRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &group_select_sql(
                 "WHERE actor_key = ?1 AND payload_fingerprint = ?2 ORDER BY created_at_ms ASC LIMIT 1",
             ),
@@ -3134,7 +3135,7 @@ impl GroupPresentationRepository {
     }
 
     pub fn get(conn: &Connection, group_id: &str) -> VibexResult<Option<GroupPresentationRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &group_select_sql("WHERE group_id = ?1"),
             params![group_id],
             map_group,
@@ -3216,7 +3217,7 @@ impl GroupPresentationRepository {
         conn: &Connection,
         operation_id: &VibexOperationId,
     ) -> VibexResult<Option<GroupPresentationRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &group_select_sql("WHERE operation_id = ?1"),
             params![operation_id.as_str()],
             map_group,
@@ -3296,7 +3297,7 @@ impl GroupPresentationRepository {
         }
         let next_revision = current.revision.saturating_add(1);
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
             UPDATE vibex_use_group_presentations
             SET name = COALESCE(?2, name),
@@ -3340,7 +3341,7 @@ impl GroupPresentationRepository {
         client_revision: Option<u64>,
     ) -> VibexResult<Option<GroupPresentationRecord>> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
             UPDATE vibex_use_group_presentations
             SET state = ?2,
@@ -3382,7 +3383,7 @@ impl GroupPresentationRepository {
         client_revision: u64,
     ) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE vibex_use_group_presentations
              SET name = ?2, member_session_ids_json = ?3, layout_json = ?4,
                  client_revision = ?5, created_by_caller = 0,
@@ -3414,7 +3415,7 @@ impl GroupPresentationRepository {
         conn: &Connection,
         group_id: &str,
     ) -> VibexResult<Option<GroupPresentationRecord>> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE vibex_use_group_presentations
             SET created_by_caller = 0, revision = revision + 1, client_revision = NULL,
@@ -3432,7 +3433,7 @@ impl GroupPresentationRepository {
 
     pub fn delete(conn: &Connection, group_id: &str) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM vibex_use_group_presentations WHERE group_id = ?1",
                 params![group_id],
             )
@@ -3525,7 +3526,7 @@ pub fn transition_delegation(
     let status = legacy_status_for_phase(phase);
     let now = unix_timestamp_ms();
     let changed = conn
-        .execute(
+        .execute_cached(
             "
             UPDATE agent_delegations
             SET task_phase = ?2,
@@ -3755,7 +3756,7 @@ pub fn count_active_executions_for_root(
     root_session_id: &VibexSessionId,
 ) -> VibexResult<u32> {
     let count = conn
-        .query_row(
+        .query_row_cached(
             "
             SELECT COUNT(*) + (
                 SELECT COUNT(*) FROM agent_delegations pending
@@ -3784,7 +3785,7 @@ pub fn count_active_delegations_for_root(
     root_session_id: &VibexSessionId,
 ) -> VibexResult<u32> {
     let count = conn
-        .query_row(
+        .query_row_cached(
             "
             SELECT COUNT(*) FROM agent_delegations
             WHERE root_session_id = ?1
@@ -3806,7 +3807,7 @@ pub fn update_delegation_vibex_use_fields(
     conn: &Connection,
     delegation: &AgentDelegation,
 ) -> VibexResult<()> {
-    conn.execute(
+    conn.execute_cached(
         "
         UPDATE agent_delegations
         SET current_execution_id = ?2,
@@ -3872,7 +3873,7 @@ pub fn request_delegation_cancellation(
 ) -> VibexResult<Option<AgentDelegation>> {
     let now = unix_timestamp_ms();
     let changed = conn
-        .execute(
+        .execute_cached(
             "
             UPDATE agent_delegations
             SET task_phase = 'cancelling',
@@ -3928,7 +3929,7 @@ pub fn request_delegation_tree_cancellation(
             continue;
         }
         if let Some(task) = request_delegation_cancellation(&tx, &task.id)? {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE agent_message_submissions SET status = 'cancelled',
                  error_code = 'message_submission_task_cancelled_before_dispatch', updated_at_ms = ?2
                  WHERE submission_id IN (SELECT submission_id FROM vibex_use_executions
@@ -3992,7 +3993,7 @@ pub fn initialize_delegation_task(
     acceptance_criteria: &[String],
     payload_fingerprint: &str,
 ) -> VibexResult<()> {
-    conn.execute(
+    conn.execute_cached(
         "
         UPDATE agent_delegations
         SET root_session_id = ?2,
@@ -4036,7 +4037,7 @@ pub fn attach_delegation_runtime_summary(
             "failed to record execution runtime",
         ),
     )?;
-    tx.execute(
+    tx.execute_cached(
         "UPDATE vibex_use_executions SET runtime_selection_revision = ?2, updated_at_ms = ?3
          WHERE execution_id = ?1 AND outcome = 'running'",
         params![
@@ -4049,7 +4050,7 @@ pub fn attach_delegation_runtime_summary(
         "agent_delegation_runtime_update_failed",
         "failed to record execution runtime",
     ))?;
-    tx.execute(
+    tx.execute_cached(
         "
         UPDATE agent_delegations
         SET effective_runtime_json = ?2,
@@ -4093,7 +4094,7 @@ pub fn append_delegation_result_ref(
         return Ok(Some(delegation));
     }
     delegation.result_refs.push(result.clone());
-    conn.execute(
+    conn.execute_cached(
         "
         UPDATE agent_delegations
         SET result_refs_json = ?2, updated_at_ms = ?3
@@ -4166,7 +4167,7 @@ impl SessionGrantRepository {
         granted_by: &str,
     ) -> VibexResult<SessionGrantRecord> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO vibex_use_session_grants (
                 grantee_session_id, target_session_id, scope, granted_by,
@@ -4204,7 +4205,7 @@ impl SessionGrantRepository {
         grantee_session_id: &VibexSessionId,
         target_session_id: &VibexSessionId,
     ) -> VibexResult<Option<SessionGrantRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT grantee_session_id, target_session_id, scope, granted_by,
                 revision, created_at_ms, updated_at_ms
@@ -4227,7 +4228,7 @@ impl SessionGrantRepository {
         target_session_id: &VibexSessionId,
     ) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 DELETE FROM vibex_use_session_grants
                 WHERE grantee_session_id = ?1 AND target_session_id = ?2
@@ -4264,7 +4265,7 @@ pub fn set_delegation_blocked_on(
     delegation_id: &AgentDelegationId,
     blocked_on: Option<&DelegationBlockedOn>,
 ) -> VibexResult<()> {
-    conn.execute(
+    conn.execute_cached(
         "
         UPDATE agent_delegations
         SET blocked_on_json = ?2, updated_at_ms = ?3

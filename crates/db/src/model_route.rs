@@ -9,6 +9,7 @@
 //! `(Agent, route)` pair, soft-deleted rather than removed so an Agent's
 //! history survives a route being unbound.
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use vibex_core::DEFAULT_MEMBER_WEIGHT;
@@ -70,7 +71,7 @@ impl ModelRouteRepository {
 
     pub fn get(conn: &Connection, id: &ModelRouteId) -> VibexResult<Option<ModelRoute>> {
         let mut route = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT model_route_id, display_name, description, kind, strategy,
                     first_token_timeout_ms, context_tokens, pin, token_limit_json,
@@ -123,7 +124,7 @@ impl ModelRouteRepository {
     /// exists to bound.
     pub fn count_user_authored(conn: &Connection) -> VibexResult<usize> {
         let count: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM model_routes
                  WHERE deleted_at_ms IS NULL AND kind <> 'direct'",
                 [],
@@ -153,7 +154,7 @@ impl ModelRouteRepository {
                 "failed to start model route update transaction",
             ))?;
         let changed = transaction
-            .execute(
+            .execute_cached(
                 "
                 UPDATE model_routes
                 SET display_name = ?2,
@@ -221,7 +222,7 @@ impl ModelRouteRepository {
             .with_diagnostic("modelRouteId", route.id.as_str()));
         }
         transaction
-            .execute(
+            .execute_cached(
                 "DELETE FROM model_route_members WHERE model_route_id = ?1",
                 params![route.id.as_str()],
             )
@@ -251,7 +252,7 @@ impl ModelRouteRepository {
                 "failed to start model route delete transaction",
             ))?;
         let changed = transaction
-            .execute(
+            .execute_cached(
                 "
                 UPDATE model_routes
                 SET deleted_at_ms = ?2,
@@ -266,7 +267,7 @@ impl ModelRouteRepository {
                 "failed to delete model route",
             ))?;
         transaction
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_model_route_bindings
                 SET deleted_at_ms = ?2,
@@ -296,7 +297,7 @@ impl ModelRouteRepository {
     ) -> VibexResult<Vec<ModelRoute>> {
         let ids = {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "
                     SELECT DISTINCT m.model_route_id
                     FROM model_route_members m
@@ -338,7 +339,7 @@ impl AgentModelRouteBindingRepository {
         if binding.is_default {
             clear_default(conn, &binding.agent_id, None)?;
         }
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_model_route_bindings (
                 agent_model_route_binding_id, agent_id, model_route_id, is_default,
@@ -368,7 +369,7 @@ impl AgentModelRouteBindingRepository {
         conn: &Connection,
         id: &AgentModelRouteBindingId,
     ) -> VibexResult<Option<AgentModelRouteBinding>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT agent_model_route_binding_id, agent_id, model_route_id, is_default,
                 revision, created_at_ms, updated_at_ms, deleted_at_ms
@@ -391,7 +392,7 @@ impl AgentModelRouteBindingRepository {
         agent_id: &AgentId,
     ) -> VibexResult<Vec<AgentModelRouteBinding>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_model_route_binding_id, agent_id, model_route_id, is_default,
                     revision, created_at_ms, updated_at_ms, deleted_at_ms
@@ -419,7 +420,7 @@ impl AgentModelRouteBindingRepository {
     /// memory, and the page needs the whole set anyway.
     pub fn list_all(conn: &Connection) -> VibexResult<Vec<AgentModelRouteBinding>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_model_route_binding_id, agent_id, model_route_id, is_default,
                     revision, created_at_ms, updated_at_ms, deleted_at_ms
@@ -445,7 +446,7 @@ impl AgentModelRouteBindingRepository {
         route_id: &ModelRouteId,
     ) -> VibexResult<Vec<AgentModelRouteBinding>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_model_route_binding_id, agent_id, model_route_id, is_default,
                     revision, created_at_ms, updated_at_ms, deleted_at_ms
@@ -481,7 +482,7 @@ impl AgentModelRouteBindingRepository {
         clear_default(&transaction, agent_id, Some(route_id))?;
         let now = unix_timestamp_ms();
         let changed = transaction
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_model_route_bindings
                 SET is_default = 1,
@@ -526,7 +527,7 @@ impl AgentModelRouteBindingRepository {
     ) -> VibexResult<bool> {
         let now = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_model_route_bindings
                 SET deleted_at_ms = ?3,
@@ -552,7 +553,7 @@ fn clear_default(
 ) -> VibexResult<usize> {
     let now = unix_timestamp_ms();
     let changed = match except {
-        Some(route_id) => conn.execute(
+        Some(route_id) => conn.execute_cached(
             "
             UPDATE agent_model_route_bindings
             SET is_default = 0,
@@ -563,7 +564,7 @@ fn clear_default(
             ",
             params![agent_id.as_str(), route_id.as_str(), now],
         ),
-        None => conn.execute(
+        None => conn.execute_cached(
             "
             UPDATE agent_model_route_bindings
             SET is_default = 0,
@@ -588,7 +589,7 @@ fn clear_default(
 /// revision.
 fn next_stamp(conn: &Connection, route: &ModelRoute) -> VibexResult<i64> {
     let previous: i64 = conn
-        .query_row(
+        .query_row_cached(
             "SELECT updated_at_ms FROM model_routes WHERE model_route_id = ?1",
             params![route.id.as_str()],
             |row| row.get(0),
@@ -601,7 +602,7 @@ fn next_stamp(conn: &Connection, route: &ModelRoute) -> VibexResult<i64> {
 }
 
 fn insert_route(conn: &Connection, route: &ModelRoute) -> VibexResult<()> {
-    conn.execute(
+    conn.execute_cached(
         "
         INSERT INTO model_routes (
             model_route_id, display_name, description, kind, strategy,
@@ -655,7 +656,7 @@ fn insert_route(conn: &Connection, route: &ModelRoute) -> VibexResult<()> {
 
 fn insert_members(conn: &Connection, route: &ModelRoute) -> VibexResult<()> {
     for member in &route.members {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO model_route_members (
                 model_route_member_id, model_route_id, model_provider_profile_id,
@@ -687,7 +688,7 @@ fn insert_members(conn: &Connection, route: &ModelRoute) -> VibexResult<()> {
 
 fn list_members(conn: &Connection, route_id: &ModelRouteId) -> VibexResult<Vec<ModelRouteMember>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "
             SELECT model_route_member_id, model_provider_profile_id, model_id,
                 enabled, order_index, reasoning_effort,
@@ -870,7 +871,7 @@ pub fn backfill_direct_routes(conn: &Connection) -> VibexResult<usize> {
         // has to survive a rename: the route's own name is the user's to change.
         let marker = direct_route_marker(&profile);
         let exists: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM model_routes WHERE description = ?1",
                 params![marker],
                 |row| row.get(0),

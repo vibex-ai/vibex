@@ -65,17 +65,19 @@ use vibex_core::{
     SkillValidationStatus, VibexError, VibexResult, acp_agent_catalog_entries,
     builtin_agent_definitions, custom_agent_definition, unix_timestamp_ms,
 };
+#[cfg(test)]
+use vibex_db::open_database;
 use vibex_db::{
     AgentAuthCatalogSnapshotRepository, AgentConfigRepository,
     AgentDefaultModelProviderProfileRepository, AgentDiscoveryRepository,
     AgentManagedInstallationRecord, AgentManagedInstallationRepository,
     AgentModelProviderDisplayOrderRepository, AgentModelProviderFailoverRepository,
-    AgentRuntimeOptionSnapshotRepository, CustomAgentDefinitionRepository, HookRepository,
-    McpServerRepository, PromptRepository, PromptUsageRepository, ProviderCapabilityRepository,
-    ProviderDefaultProfileRepository, ProviderHealthRepository, ProviderInjectionPreviewRepository,
+    AgentRuntimeOptionSnapshotRepository, CustomAgentDefinitionRepository, DbConnectionPool,
+    HookRepository, McpServerRepository, PooledDbConnection, PromptRepository,
+    PromptUsageRepository, ProviderCapabilityRepository, ProviderDefaultProfileRepository,
+    ProviderHealthRepository, ProviderInjectionPreviewRepository,
     ProviderModelRuntimeOptionSnapshotRepository, ProviderProfileRepository,
-    ProviderSecretReferenceRepository, ProviderUsageRepository, SkillRepository, apply_migrations,
-    database_is_current, open_database,
+    ProviderSecretReferenceRepository, ProviderUsageRepository, SkillRepository,
 };
 
 pub mod computer_skill;
@@ -181,6 +183,7 @@ pub struct LocalBuiltinAgentCandidate {
 #[derive(Clone)]
 pub struct ProviderConfigService {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     profile_change_listeners: Vec<Arc<dyn ProviderProfileChangeListener>>,
     managed_install_progress: Arc<Mutex<BTreeMap<AgentId, AgentManagedInstallProgress>>>,
 }
@@ -200,8 +203,16 @@ impl std::fmt::Debug for ProviderConfigService {
 
 impl ProviderConfigService {
     pub fn new(db_path: impl Into<PathBuf>) -> Self {
+        let db_path = db_path.into();
+        let db_pool = DbConnectionPool::new(&db_path);
+        Self::with_pool(db_pool)
+    }
+
+    pub fn with_pool(db_pool: DbConnectionPool) -> Self {
+        let db_path = db_pool.db_path().to_path_buf();
         Self {
-            db_path: db_path.into(),
+            db_path,
+            db_pool,
             profile_change_listeners: Vec::new(),
             managed_install_progress: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -255,6 +266,10 @@ impl ProviderConfigService {
 
     pub fn database_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub fn database_pool(&self) -> &DbConnectionPool {
+        &self.db_pool
     }
 
     fn notify_profile_saved(&self, profile: &ProviderProfile) {
@@ -4163,19 +4178,8 @@ impl ProviderConfigService {
         ))
     }
 
-    fn open_connection(&self) -> VibexResult<vibex_db::DbConnection> {
-        let mut conn = open_database(&self.db_path)?;
-        // Every repository method opens its own connection, and the Config
-        // Center snapshot calls dozens of them. Migrations are process-wide
-        // and already applied at startup, so repeating the whole migration
-        // chain for each read was turning a snapshot into seconds of work.
-        // The recorded schema version is the cache: it lives in the database
-        // itself, so a restored or replaced file reports the version it really
-        // carries and runs the chain again without a filesystem probe.
-        if !database_is_current(&conn)? {
-            apply_migrations(&mut conn)?;
-        }
-        Ok(conn)
+    fn open_connection(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 }
 

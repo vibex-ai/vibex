@@ -1416,6 +1416,10 @@ impl AgentManager {
         &self.db_path
     }
 
+    pub fn database_pool(&self) -> &DbConnectionPool {
+        &self.db_pool
+    }
+
     /// Materializes the workspace-scoped MCP and Skill inputs used by a
     /// concrete runtime. Runtime-switch executors share this path with normal
     /// create/resume calls so process fingerprints cannot drift by caller.

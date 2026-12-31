@@ -74,10 +74,11 @@ use vibex_core::{
     VibexError, VibexResult, VibexSessionId, VibexUseMention, WorkspaceId, WorkspaceMode,
     WorkspaceRecord, unix_timestamp_ms,
 };
+#[cfg(test)]
+use vibex_db::apply_migrations;
 use vibex_db::{
-    AutomationGraphRepository, ElicitationRepository, OperatorDb, PermissionRepository,
-    ScheduledTaskRepository, SessionRepository, VibexUseEventRepository, apply_migrations,
-    database_is_current, open_database,
+    AutomationGraphRepository, DbConnectionPool, ElicitationRepository, OperatorDb,
+    PermissionRepository, ScheduledTaskRepository, SessionRepository, VibexUseEventRepository,
 };
 use vibex_operator::{
     OperatorCallContext, OperatorHttpServerHandle, OperatorPort, OperatorService,
@@ -177,14 +178,6 @@ fn split_csv_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn open_migrated_db(db_path: &Path) -> VibexResult<rusqlite::Connection> {
-    let mut conn = open_database(db_path)?;
-    if !database_is_current(&conn)? {
-        apply_migrations(&mut conn)?;
-    }
-    Ok(conn)
-}
-
 fn check_runtime_selection_ready_for_send(
     state: &AgentSessionRuntimeSelectionState,
 ) -> VibexResult<()> {
@@ -276,7 +269,7 @@ fn session_is_active_for_approvals(
 }
 
 pub struct RuntimeOperatorPort {
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     manager: Arc<AgentManager>,
     runtime_selection: Arc<RuntimeSelectionService>,
     runtime_lifecycle: Arc<RuntimeLifecycleService>,
@@ -311,8 +304,13 @@ impl RuntimeOperatorPort {
         automation: AutomationHandle,
         sidebar_organization: Arc<SidebarOrganizationBridge>,
     ) -> Self {
+        let db_pool = if manager.database_path() == db_path {
+            manager.database_pool().clone()
+        } else {
+            DbConnectionPool::new(&db_path)
+        };
         Self {
-            db_path,
+            db_pool,
             manager,
             runtime_selection,
             runtime_lifecycle,
@@ -355,7 +353,7 @@ impl RuntimeOperatorPort {
     }
 
     fn session_has_pending_interaction(&self, session_id: &VibexSessionId) -> bool {
-        if let Ok(conn) = open_migrated_db(&self.db_path) {
+        if let Ok(conn) = self.db_pool.open_migrated() {
             let has_perm = PermissionRepository::pending_for_session(&conn, session_id)
                 .map(|items| !items.is_empty())
                 .unwrap_or(false);
@@ -499,7 +497,7 @@ impl OperatorPort for RuntimeOperatorPort {
         &self,
         request_id: RequestId,
     ) -> VibexResult<Option<PermissionRequest>> {
-        let conn = open_migrated_db(&self.db_path)?;
+        let conn = self.db_pool.open_migrated()?;
         PermissionRepository::get_request(&conn, &request_id)
     }
 
@@ -507,7 +505,7 @@ impl OperatorPort for RuntimeOperatorPort {
         &self,
         request_id: RequestId,
     ) -> VibexResult<Option<ElicitationRequest>> {
-        let conn = open_migrated_db(&self.db_path)?;
+        let conn = self.db_pool.open_migrated()?;
         ElicitationRepository::get_request(&conn, &request_id)
     }
 
@@ -515,7 +513,7 @@ impl OperatorPort for RuntimeOperatorPort {
         &self,
         graph_id: AutomationGraphId,
     ) -> VibexResult<AutomationGraph> {
-        let conn = open_migrated_db(&self.db_path)?;
+        let conn = self.db_pool.open_migrated()?;
         AutomationGraphRepository::get(&conn, &graph_id)?.ok_or_else(|| {
             VibexError::validation(
                 "automation_graph_not_found",
@@ -525,14 +523,14 @@ impl OperatorPort for RuntimeOperatorPort {
     }
 
     async fn get_automation_run(&self, run_id: AutomationRunId) -> VibexResult<AutomationRun> {
-        let conn = open_migrated_db(&self.db_path)?;
+        let conn = self.db_pool.open_migrated()?;
         AutomationGraphRepository::get_run(&conn, &run_id)?.ok_or_else(|| {
             VibexError::validation("automation_run_not_found", "automation run was not found")
         })
     }
 
     async fn get_scheduled_task(&self, task_id: ScheduledTaskId) -> VibexResult<ScheduledTask> {
-        let conn = open_migrated_db(&self.db_path)?;
+        let conn = self.db_pool.open_migrated()?;
         ScheduledTaskRepository::get(&conn, &task_id)?.ok_or_else(|| {
             VibexError::validation("scheduled_task_not_found", "scheduled task was not found")
         })
@@ -946,7 +944,7 @@ impl OperatorPort for RuntimeOperatorPort {
                 .collect(),
         };
 
-        let conn = open_migrated_db(&self.db_path)?;
+        let conn = self.db_pool.open_migrated()?;
         let (mut permissions, mut elicitations) = match session_id.as_ref() {
             Some(sid) => (
                 PermissionRepository::pending_for_session(&conn, sid)?,
@@ -5271,9 +5269,13 @@ fn spawn_runtime_event_bridge(
             }
         }
 
+        let db_pool = if manager.database_path() == db_path {
+            manager.database_pool().clone()
+        } else {
+            DbConnectionPool::new(&db_path)
+        };
         let mut task_poll = tokio::time::interval(BRIDGE_TASK_POLL_INTERVAL);
         task_poll.tick().await;
-        let mut bridge_events_conn: Option<CachedOperatorBridgeConnection> = None;
 
         loop {
             tokio::select! {
@@ -5357,8 +5359,7 @@ fn spawn_runtime_event_bridge(
                     bridge_task_events_once(
                         &service,
                         &manager,
-                        &db_path,
-                        &mut bridge_events_conn,
+                        &db_pool,
                     )
                     .await;
                 }
@@ -5543,67 +5544,22 @@ async fn bridge_timeline_goal_event(
     );
 }
 
-#[cfg(unix)]
-type OperatorBridgeDbFileIdentity = (u64, u64);
-
-#[cfg(not(unix))]
-type OperatorBridgeDbFileIdentity = ();
-
-fn operator_bridge_db_file_identity(path: &Path) -> Option<OperatorBridgeDbFileIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let metadata = std::fs::metadata(path).ok()?;
-        Some((metadata.dev(), metadata.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Some(())
-    }
-}
-
-struct CachedOperatorBridgeConnection {
-    conn: rusqlite::Connection,
-    file_identity: Option<OperatorBridgeDbFileIdentity>,
-}
-
 async fn bridge_task_events_once(
     service: &OperatorService,
     manager: &AgentManager,
-    db_path: &Path,
-    cached_conn: &mut Option<CachedOperatorBridgeConnection>,
+    db_pool: &DbConnectionPool,
 ) {
     let Ok(after_cursor) = service.db().get_bridge_task_event_cursor() else {
         return;
     };
     let events = {
-        let current_identity = operator_bridge_db_file_identity(db_path);
-        if cached_conn
-            .as_ref()
-            .is_some_and(|cached| cached.file_identity != current_identity)
-        {
-            *cached_conn = None;
-        }
-        if cached_conn.is_none() {
-            let Ok(conn) = open_migrated_db(db_path) else {
-                return;
-            };
-            conn.set_prepared_statement_cache_capacity(16);
-            *cached_conn = Some(CachedOperatorBridgeConnection {
-                conn,
-                file_identity: operator_bridge_db_file_identity(db_path),
-            });
-        }
-        let conn = &cached_conn
-            .as_ref()
-            .expect("the operator bridge events connection was opened just above")
-            .conn;
-        match VibexUseEventRepository::list_all_after(conn, after_cursor, 100) {
+        let Ok(conn) = db_pool.open_migrated() else {
+            return;
+        };
+        match VibexUseEventRepository::list_all_after(&conn, after_cursor, 100) {
             Ok(rows) => rows,
             Err(_) => {
-                *cached_conn = None;
+                conn.discard();
                 return;
             }
         }

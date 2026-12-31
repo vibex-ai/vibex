@@ -166,9 +166,9 @@ impl BrowserRuntime {
     /// half of that: without it the grant dies with the process and a resumed
     /// session has to ask again for a site the user already trusted.
     async fn load_remembered_origins(&self) {
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let origins = tokio::task::spawn_blocking(move || {
-            let connection = vibex_db::open_database(&database_path).ok()?;
+            let connection = db_pool.open().ok()?;
             vibex_db::BrowserOriginGrantRepository::live_origins(&connection).ok()
         })
         .await
@@ -192,7 +192,7 @@ impl BrowserRuntime {
         if origin.is_empty() {
             return;
         }
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let grant = vibex_db::BrowserOriginGrant {
             origin,
             granted_at_ms: unix_timestamp_ms(),
@@ -201,7 +201,7 @@ impl BrowserRuntime {
             expires_at_ms: None,
         };
         let written = tokio::task::spawn_blocking(move || {
-            let connection = vibex_db::open_database(&database_path).ok()?;
+            let connection = db_pool.open().ok()?;
             vibex_db::BrowserOriginGrantRepository::upsert(&connection, &grant).ok()
         })
         .await
@@ -287,10 +287,9 @@ impl BrowserRuntime {
             status: "verified".to_string(),
             at_ms,
         };
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            let mut connection = vibex_db::open_database(&database_path)?;
-            vibex_db::apply_migrations(&mut connection)?;
+            let connection = db_pool.open_migrated()?;
             vibex_db::BrowserAuditRepository::insert(&connection, &row)
         })
         .await;
@@ -349,10 +348,9 @@ impl BrowserRuntime {
             owner.agent_session_id.as_ref(),
             owner.workspace_id.as_ref(),
         );
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            let mut connection = vibex_db::open_database(&database_path)?;
-            vibex_db::apply_migrations(&mut connection)?;
+            let connection = db_pool.open_migrated()?;
             vibex_db::BrowserAuditRepository::insert(&connection, &row)
         })
         .await;
@@ -531,15 +529,15 @@ impl BrowserRuntime {
     /// to tell a one-off approval from a session grant. Reading the single
     /// column here keeps that requirement out of the shared repository.
     async fn last_always_allow(&self, request_id: &RequestId) -> bool {
-        let database_path = self.agent.manager().database_path().to_path_buf();
+        let db_pool = self.agent.manager().database_pool().clone();
         let request_id = request_id.clone();
         tokio::task::spawn_blocking(move || {
-            let Ok(connection) = vibex_db::open_database(&database_path) else {
+            let Ok(connection) = db_pool.open() else {
                 return false;
             };
-            let Ok(mut statement) = connection
-                .prepare("SELECT resolution_json FROM permission_requests WHERE request_id = ?1")
-            else {
+            let Ok(mut statement) = connection.prepare_cached(
+                "SELECT resolution_json FROM permission_requests WHERE request_id = ?1",
+            ) else {
                 return false;
             };
             let Ok(value) =
@@ -774,7 +772,7 @@ impl BrowserMcpHost for RuntimeBrowserHost {
             );
             return BrowserPermissionDecision::Deny;
         }
-        let database_path = self.runtime.agent.manager().database_path().to_path_buf();
+        let db_pool = self.runtime.agent.manager().database_pool().clone();
         let deadline = requested_at_ms + BROWSER_APPROVAL_TTL_MS;
         loop {
             tokio::time::sleep(Duration::from_millis(BROWSER_APPROVAL_POLL_MS)).await;
@@ -794,10 +792,10 @@ impl BrowserMcpHost for RuntimeBrowserHost {
                 return BrowserPermissionDecision::Deny;
             }
             let resolved = tokio::task::spawn_blocking({
-                let database_path = database_path.clone();
+                let db_pool = db_pool.clone();
                 let request_id = request.id.clone();
                 move || {
-                    let connection = vibex_db::open_database(&database_path).ok()?;
+                    let connection = db_pool.open().ok()?;
                     PermissionRepository::get_request(&connection, &request_id).ok()?
                 }
             })

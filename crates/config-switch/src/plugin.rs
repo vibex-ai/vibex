@@ -51,8 +51,8 @@ use vibex_core::{
     plugin_http_host_matches_pattern, plugin_private_host_matches_pattern, unix_timestamp_ms,
 };
 use vibex_db::{
-    AgentConfigRepository, DbConnection, McpServerRepository, PluginActionClaim, PluginRepository,
-    PromptRepository, SkillRepository, apply_migrations, database_is_current, open_database,
+    AgentConfigRepository, DbConnection, DbConnectionPool, McpServerRepository, PluginActionClaim,
+    PluginRepository, PooledDbConnection, PromptRepository, SkillRepository,
 };
 
 use crate::mcp_delivery::{AgentMcpDelivery, agent_mcp_delivery};
@@ -647,6 +647,7 @@ pub struct ActivePluginGatewayWasmFilter {
 pub struct PluginConfigService {
     pub(crate) home_dir: PathBuf,
     pub(crate) db_path: PathBuf,
+    pub(crate) db_pool: DbConnectionPool,
     pub(crate) catalog_endpoints: Vec<String>,
     pub(crate) catalog_public_key_b64: String,
     #[cfg(test)]
@@ -659,9 +660,17 @@ pub struct PluginConfigService {
 
 impl PluginConfigService {
     pub fn new(home_dir: impl Into<PathBuf>, db_path: impl Into<PathBuf>) -> Self {
+        let db_path = db_path.into();
+        let db_pool = DbConnectionPool::new(&db_path);
+        Self::with_pool(home_dir, db_pool)
+    }
+
+    pub fn with_pool(home_dir: impl Into<PathBuf>, db_pool: DbConnectionPool) -> Self {
+        let db_path = db_pool.db_path().to_path_buf();
         Self {
             home_dir: home_dir.into(),
-            db_path: db_path.into(),
+            db_path,
+            db_pool,
             catalog_endpoints: DEFAULT_PLUGIN_CATALOG_ENDPOINTS
                 .iter()
                 .map(|url| (*url).to_owned())
@@ -715,12 +724,8 @@ impl PluginConfigService {
         self
     }
 
-    pub(crate) fn open_migrated_db(&self) -> VibexResult<DbConnection> {
-        let mut conn = open_database(&self.db_path)?;
-        if !database_is_current(&conn)? {
-            apply_migrations(&mut conn)?;
-        }
-        Ok(conn)
+    pub(crate) fn open_migrated_db(&self) -> VibexResult<PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 
     // -----------------------------------------------------------------------

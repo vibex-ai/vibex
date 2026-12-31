@@ -28,9 +28,10 @@ use vibex_core::{
     ModelProviderProfileId, ModelProviderProfileStatus, RequestId,
 };
 use vibex_db::{
-    DbConnection, GatewayConversationPinRepository, GatewayEndpointProtocolRepository,
-    GatewayTokenWindowRepository, ModelGatewayRequestLogRepository, ModelGatewaySettingsRepository,
-    ModelProviderAccountStateRepository, apply_migrations, open_database,
+    DbConnection, DbConnectionPool, GatewayConversationPinRepository,
+    GatewayEndpointProtocolRepository, GatewayTokenWindowRepository,
+    ModelGatewayRequestLogRepository, ModelGatewaySettingsRepository,
+    ModelProviderAccountStateRepository, PooledDbConnection,
 };
 
 use crate::error::{GatewayError, GatewayResult};
@@ -511,6 +512,7 @@ impl BoundedCustomClientCache {
 /// The gateway service.
 pub struct ModelGatewayService {
     db_path: std::path::PathBuf,
+    db_pool: DbConnectionPool,
     config: ProviderConfigService,
     client: reqwest::Client,
     /// Bounded LRU cache of custom per-Key/per-Provider HTTP clients so
@@ -661,8 +663,15 @@ impl ModelGatewayService {
             }
         }
         let client = builder.build().unwrap_or_default();
+        let db_path = db_path.into();
+        let db_pool = if config.database_path() == db_path {
+            config.database_pool().clone()
+        } else {
+            DbConnectionPool::new(&db_path)
+        };
         Arc::new(Self {
-            db_path: db_path.into(),
+            db_path,
+            db_pool,
             config,
             client,
             custom_clients: Mutex::new(BoundedCustomClientCache::new(MAX_CUSTOM_HTTP_CLIENTS)),
@@ -715,7 +724,8 @@ impl ModelGatewayService {
         let Some(home_dir) = home_dir else {
             return;
         };
-        let svc = vibex_config_switch::PluginConfigService::new(&home_dir, &self.db_path);
+        let svc =
+            vibex_config_switch::PluginConfigService::with_pool(&home_dir, self.db_pool.clone());
         match svc.collect_active_gateway_wasm_filters() {
             Ok(active) => self.wasm_filters.replace_filters(active),
             Err(err) => {
@@ -753,10 +763,12 @@ impl ModelGatewayService {
         &self.db_path
     }
 
-    fn connection(&self) -> GatewayResult<DbConnection> {
-        let mut connection = open_database(&self.db_path).map_err(GatewayError::from)?;
-        apply_migrations(&mut connection).map_err(GatewayError::from)?;
-        Ok(connection)
+    pub fn database_pool(&self) -> &DbConnectionPool {
+        &self.db_pool
+    }
+
+    fn connection(&self) -> GatewayResult<PooledDbConnection> {
+        self.db_pool.open_migrated().map_err(GatewayError::from)
     }
 
     /// Reads the durable settings, creating the row on first use.

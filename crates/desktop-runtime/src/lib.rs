@@ -101,8 +101,10 @@ use vibex_core::{
 };
 use vibex_db::{
     DbConnectionPool, PooledDbConnection, TerminalSessionRepository, WorkspaceRepository,
-    apply_migrations, default_database_path, open_database,
+    default_database_path,
 };
+#[cfg(test)]
+use vibex_db::{apply_migrations, open_database};
 use vibex_desktop_model::DesktopPollingPolicy;
 use vibex_diagnostics::{DiagnosticBundleService, DiagnosticBundleServiceConfig};
 use vibex_model_catalog::CatalogCache;
@@ -5186,6 +5188,7 @@ impl TerminalHandle {
 #[derive(Clone)]
 pub struct ScheduledHandle {
     db_path: PathBuf,
+    pub(crate) db_pool: DbConnectionPool,
     mutation_guard: ManagementMutationGuard,
 }
 
@@ -5235,7 +5238,7 @@ impl BackupHandle {
 
 #[derive(Clone)]
 pub struct RemoteHandle {
-    db_path: PathBuf,
+    pub(crate) db_pool: DbConnectionPool,
     config: RemoteServiceConfig,
     router: RemoteRouter,
     dispatcher: RemoteDispatcher,
@@ -5863,9 +5866,9 @@ impl DesktopRuntime {
         // the Agent runtime; it only needs the database path and the runtime
         // options, both of which exist by now.
         let db_path = manager.database_path().to_path_buf();
-        let db_pool = DbConnectionPool::new(&db_path);
+        let db_pool = manager.database_pool().clone();
         reconcile_legacy_side_chats_from_ui_state(
-            &db_path,
+            &db_pool,
             &config.home_dir.join(DESKTOP_UI_STATE_FILE),
         );
         let install_service = Arc::new(AgentInstallService::new_with_runtime_options(
@@ -5883,7 +5886,7 @@ impl DesktopRuntime {
             ),
         )?;
         let manager = Arc::new(manager);
-        let team_budget = vibex_use::load_budget_policy(&config.home_dir, &db_path)?;
+        let team_budget = vibex_use::load_budget_policy(&config.home_dir, &db_pool)?;
         let usage = AgentUsageService::new(db_path.clone())?;
         let agent_quota =
             AgentSubscriptionQuotaService::with_managed_installs(install_service.clone())
@@ -5978,7 +5981,7 @@ impl DesktopRuntime {
             runtime_selection.clone(),
             runtime_lifecycle.clone(),
             message_submission.clone(),
-            RemoteWorkbenchRuntime::new(db_path.clone(), terminals.clone())
+            RemoteWorkbenchRuntime::with_pool(db_pool.clone(), terminals.clone())
                 .with_browse_roots(config.workspace_browse_roots.clone())
                 .with_worktree_snapshot_source(Arc::new(git.clone()))
                 .with_worktree_lifecycle_source(Arc::new(git.clone())),
@@ -5991,9 +5994,9 @@ impl DesktopRuntime {
         let browser_source_cell;
         let phone_source_cell;
         let computer_source_cell;
-        let sidebar_organization = SidebarOrganizationBridge::with_paths(
+        let sidebar_organization = SidebarOrganizationBridge::with_paths_and_pool(
             config.home_dir.join(DESKTOP_UI_STATE_FILE),
-            db_path.clone(),
+            db_pool.clone(),
         );
         let timeline_display_settings = TimelineDisplaySettingsBridge::new();
         let composer_drafts = ComposerDraftsBridge::new();
@@ -6108,6 +6111,7 @@ impl DesktopRuntime {
             .with_agent_auth_context_source(auth_contexts.clone())
             .with_scheduled_task_source(Arc::new(ScheduledTaskSource::new(ScheduledHandle {
                 db_path: db_path.clone(),
+                db_pool: db_pool.clone(),
                 mutation_guard: ManagementMutationGuard::default(),
             })))
             .with_agent_install_source(Arc::new(AgentInstallSource::new(AgentHandle {
@@ -6234,10 +6238,10 @@ impl DesktopRuntime {
             } else {
                 None
             };
-        let remote_gateway = RemoteGateway::new(
+        let remote_gateway = RemoteGateway::with_pool(
             config.remote_gateway.clone(),
             remote_dispatcher.clone(),
-            db_path.clone(),
+            db_pool.clone(),
             config.home_dir.join("relay/desktop-identity.json"),
         );
         let relay = RelayClientRuntime::with_remote_gateway(
@@ -6250,7 +6254,7 @@ impl DesktopRuntime {
             relay.clone(),
         )?;
         let remote = RemoteHandle {
-            db_path: db_path.clone(),
+            db_pool: db_pool.clone(),
             config: remote_config,
             router: build_router_with_dispatcher(remote_dispatcher.clone()),
             dispatcher: remote_dispatcher.clone(),
@@ -6278,7 +6282,7 @@ impl DesktopRuntime {
         // The gateway's event sink outlives this scope, so it gets its own
         // handle rather than borrowing the one moved into the runtime.
         let gateway_events = events.clone();
-        let im_channels = Arc::new(vibex_im_channel::ImChannelService::new(
+        let im_channels = Arc::new(vibex_im_channel::ImChannelService::with_pool(
             vibex_im_channel::ImChannelServiceConfig {
                 db_path: db_path.clone(),
                 home_dir: config.home_dir.clone(),
@@ -6293,6 +6297,7 @@ impl DesktopRuntime {
                 lark_api_base: None,
                 locale: std::env::var("VIBEX_IM_DEFAULT_LOCALE").ok(),
             },
+            db_pool.clone(),
         )?);
         let agent = AgentHandle {
             manager: manager.clone(),
@@ -6365,6 +6370,7 @@ impl DesktopRuntime {
         };
         let scheduled_handle = ScheduledHandle {
             db_path: db_path.clone(),
+            db_pool: db_pool.clone(),
             mutation_guard: ManagementMutationGuard::default(),
         };
         let operator = OperatorRuntimeController::new(
@@ -6424,9 +6430,10 @@ impl DesktopRuntime {
             scheduled: scheduled_handle,
             automation: automation_handle,
             diagnostics: DiagnosticsHandle {
-                service: DiagnosticBundleService::new(
+                service: DiagnosticBundleService::with_pool(
                     DiagnosticBundleServiceConfig::new(db_path.clone())
                         .with_runtime_observability(observability),
+                    db_pool.clone(),
                 ),
                 mutation_guard: ManagementMutationGuard::default(),
             },
@@ -10515,7 +10522,7 @@ fn collect_eligible_background_quota_agents(
 /// authoritative in SQLite (or when an older remote client created a side chat
 /// against an upgraded host). Best-effort so a corrupt UI state file never
 /// blocks runtime boot.
-fn reconcile_legacy_side_chats_from_ui_state(db_path: &Path, ui_state_path: &Path) {
+fn reconcile_legacy_side_chats_from_ui_state(db_pool: &DbConnectionPool, ui_state_path: &Path) {
     let pairs: Vec<(VibexSessionId, VibexSessionId)> = if ui_state_path.exists() {
         match vibex_desktop_model::UiStateStore::new(ui_state_path).load_read_only() {
             Ok(loaded) => loaded
@@ -10541,15 +10548,15 @@ fn reconcile_legacy_side_chats_from_ui_state(db_path: &Path, ui_state_path: &Pat
     } else {
         Vec::new()
     };
-    match open_database(db_path) {
-        Ok(mut conn) => {
-            if let Err(error) = apply_migrations(&mut conn).and_then(|_| {
+    match db_pool.open_migrated() {
+        Ok(conn) => {
+            if let Err(error) = (|| -> VibexResult<()> {
                 vibex_db::SessionSideChatRepository::reconcile_from_grants(&conn)?;
                 if !pairs.is_empty() {
                     vibex_db::SessionSideChatRepository::reconcile_from_pairs(&conn, &pairs)?;
                 }
                 Ok(())
-            }) {
+            })() {
                 tracing::warn!(
                     target: "vibex_desktop",
                     error_code = %error.code,
@@ -10574,8 +10581,9 @@ fn build_agent_manager(
     terminal_host: Arc<dyn vibex_agent_acp::AcpTerminalHost>,
 ) -> VibexResult<(AgentManager, ProviderConfigService, Arc<AcpRuntimeClient>)> {
     let db_path = config.database_path.clone();
-    let bootstrap_config_service = ProviderConfigService::new(&db_path);
     let mut manager = AgentManager::new_with_observability(&db_path, observability.clone())?;
+    let db_pool = manager.database_pool().clone();
+    let bootstrap_config_service = ProviderConfigService::with_pool(db_pool.clone());
     let acp_runtime = Arc::new(AcpRuntimeClient::with_terminal_host_and_observability(
         bootstrap_config_service,
         terminal_host,
@@ -10584,7 +10592,7 @@ fn build_agent_manager(
     // A saved Profile may launch another adapter, so the command catalogs
     // remembered for it go with the save.
     let command_catalogs = vibex_agent_acp::CommandCatalogCache::default();
-    let acp_config_service = ProviderConfigService::new(db_path.clone())
+    let acp_config_service = ProviderConfigService::with_pool(db_pool)
         .with_profile_change_listener(acp_runtime.clone())
         .with_profile_change_listener(Arc::new(command_catalogs.clone()))
         .with_profile_change_listener(profile_change_listener);

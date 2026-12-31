@@ -5,6 +5,7 @@
 //! local review draft comments, per-file diff `Viewed` state, and the durable
 //! write-operation idempotency ledger (`forge_action_ledger`).
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 use vibex_core::{
@@ -14,7 +15,7 @@ use vibex_core::{
     VibexResult, VibexSessionId, WorkspaceId, unix_timestamp_ms,
 };
 
-use crate::{enum_from_db_sql, enum_to_db, migration_applied, parse_id_sql, storage_err};
+use crate::{AppliedMigrations, enum_from_db_sql, enum_to_db, parse_id_sql, storage_err};
 
 const FORGE_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS forge_workspace_bindings (
@@ -118,12 +119,12 @@ CREATE INDEX IF NOT EXISTS idx_forge_action_ledger_state
 
 pub(crate) fn apply_forge_foundation(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 98;
     const NAME: &str = "forge_foundation";
 
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -176,7 +177,7 @@ pub(crate) fn apply_forge_foundation(
         "migration_commit_failed",
         "failed to commit forge foundation migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -218,7 +219,7 @@ impl ForgeRepository {
         conn: &Connection,
         binding: &ForgeWorkspaceBinding,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_workspace_bindings (
                 workspace_id, forge_kind, host, owner, repo_name, remote_name, account_login, updated_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -252,7 +253,7 @@ impl ForgeRepository {
         conn: &Connection,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<Option<ForgeWorkspaceBinding>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT workspace_id, forge_kind, host, owner, repo_name, remote_name, account_login, updated_at_ms
              FROM forge_workspace_bindings WHERE workspace_id = ?1",
             params![workspace_id.as_str()],
@@ -271,7 +272,7 @@ impl ForgeRepository {
         account_login: Option<&str>,
     ) -> VibexResult<bool> {
         let updated = conn
-            .execute(
+            .execute_cached(
                 "UPDATE forge_workspace_bindings SET account_login = ?2, updated_at_ms = ?3 WHERE workspace_id = ?1",
                 params![workspace_id.as_str(), account_login, unix_timestamp_ms()],
             )
@@ -288,7 +289,7 @@ impl ForgeRepository {
         owner: &str,
         repo_name: &str,
     ) -> VibexResult<Option<String>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT account_login
              FROM forge_workspace_bindings
              WHERE lower(host) = lower(?1)
@@ -322,7 +323,7 @@ impl ForgeRepository {
     ) -> VibexResult<()> {
         let now = unix_timestamp_ms();
         let expires = now.saturating_add(ttl_ms.max(0));
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_snapshot_cache (
                 repo_key, entity_kind, entity_key, payload_json, fetched_at_ms, expires_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -352,7 +353,7 @@ impl ForgeRepository {
         entity_kind: &str,
         entity_key: &str,
     ) -> VibexResult<Option<ForgeCachedSnapshot>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT payload_json, fetched_at_ms, expires_at_ms
              FROM forge_snapshot_cache
              WHERE repo_key = ?1 AND entity_kind = ?2 AND entity_key = ?3",
@@ -393,7 +394,7 @@ impl ForgeRepository {
 
         // Never resurrect a previously dismissed `suggested` link via automated scanning;
         // explicit `strong` links promote and clear dismissal.
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_session_links (
                 id, session_id, repo_key, entity_kind, entity_number, strength, source, dismissed_at_ms, created_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)
@@ -426,7 +427,7 @@ impl ForgeRepository {
             "failed to upsert forge session link",
         ))?;
 
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, session_id, repo_key, entity_kind, entity_number, strength, source, dismissed_at_ms, created_at_ms
              FROM forge_session_links
              WHERE session_id = ?1 AND repo_key = ?2 AND entity_kind = ?3 AND entity_number = ?4",
@@ -441,7 +442,7 @@ impl ForgeRepository {
 
     pub fn dismiss_session_link(conn: &Connection, link_id: &str) -> VibexResult<bool> {
         let updated = conn
-            .execute(
+            .execute_cached(
                 "UPDATE forge_session_links SET dismissed_at_ms = ?2 WHERE id = ?1",
                 params![link_id, unix_timestamp_ms()],
             )
@@ -531,7 +532,7 @@ impl ForgeRepository {
         pr_number: u64,
         worktree_path: &str,
     ) -> VibexResult<MergeCleanupOffer> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT OR IGNORE INTO forge_pr_cleanup_offers (
                 repo_key, pr_number, worktree_path, status, decided_at_ms, decided_by_client
             ) VALUES (?1, ?2, ?3, 'pending', NULL, NULL)",
@@ -556,7 +557,7 @@ impl ForgeRepository {
         pr_number: u64,
         worktree_path: &str,
     ) -> VibexResult<Option<MergeCleanupOffer>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT repo_key, pr_number, worktree_path, status, decided_at_ms, decided_by_client
              FROM forge_pr_cleanup_offers
              WHERE repo_key = ?1 AND pr_number = ?2 AND worktree_path = ?3",
@@ -580,7 +581,7 @@ impl ForgeRepository {
     ) -> VibexResult<MergeCleanupOffer> {
         let now = unix_timestamp_ms();
         let status_str = enum_to_db(&status)?;
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_pr_cleanup_offers (
                 repo_key, pr_number, worktree_path, status, decided_at_ms, decided_by_client
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -659,7 +660,7 @@ impl ForgeRepository {
             body: body.to_string(),
             created_at_ms: now,
         };
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_review_drafts (
                 id, repo_key, pr_number, head_sha, file_path, line_number, side, body, created_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -716,7 +717,7 @@ impl ForgeRepository {
 
     pub fn delete_review_draft(conn: &Connection, draft_id: &str) -> VibexResult<bool> {
         let deleted = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM forge_review_drafts WHERE id = ?1",
                 params![draft_id],
             )
@@ -732,7 +733,7 @@ impl ForgeRepository {
         repo_key: &str,
         pr_number: u64,
     ) -> VibexResult<usize> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM forge_review_drafts WHERE repo_key = ?1 AND pr_number = ?2",
             params![repo_key, pr_number as i64],
         )
@@ -750,7 +751,7 @@ impl ForgeRepository {
         file_path: &str,
         viewed: bool,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_viewed_files (
                 repo_key, pr_number, head_sha, file_path, viewed, updated_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -828,7 +829,7 @@ impl ForgeRepository {
             ))?;
 
         let existing = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT idempotency_key, action_kind, repo_key, entity_number, expected_head_sha,
                         op_marker, state, remote_ref_json, last_error, created_at_ms, updated_at_ms
                  FROM forge_action_ledger WHERE idempotency_key = ?1",
@@ -850,7 +851,7 @@ impl ForgeRepository {
                 }
                 ForgeActionState::Unknown => ForgeActionClaimOutcome::NeedsReconcile(entry),
                 ForgeActionState::NotExecuted => {
-                    tx.execute(
+                    tx.execute_cached(
                         "UPDATE forge_action_ledger
                          SET state = 'prepared', last_error = NULL, updated_at_ms = ?2
                          WHERE idempotency_key = ?1",
@@ -888,7 +889,7 @@ impl ForgeRepository {
             updated_at_ms: now,
         };
 
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO forge_action_ledger (
                 idempotency_key, action_kind, repo_key, entity_number, expected_head_sha,
                 op_marker, state, remote_ref_json, last_error, created_at_ms, updated_at_ms
@@ -917,7 +918,7 @@ impl ForgeRepository {
     }
 
     pub fn mark_action_attempted(conn: &Connection, idempotency_key: &str) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE forge_action_ledger SET state = 'attempted', updated_at_ms = ?2 WHERE idempotency_key = ?1",
             params![idempotency_key, unix_timestamp_ms()],
         )
@@ -934,7 +935,7 @@ impl ForgeRepository {
         entity_number: Option<u64>,
         remote_ref_json: Option<&str>,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE forge_action_ledger
              SET state = 'committed',
                  entity_number = COALESCE(?2, entity_number),
@@ -961,7 +962,7 @@ impl ForgeRepository {
         idempotency_key: &str,
         error: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE forge_action_ledger
              SET state = 'not_executed', last_error = ?2, updated_at_ms = ?3
              WHERE idempotency_key = ?1",
@@ -979,7 +980,7 @@ impl ForgeRepository {
         idempotency_key: &str,
         error: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE forge_action_ledger
              SET state = 'unknown', last_error = ?2, updated_at_ms = ?3
              WHERE idempotency_key = ?1",
@@ -1074,7 +1075,7 @@ impl ForgeRepository {
 
         for session_id in &linked_sessions {
             let (i, o, c, t): (i64, i64, i64, i64) = conn
-                .query_row(
+                .query_row_cached(
                     "SELECT
                         COALESCE(SUM(input_delta), 0),
                         COALESCE(SUM(output_delta), 0),

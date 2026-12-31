@@ -6,6 +6,7 @@
 //! delegated worker ledger entries (`bot_remote_delegations`), and mirrored
 //! remote approval requests for Approval Bubbling (`bot_remote_approvals`).
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use vibex_core::{
     BotId, BotItemId, BotPeerInboundCollaborationRecord, BotPeerLinkOverride, BotPeerLinkPreset,
@@ -18,7 +19,7 @@ use vibex_core::{
     VibexSessionId, WorkspaceId, normalize_peer_instance_id, unix_timestamp_ms,
 };
 
-use crate::{migration_applied, parse_id_sql, parse_optional_id_sql, storage_err};
+use crate::{AppliedMigrations, parse_id_sql, parse_optional_id_sql, storage_err};
 
 const PEER_ORCHESTRATION_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS peer_instances (
@@ -167,11 +168,11 @@ fn ensure_bot_remote_delegations_collaboration_columns(conn: &Connection) -> Vib
 
 pub(crate) fn apply_bot_cross_instance_orchestration(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 106;
     const NAME: &str = "bot_cross_instance_orchestration";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         // Idempotent column backfill for databases migrated before P2 handoff
         // trace columns were added.
         ensure_bot_remote_delegations_collaboration_columns(conn)?;
@@ -205,7 +206,7 @@ pub(crate) fn apply_bot_cross_instance_orchestration(
         "failed to commit bot cross-instance orchestration migration",
     ))?;
 
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -336,11 +337,11 @@ fn ensure_peer_link_collaboration_columns(conn: &Connection) -> VibexResult<()> 
 
 pub(crate) fn apply_bot_peer_link_collaboration(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 111;
     const NAME: &str = "bot_peer_link_collaboration";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         ensure_peer_link_collaboration_columns(conn)?;
         return Ok(());
     }
@@ -371,7 +372,7 @@ pub(crate) fn apply_bot_peer_link_collaboration(
         "failed to commit bot peer link collaboration migration",
     ))?;
 
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -397,11 +398,11 @@ CREATE INDEX IF NOT EXISTS idx_bot_peer_direct_messages_thread
 
 pub(crate) fn apply_bot_peer_direct_messages(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 114;
     const NAME: &str = "bot_peer_direct_messages";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         conn.execute_batch(PEER_DIRECT_CHAT_SCHEMA_SQL)
             .map_err(storage_err(
                 "migration_apply_failed",
@@ -431,7 +432,7 @@ pub(crate) fn apply_bot_peer_direct_messages(
         "migration_commit_failed",
         "failed to commit bot peer direct messages migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -474,7 +475,7 @@ impl PeerInstanceRepository {
         })?;
         let now = unix_timestamp_ms();
         let existing_created: Option<i64> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT created_at_ms FROM peer_instances WHERE instance_id = ?1",
                 params![instance_id],
                 |row| row.get(0),
@@ -486,7 +487,7 @@ impl PeerInstanceRepository {
             ))?;
         let created_at_ms = existing_created.unwrap_or(now);
 
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO peer_instances (
                 instance_id, server_id, display_name, transport_kind,
                 endpoint_json, credential_ref, trust_tier,
@@ -537,7 +538,7 @@ impl PeerInstanceRepository {
     }
 
     pub fn get(conn: &Connection, instance_id: &str) -> VibexResult<Option<PeerInstanceRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT instance_id, server_id, display_name, transport_kind,
                     endpoint_json, credential_ref, trust_tier, enabled,
                     created_at_ms, updated_at_ms,
@@ -612,7 +613,7 @@ impl PeerInstanceRepository {
             return Ok(false);
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE peer_instances SET display_name = ?2, updated_at_ms = ?3 WHERE instance_id = ?1",
                 params![existing.instance_id, trimmed, now_ms],
             )
@@ -625,7 +626,7 @@ impl PeerInstanceRepository {
 
     pub fn remove(conn: &Connection, instance_id: &str) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM peer_instances WHERE instance_id = ?1",
                 params![instance_id],
             )
@@ -690,7 +691,7 @@ impl BotRemoteGrantRepository {
             .map(ToString::to_string);
         let now = unix_timestamp_ms();
         let existing_id: Option<String> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT id FROM bot_remote_grants
                  WHERE bot_id = ?1 AND instance_id = ?2 AND grant_kind = ?3
                    AND COALESCE(target_id, '') = COALESCE(?4, '')",
@@ -709,7 +710,7 @@ impl BotRemoteGrantRepository {
             ))?;
 
         let id = if let Some(existing_id) = existing_id {
-            conn.execute(
+            conn.execute_cached(
                 "UPDATE bot_remote_grants SET allow_code_mutation = ?1 WHERE id = ?2",
                 params![
                     if request.allow_code_mutation {
@@ -727,7 +728,7 @@ impl BotRemoteGrantRepository {
             existing_id
         } else {
             let new_id = format!("brg_{}", uuid::Uuid::new_v4().simple());
-            conn.execute(
+            conn.execute_cached(
                 "INSERT INTO bot_remote_grants (
                     id, bot_id, instance_id, grant_kind, target_id,
                     allow_code_mutation, created_at_ms
@@ -762,7 +763,7 @@ impl BotRemoteGrantRepository {
     }
 
     pub fn get(conn: &Connection, id: &str) -> VibexResult<Option<BotRemoteGrant>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, bot_id, instance_id, grant_kind, target_id,
                     allow_code_mutation, created_at_ms
              FROM bot_remote_grants WHERE id = ?1",
@@ -807,7 +808,7 @@ impl BotRemoteGrantRepository {
 
     pub fn remove(conn: &Connection, grant_id: &str) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM bot_remote_grants WHERE id = ?1",
                 params![grant_id],
             )
@@ -939,7 +940,7 @@ impl BotRemoteDelegationRepository {
             return Ok((existing, false));
         }
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO bot_remote_delegations (
                 id, bot_id, parent_session_id, item_id, instance_id, instance_label,
                 remote_workspace_id, remote_session_id, remote_last_sequence,
@@ -988,7 +989,7 @@ impl BotRemoteDelegationRepository {
         let default_expires_at_ms = now.saturating_add(24 * 60 * 60 * 1000);
         let placeholder_workspace_id =
             WorkspaceId::parse("workspace_peer_collab").unwrap_or_else(|_| WorkspaceId::new());
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO bot_remote_delegations (
                 id, bot_id, parent_session_id, item_id, instance_id, instance_label,
                 remote_workspace_id, remote_session_id, remote_last_sequence,
@@ -1035,7 +1036,7 @@ impl BotRemoteDelegationRepository {
         let sql = format!(
             "SELECT {REMOTE_DELEGATION_SELECT_COLS} FROM bot_remote_delegations WHERE id = ?1"
         );
-        conn.query_row(&sql, params![id], bot_remote_delegation_from_row)
+        conn.query_row_cached_fixed_sql(&sql, params![id], bot_remote_delegation_from_row)
             .optional()
             .map_err(storage_err(
                 "bot_remote_delegation_get_failed",
@@ -1050,7 +1051,7 @@ impl BotRemoteDelegationRepository {
         let sql = format!(
             "SELECT {REMOTE_DELEGATION_SELECT_COLS} FROM bot_remote_delegations WHERE idempotency_key = ?1"
         );
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &sql,
             params![idempotency_key],
             bot_remote_delegation_from_row,
@@ -1071,7 +1072,7 @@ impl BotRemoteDelegationRepository {
              WHERE trace_id = ?1
              ORDER BY updated_at_ms DESC LIMIT 1"
         );
-        conn.query_row(&sql, params![trace_id], bot_remote_delegation_from_row)
+        conn.query_row_cached_fixed_sql(&sql, params![trace_id], bot_remote_delegation_from_row)
             .optional()
             .map_err(storage_err(
                 "bot_remote_delegation_get_failed",
@@ -1089,7 +1090,7 @@ impl BotRemoteDelegationRepository {
              WHERE instance_id = ?1 AND remote_session_id = ?2
              ORDER BY updated_at_ms DESC LIMIT 1"
         );
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &sql,
             params![instance_id, remote_session_id.as_str()],
             bot_remote_delegation_from_row,
@@ -1197,7 +1198,7 @@ impl BotRemoteDelegationRepository {
         status: BotRemoteDelegationStatus,
     ) -> VibexResult<BotRemoteDelegationRecord> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "UPDATE bot_remote_delegations
              SET remote_session_id = ?1, status = ?2, last_synced_at_ms = ?3, updated_at_ms = ?3
              WHERE id = ?4",
@@ -1224,7 +1225,7 @@ impl BotRemoteDelegationRepository {
         last_error: Option<&str>,
     ) -> VibexResult<BotRemoteDelegationRecord> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "UPDATE bot_remote_delegations
              SET status = ?1,
                  remote_last_sequence = COALESCE(?2, remote_last_sequence),
@@ -1267,7 +1268,7 @@ impl BotRemoteDelegationRepository {
         last_error: Option<&str>,
     ) -> VibexResult<BotRemoteDelegationRecord> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "UPDATE bot_remote_delegations
              SET status = ?1,
                  collab_phase = COALESCE(?2, collab_phase),
@@ -1317,7 +1318,7 @@ impl BotRemoteDelegationRepository {
                     format!("failed to serialize delegation turns: {err}"),
                 )
             })?;
-        conn.execute(
+        conn.execute_cached(
             "UPDATE bot_remote_delegations
              SET max_rounds = ?1,
                  turns_json = COALESCE(?2, turns_json),
@@ -1370,7 +1371,7 @@ impl BotRemoteDelegationRepository {
                     format!("failed to serialize delegation consensus: {err}"),
                 )
             })?;
-        conn.execute(
+        conn.execute_cached(
             "UPDATE bot_remote_delegations
              SET status = ?1,
                  collab_phase = COALESCE(?2, collab_phase),
@@ -1422,7 +1423,7 @@ impl BotRemoteDelegationRepository {
     ) -> VibexResult<Option<BotRemoteDelegationRecord>> {
         let now = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE bot_remote_delegations
                  SET status = ?1,
                      collab_phase = ?2,
@@ -1505,7 +1506,7 @@ impl BotRemoteDelegationRepository {
     ) -> VibexResult<usize> {
         let now = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE bot_remote_delegations
                  SET status = ?1, updated_at_ms = ?2
                  WHERE instance_id = ?3
@@ -1552,7 +1553,7 @@ impl BotRemoteDelegationRepository {
         let mut canceled = Vec::new();
         for id in ids {
             let changed = conn
-                .execute(
+                .execute_cached(
                     "UPDATE bot_remote_delegations
                      SET status = ?2,
                          collab_phase = CASE
@@ -1663,7 +1664,7 @@ impl BotRemoteApprovalRepository {
         let now = unix_timestamp_ms();
         let payload_str = serde_json::to_string(input.payload_json).unwrap_or_else(|_| "{}".into());
         let existing_id: Option<String> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT local_approval_id FROM bot_remote_approvals
                  WHERE instance_id = ?1 AND remote_request_id = ?2",
                 params![input.instance_id, input.remote_request_id],
@@ -1676,7 +1677,7 @@ impl BotRemoteApprovalRepository {
             ))?;
 
         let local_approval_id = if let Some(existing_id) = existing_id {
-            conn.execute(
+            conn.execute_cached(
                 "UPDATE bot_remote_approvals
                  SET payload_json = ?1, status = ?2, updated_at_ms = ?3
                  WHERE local_approval_id = ?4",
@@ -1694,7 +1695,7 @@ impl BotRemoteApprovalRepository {
             existing_id
         } else {
             let new_id = format!("brap_{}", uuid::Uuid::new_v4().simple());
-            conn.execute(
+            conn.execute_cached(
                 "INSERT INTO bot_remote_approvals (
                     local_approval_id, delegation_id, bot_id, instance_id,
                     remote_session_id, remote_request_id, approval_kind,
@@ -1732,7 +1733,7 @@ impl BotRemoteApprovalRepository {
         conn: &Connection,
         local_approval_id: &str,
     ) -> VibexResult<Option<BotRemoteApprovalRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT local_approval_id, delegation_id, bot_id, instance_id,
                     remote_session_id, remote_request_id, approval_kind,
                     payload_json, status, created_at_ms, updated_at_ms
@@ -1815,7 +1816,7 @@ impl BotRemoteApprovalRepository {
     ) -> VibexResult<bool> {
         let now = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE bot_remote_approvals
                  SET status = ?1, updated_at_ms = ?2
                  WHERE local_approval_id = ?3",
@@ -1836,7 +1837,7 @@ impl BotRemoteApprovalRepository {
     ) -> VibexResult<bool> {
         let now = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE bot_remote_approvals
                  SET status = ?1, updated_at_ms = ?2
                  WHERE instance_id = ?3 AND remote_request_id = ?4 AND status = 'pending'",
@@ -1855,7 +1856,7 @@ impl BotRemoteApprovalRepository {
     ) -> VibexResult<usize> {
         let now = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE bot_remote_approvals
                  SET status = ?1, updated_at_ms = ?2
                  WHERE instance_id = ?3 AND status = 'pending'",
@@ -1913,7 +1914,7 @@ impl BotPeerLinkOverrideRepository {
             })?;
         let now = unix_timestamp_ms();
         let existing_id: Option<String> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT id FROM bot_peer_link_overrides WHERE bot_id = ?1 AND instance_id = ?2",
                 params![request.bot_id.as_str(), instance_id],
                 |row| row.get(0),
@@ -1952,7 +1953,7 @@ impl BotPeerLinkOverrideRepository {
                     format!("failed to encode allowed_memory_topics: {err}"),
                 )
             })?;
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO bot_peer_link_overrides (
                 id, bot_id, instance_id, preset,
                 allowed_project_ids_json, allowed_memory_topics_json, updated_at_ms
@@ -1989,7 +1990,7 @@ impl BotPeerLinkOverrideRepository {
         bot_id: &BotId,
         instance_id: &str,
     ) -> VibexResult<Option<BotPeerLinkOverride>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, bot_id, instance_id, preset,
                     allowed_project_ids_json, allowed_memory_topics_json, updated_at_ms
              FROM bot_peer_link_overrides
@@ -2038,7 +2039,7 @@ impl BotPeerLinkOverrideRepository {
 
     pub fn remove(conn: &Connection, bot_id: &BotId, instance_id: &str) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM bot_peer_link_overrides WHERE bot_id = ?1 AND instance_id = ?2",
                 params![bot_id.as_str(), instance_id],
             )
@@ -2123,7 +2124,7 @@ impl BotPeerInboundCollaborationRepository {
             return Ok((existing, false));
         }
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO bot_peer_inbound_collaborations (
                 id, origin_instance_id, origin_bot_id, origin_bot_name, target_bot_id,
                 peer_consult_session_id, linked_item_id, trace_id, idempotency_key,
@@ -2180,7 +2181,7 @@ impl BotPeerInboundCollaborationRepository {
              FROM bot_peer_inbound_collaborations
              WHERE id = ?1"
         );
-        conn.query_row(&sql, params![id], peer_inbound_collab_from_row)
+        conn.query_row_cached_fixed_sql(&sql, params![id], peer_inbound_collab_from_row)
             .optional()
             .map_err(storage_err(
                 "peer_inbound_collab_get_failed",
@@ -2198,7 +2199,7 @@ impl BotPeerInboundCollaborationRepository {
              FROM bot_peer_inbound_collaborations
              WHERE origin_instance_id = ?1 AND idempotency_key = ?2"
         );
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &sql,
             params![origin_instance_id, idempotency_key],
             peer_inbound_collab_from_row,
@@ -2221,7 +2222,7 @@ impl BotPeerInboundCollaborationRepository {
              WHERE origin_instance_id = ?1 AND trace_id = ?2
              ORDER BY updated_at_ms DESC LIMIT 1"
         );
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &sql,
             params![origin_instance_id, trace_id],
             peer_inbound_collab_from_row,
@@ -2283,7 +2284,7 @@ impl BotPeerInboundCollaborationRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<BotPeerInboundCollaborationRecord> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "UPDATE bot_peer_inbound_collaborations
              SET peer_consult_session_id = ?2, updated_at_ms = ?3
              WHERE id = ?1",
@@ -2333,7 +2334,7 @@ impl BotPeerInboundCollaborationRepository {
                     format!("failed to serialize collaboration consensus: {err}"),
                 )
             })?;
-        conn.execute(
+        conn.execute_cached(
             "UPDATE bot_peer_inbound_collaborations
              SET phase = ?2,
                  linked_item_id = COALESCE(?3, linked_item_id),
@@ -2385,7 +2386,7 @@ impl BotPeerInboundCollaborationRepository {
                AND phase NOT IN ('completed', 'declined', 'canceled', 'expired', 'failed')
              ORDER BY updated_at_ms DESC LIMIT 1"
         );
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &sql,
             params![session_id.as_str()],
             peer_inbound_collab_from_row,
@@ -2407,7 +2408,7 @@ impl BotPeerInboundCollaborationRepository {
              WHERE linked_item_id = ?1
              ORDER BY updated_at_ms DESC LIMIT 1"
         );
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &sql,
             params![item_id.as_str()],
             peer_inbound_collab_from_row,
@@ -2446,7 +2447,7 @@ impl BotPeerInboundCollaborationRepository {
         let mut expired = Vec::new();
         for id in ids {
             let changed = conn
-                .execute(
+                .execute_cached(
                     "UPDATE bot_peer_inbound_collaborations
                      SET phase = ?2, updated_at_ms = ?3
                      WHERE id = ?1
@@ -2497,7 +2498,7 @@ impl BotPeerInboundCollaborationRepository {
         let mut canceled = Vec::new();
         for id in ids {
             let changed = conn
-                .execute(
+                .execute_cached(
                     "UPDATE bot_peer_inbound_collaborations
                      SET phase = ?2,
                          final_reply = ?3,
@@ -2589,7 +2590,7 @@ impl BotRoomSharedItemRepository {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("brsi_{}", uuid::Uuid::new_v4().simple()));
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO bot_room_shared_items (
                 id, room_id, title, assignee_instance_id, assignee_bot_id,
                 assignee_label, status, linked_pr_url, created_at_ms, updated_at_ms
@@ -2627,7 +2628,7 @@ impl BotRoomSharedItemRepository {
     }
 
     pub fn get(conn: &Connection, id: &str) -> VibexResult<Option<BotRoomSharedItemRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, room_id, title, assignee_instance_id, assignee_bot_id,
                     assignee_label, status, linked_pr_url, created_at_ms, updated_at_ms
              FROM bot_room_shared_items WHERE id = ?1",
@@ -2675,7 +2676,7 @@ impl BotRoomSharedItemRepository {
 
     pub fn delete(conn: &Connection, id: &str) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM bot_room_shared_items WHERE id = ?1",
                 params![id],
             )
@@ -2723,7 +2724,7 @@ impl BotPeerDirectMessageRepository {
         phase: PeerCollaborationPhase,
     ) -> VibexResult<vibex_core::PeerDirectChatMessage> {
         let now_ms = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO bot_peer_direct_messages (
                 id, instance_id, remote_bot_id, remote_bot_name,
                 trace_id, idempotency_key, prompt_text, phase,
@@ -2758,7 +2759,7 @@ impl BotPeerDirectMessageRepository {
         conn: &Connection,
         id: &str,
     ) -> VibexResult<Option<vibex_core::PeerDirectChatMessage>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, instance_id, remote_bot_id, remote_bot_name,
                     trace_id, idempotency_key, prompt_text, phase,
                     reply_text, error_text, created_at_ms, updated_at_ms
@@ -2777,7 +2778,7 @@ impl BotPeerDirectMessageRepository {
         conn: &Connection,
         key: &str,
     ) -> VibexResult<Option<vibex_core::PeerDirectChatMessage>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, instance_id, remote_bot_id, remote_bot_name,
                     trace_id, idempotency_key, prompt_text, phase,
                     reply_text, error_text, created_at_ms, updated_at_ms
@@ -2796,7 +2797,7 @@ impl BotPeerDirectMessageRepository {
         conn: &Connection,
         trace_id: &str,
     ) -> VibexResult<Option<vibex_core::PeerDirectChatMessage>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, instance_id, remote_bot_id, remote_bot_name,
                     trace_id, idempotency_key, prompt_text, phase,
                     reply_text, error_text, created_at_ms, updated_at_ms
@@ -2921,7 +2922,7 @@ impl BotPeerDirectMessageRepository {
     ) -> VibexResult<Option<vibex_core::PeerDirectChatMessage>> {
         let now_ms = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE bot_peer_direct_messages
                  SET phase = ?2,
                      reply_text = COALESCE(?3, reply_text),
@@ -2945,7 +2946,7 @@ impl BotPeerDirectMessageRepository {
         instance_id: &str,
         remote_bot_id: &BotId,
     ) -> VibexResult<usize> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM bot_peer_direct_messages WHERE instance_id = ?1 AND remote_bot_id = ?2",
             params![instance_id, remote_bot_id.as_str()],
         )

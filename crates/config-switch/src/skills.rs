@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use vibex_core::{AgentId, WorkspaceId};
-use vibex_db::{WorkspaceRepository, apply_migrations, open_database};
+use vibex_db::WorkspaceRepository;
 
 use crate::ProviderConfigService;
 
@@ -84,8 +84,7 @@ impl ProviderConfigService {
         }
 
         if let Some(workspace_id) = &request.workspace_id {
-            let mut conn = open_database(self.database_path())?;
-            apply_migrations(&mut conn)?;
+            let conn = self.open_connection()?;
             let (_, workspace) =
                 WorkspaceRepository::get(&conn, workspace_id)?.ok_or_else(|| {
                     vibex_core::VibexError::validation(

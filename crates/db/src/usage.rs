@@ -1,3 +1,4 @@
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use vibex_core::{
     AgentAuthContextId, AgentId, AgentTurnUsageFact, AgentUsageCounterOrigin,
@@ -105,7 +106,7 @@ impl AgentUsageRepository {
             return Ok(inserted);
         }
         let changed = tx
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_turn_usage_facts
                 SET execution_status = ?2,
@@ -406,7 +407,7 @@ impl AgentUsageRepository {
         binding_id: &RuntimeBindingId,
     ) -> VibexResult<Option<AgentTurnUsageFact>> {
         let raw = conn
-            .query_row(
+            .query_row_cached_fixed_sql(
                 &format!(
                     "
                     SELECT {}
@@ -440,7 +441,7 @@ impl AgentUsageRepository {
     ) -> VibexResult<Vec<(AgentTurnUsageFact, Option<TimelineItemId>)>> {
         let limit = limit.clamp(1, MAX_AGENT_USAGE_QUERY_ROWS);
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "
                 SELECT {}, ms.user_message_timeline_item_id
                 FROM agent_turn_usage_facts f
@@ -496,7 +497,7 @@ impl AgentUsageRepository {
         }
         let limit = limit.min(MAX_AGENT_USAGE_QUERY_ROWS.saturating_add(1));
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "
                 SELECT {},
                        COALESCE(NULLIF(a.label_override, ''), f.agent_id),
@@ -569,7 +570,7 @@ impl AgentUsageRepository {
 
     pub fn count_facts(conn: &Connection) -> VibexResult<u64> {
         let count = conn
-            .query_row("SELECT COUNT(*) FROM agent_turn_usage_facts", [], |row| {
+            .query_row_cached("SELECT COUNT(*) FROM agent_turn_usage_facts", [], |row| {
                 row.get::<_, i64>(0)
             })
             .map_err(storage_err(
@@ -673,7 +674,7 @@ fn record_execution_on_conn(
         }
         return Ok(false);
     }
-    conn.execute(
+    conn.execute_cached(
         "
         INSERT INTO agent_turn_usage_facts (
             usage_execution_id, message_submission_id, session_id, project_id, workspace_id,
@@ -753,7 +754,7 @@ fn execution_precedes_fact(
 }
 
 fn fact_rowid(conn: &Connection, usage_execution_id: &UsageExecutionId) -> VibexResult<i64> {
-    conn.query_row(
+    conn.query_row_cached(
         "SELECT rowid FROM agent_turn_usage_facts WHERE usage_execution_id = ?1",
         params![usage_execution_id.as_str()],
         |row| row.get(0),
@@ -768,7 +769,7 @@ fn has_prior_execution_on_stream(
     conn: &Connection,
     execution: &AgentUsageExecution,
 ) -> VibexResult<bool> {
-    conn.query_row(
+    conn.query_row_cached(
         "
         SELECT EXISTS (
             SELECT 1
@@ -795,7 +796,7 @@ fn binding_claimed_zero_baseline(
     conn: &Connection,
     execution: &AgentUsageExecution,
 ) -> VibexResult<bool> {
-    conn.query_row(
+    conn.query_row_cached(
         "
             SELECT EXISTS (
                 SELECT 1
@@ -1043,7 +1044,7 @@ fn add_optional(existing: Option<u64>, increment: Option<u64>) -> VibexResult<Op
 }
 
 fn upsert_checkpoint(tx: &Transaction<'_>, checkpoint: &AgentUsageCheckpoint) -> VibexResult<()> {
-    tx.execute(
+    tx.execute_cached(
         "
         INSERT INTO agent_usage_checkpoints (
             usage_stream_id, session_id, binding_id, last_activation_generation, agent_id,
@@ -1127,7 +1128,7 @@ fn get_checkpoint(
     usage_stream_id: &str,
 ) -> VibexResult<Option<AgentUsageCheckpoint>> {
     let raw = conn
-        .query_row(
+        .query_row_cached(
             "
             SELECT usage_stream_id, session_id, binding_id, last_activation_generation,
                    agent_id, provider_profile_id, auth_source_kind, auth_source_id,
@@ -1208,7 +1209,7 @@ fn get_checkpoint(
 }
 
 fn update_fact(conn: &Connection, fact: &AgentTurnUsageFact) -> VibexResult<()> {
-    conn.execute(
+    conn.execute_cached(
         "
         UPDATE agent_turn_usage_facts SET
             reset_epoch = ?2,
@@ -1279,7 +1280,7 @@ fn get_fact(
     usage_execution_id: &UsageExecutionId,
 ) -> VibexResult<Option<AgentTurnUsageFact>> {
     let raw = conn
-        .query_row(
+        .query_row_cached_fixed_sql(
             &format!(
                 "SELECT {} FROM agent_turn_usage_facts f WHERE f.usage_execution_id = ?1",
                 fact_columns("f")

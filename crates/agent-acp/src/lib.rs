@@ -2403,7 +2403,7 @@ impl AgentProvider for AcpAgentProvider {
         ) else {
             return self.capabilities();
         };
-        let Ok(conn) = vibex_db::open_database(service.database_path()) else {
+        let Ok(conn) = service.database_pool().open() else {
             return self.capabilities();
         };
         match vibex_db::legacy_profile_for_route(&conn, agent_id, route_id) {

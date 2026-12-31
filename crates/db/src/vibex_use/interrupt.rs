@@ -11,7 +11,7 @@ impl VibexUseInterruptRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<DelegationExecution>> {
         let id: Option<String> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT execution.execution_id FROM vibex_use_executions execution
                  JOIN agent_message_submissions submission USING(submission_id)
                  JOIN agent_message_submission_payloads payload USING(submission_id)
@@ -42,7 +42,7 @@ impl VibexUseInterruptRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<DelegationExecution>> {
         let id: Option<String> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT execution.execution_id FROM vibex_use_executions execution
                  JOIN agent_message_submissions submission USING(submission_id)
                  JOIN agent_message_submission_payloads payload USING(submission_id)
@@ -68,7 +68,7 @@ impl VibexUseInterruptRepository {
     /// completed prompt look interruptible. Repeating an accepted stop retains
     /// its original timestamp.
     pub fn request(conn: &Connection, execution_id: &VibexExecutionId) -> VibexResult<bool> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE vibex_use_executions
              SET interrupt_requested_at_ms = COALESCE(interrupt_requested_at_ms, ?2),
                  updated_at_ms = CASE WHEN interrupt_requested_at_ms IS NULL
@@ -89,7 +89,7 @@ impl VibexUseInterruptRepository {
     }
 
     pub fn is_requested(conn: &Connection, execution_id: &VibexExecutionId) -> VibexResult<bool> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT EXISTS(SELECT 1 FROM vibex_use_executions
              WHERE execution_id = ?1 AND interrupt_requested_at_ms IS NOT NULL)",
             params![execution_id.as_str()],

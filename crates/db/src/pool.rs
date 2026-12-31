@@ -728,4 +728,136 @@ mod db_connection_pool {
         cleanup(replacement);
         cleanup(path);
     }
+
+    #[test]
+    fn batch_migrations_rewound_reapply_and_cached_timeline_upsert() {
+        use vibex_core::{
+            AgentId, AgentSession, AgentSessionSafety, AgentSessionState, ReasoningPayload,
+            SessionTransport, TimelinePayload, TimelineRedactionState, TimelineSource,
+            VibexSessionId, WorkspaceMode, unix_timestamp_ms,
+        };
+
+        let path = temp_db_path("pool_batch_migrations_and_cached_timeline");
+        let pool = DbConnectionPool::new(&path);
+
+        {
+            let mut conn = pool.open_migrated().expect("initial migration via pool");
+            // Second call on an already-migrated DB uses batch lookup and applies nothing.
+            let second_pass = crate::apply_migrations(&mut conn).expect("idempotent second pass");
+            assert!(
+                second_pass.is_empty(),
+                "expected no migrations on already-current DB, got {second_pass:?}"
+            );
+
+            // Rewind a recorded migration version and verify batch lookup detects and re-applies it.
+            conn.execute("DELETE FROM schema_migrations WHERE version = 110", [])
+                .expect("rewind version 110");
+            assert!(
+                !crate::migration_applied(&conn, 110).expect("check rewound version"),
+                "rewound version 110 must report unapplied"
+            );
+            let reapplied = crate::apply_migrations(&mut conn).expect("re-apply rewound migration");
+            assert_eq!(reapplied, vec!["110:timeline_item_details".to_string()]);
+            assert!(
+                crate::migration_applied(&conn, 110).expect("check re-applied version"),
+                "version 110 must be recorded after re-application"
+            );
+            let third_pass = crate::apply_migrations(&mut conn).expect("post-reapply pass");
+            assert!(third_pass.is_empty());
+
+            // Exercise the streaming timeline hot path (timeline_end_sequence,
+            // upsert_by_provider_correlation lookup + update, append_timeline_in_transaction)
+            // repeatedly on the same pooled connection with prepare_cached enabled.
+            let (project, workspace) = crate::WorkspaceRepository::ensure(
+                &conn,
+                "/tmp/vibex-perf-test",
+                WorkspaceMode::CurrentCheckout,
+            )
+            .expect("create workspace");
+            let now = unix_timestamp_ms();
+            let session = AgentSession {
+                id: VibexSessionId::new(),
+                title: "Streaming Perf Session".to_string(),
+                project_id: project.id,
+                workspace_id: workspace.id.clone(),
+                workspace_root: workspace.root_path.clone(),
+                workspace_mode: workspace.mode,
+                agent_id: AgentId::parse("claude").expect("agent id"),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                last_message_at_ms: now,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: SessionTransport::Acp,
+                terminal: None,
+            };
+            crate::SessionRepository::insert(&conn, &session).expect("create session");
+
+            let first = crate::TimelineRepository::upsert_by_provider_correlation(
+                &mut conn,
+                &session.id,
+                TimelineSource::Agent,
+                TimelinePayload::Reasoning(ReasoningPayload {
+                    text: "Step 1 ".to_string(),
+                    is_final: false,
+                }),
+                "thought-1",
+                0,
+                TimelineRedactionState::Redacted,
+                None,
+            )
+            .expect("insert initial reasoning chunk");
+            assert_eq!(first.sequence, 1);
+
+            let second = crate::TimelineRepository::upsert_by_provider_correlation(
+                &mut conn,
+                &session.id,
+                TimelineSource::Agent,
+                TimelinePayload::Reasoning(ReasoningPayload {
+                    text: "Step 2".to_string(),
+                    is_final: false,
+                }),
+                "thought-1",
+                0,
+                TimelineRedactionState::Redacted,
+                None,
+            )
+            .expect("fold second reasoning chunk via cached update");
+            assert_eq!(second.sequence, 1);
+            match &second.payload {
+                TimelinePayload::Reasoning(reasoning) => {
+                    assert_eq!(reasoning.text, "Step 1 Step 2");
+                    assert!(!reasoning.is_final);
+                }
+                other => panic!("expected Reasoning payload, got {other:?}"),
+            }
+
+            let closing = crate::TimelineRepository::upsert_by_provider_correlation(
+                &mut conn,
+                &session.id,
+                TimelineSource::Agent,
+                TimelinePayload::Reasoning(ReasoningPayload {
+                    text: "Done".to_string(),
+                    is_final: true,
+                }),
+                "thought-1",
+                0,
+                TimelineRedactionState::Redacted,
+                None,
+            )
+            .expect("append final reasoning chunk");
+            assert_eq!(closing.sequence, 2);
+
+            let end_seq = crate::TimelineRepository::timeline_end_sequence(&conn, &session.id)
+                .expect("read timeline end sequence");
+            assert_eq!(end_seq, 2);
+        }
+
+        // Warm re-checkout from the pool reads the committed timeline end sequence.
+        assert_eq!(pool.idle_count(), 1);
+        cleanup(path);
+    }
 }

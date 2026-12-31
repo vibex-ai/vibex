@@ -6,6 +6,7 @@
 //! number of changed rows; a zero-row update surfaces as a structured
 //! `cas_conflict` error instead of panicking or silently succeeding.
 
+use crate::CachedConnectionExt as _;
 use std::fmt;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -96,7 +97,7 @@ impl RuntimeBindingRepository {
     /// the caller; the same (session, agent, profile, compatibility identity)
     /// combination may own any number of binding rows.
     pub fn insert(conn: &Connection, binding: &RuntimeBinding) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO session_runtime_bindings (
                 binding_id, session_id, agent_id, transport_kind, adapter_id,
@@ -184,7 +185,7 @@ impl RuntimeBindingRepository {
             ));
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE session_runtime_bindings
                 SET usage_zero_baseline_state = 'claimed',
@@ -213,7 +214,7 @@ impl RuntimeBindingRepository {
         }
 
         let current = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT activation_generation, usage_zero_baseline_state,
                        usage_zero_baseline_execution_id,
@@ -258,7 +259,7 @@ impl RuntimeBindingRepository {
         binding_id: &RuntimeBindingId,
     ) -> VibexResult<Option<RuntimeBinding>> {
         let row = conn
-            .query_row(
+            .query_row_cached_fixed_sql(
                 &format!(
                     "SELECT {} FROM session_runtime_bindings WHERE binding_id = ?1",
                     Self::COLUMNS
@@ -311,7 +312,7 @@ impl RuntimeBindingRepository {
         state: BindingState,
     ) -> VibexResult<()> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE session_runtime_bindings
                  SET binding_state = ?2, updated_at_ms = ?3 WHERE binding_id = ?1",
                 params![
@@ -354,7 +355,7 @@ impl RuntimeBindingRepository {
         let next_json = json_to_db(next_state)?;
         if next_state == expected_state {
             let matches: Option<i64> = conn
-                .query_row(
+                .query_row_cached(
                     "SELECT 1 FROM session_runtime_bindings
                      WHERE binding_id = ?1
                        AND activation_generation = ?2
@@ -376,7 +377,7 @@ impl RuntimeBindingRepository {
             }
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE session_runtime_bindings
                  SET session_runtime_config_state_json = ?2, updated_at_ms = ?3
                  WHERE binding_id = ?1
@@ -399,7 +400,7 @@ impl RuntimeBindingRepository {
         }
 
         let exists: Option<i64> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT 1 FROM session_runtime_bindings WHERE binding_id = ?1",
                 params![binding_id.as_str()],
                 |row| row.get(0),
@@ -453,7 +454,7 @@ impl RuntimeBindingRepository {
         let next_json = next_key.map(json_to_db).transpose()?;
         if expected_json == next_json {
             let matches: Option<i64> = conn
-                .query_row(
+                .query_row_cached(
                     "SELECT 1 FROM session_runtime_bindings
                      WHERE binding_id = ?1 AND activation_generation = ?2
                        AND restore_compatibility_key_json IS ?3",
@@ -474,7 +475,7 @@ impl RuntimeBindingRepository {
             }
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE session_runtime_bindings
                  SET restore_compatibility_key_json = ?2, updated_at_ms = ?3
                  WHERE binding_id = ?1 AND activation_generation = ?4
@@ -495,7 +496,7 @@ impl RuntimeBindingRepository {
             return Ok(());
         }
         let exists: Option<i64> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT 1 FROM session_runtime_bindings WHERE binding_id = ?1",
                 params![binding_id.as_str()],
                 |row| row.get(0),
@@ -769,7 +770,7 @@ impl ContextBridgeRepository {
         }
 
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO runtime_context_bridges (
                 switch_id, session_id, target_binding_id, from_context_sequence,
                 from_summary_sequence, prepare_sequence, summary_sequence, bridge_version,
@@ -805,7 +806,7 @@ impl ContextBridgeRepository {
         conn: &Connection,
         switch_id: &RuntimeSwitchId,
     ) -> VibexResult<Option<ContextBridgeRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!(
                 "SELECT {} FROM runtime_context_bridges WHERE switch_id = ?1",
                 Self::COLUMNS
@@ -826,7 +827,7 @@ impl ContextBridgeRepository {
         conn: &Connection,
         binding_id: &RuntimeBindingId,
     ) -> VibexResult<Option<ContextBridgeRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!(
                 "SELECT {} FROM runtime_context_bridges
                  WHERE target_binding_id = ?1 AND applied_at_ms IS NULL",
@@ -865,7 +866,7 @@ impl ContextBridgeRepository {
                 "failed to start context bridge apply transaction",
             ))?;
         let current: Option<(Option<String>, i64)> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT current_binding_id, activation_generation
                  FROM agent_sessions WHERE session_id = ?1 AND deleted_at_ms IS NULL",
                 params![session_id.as_str()],
@@ -935,7 +936,7 @@ impl ContextBridgeRepository {
             return Ok(None);
         }
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE session_runtime_bindings
                  SET last_context_sequence = ?2,
                      last_summary_sequence = ?3,
@@ -992,7 +993,7 @@ impl ContextBridgeRepository {
             }
             let now = unix_timestamp_ms();
             let changed = tx
-                .execute(
+                .execute_cached(
                     "UPDATE runtime_context_bridges
                      SET applied_submission_id = ?2,
                          applied_context_sequence = ?3,
@@ -1408,7 +1409,7 @@ impl RuntimeSwitchRepository {
 
         // 2. Validate session preconditions.
         let session: Option<(i64, Option<String>, Option<String>)> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT revision, current_binding_id, pending_switch_id
                  FROM agent_sessions WHERE session_id = ?1 AND deleted_at_ms IS NULL",
                 params![request.session_id.as_str()],
@@ -1451,7 +1452,7 @@ impl RuntimeSwitchRepository {
 
         // 3. Persist the switch intent as Reserved.
         let now = unix_timestamp_ms();
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO runtime_switches (
                 switch_id, session_id, idempotency_key, source_revision,
@@ -1522,7 +1523,7 @@ impl RuntimeSwitchRepository {
 
         // 4. CAS-claim the pending switch slot.
         let claimed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions
                  SET pending_switch_id = ?2, updated_at_ms = ?3
                  WHERE session_id = ?1
@@ -1609,7 +1610,7 @@ impl RuntimeSwitchRepository {
         // dispatch was refused with
         // `message_submission_runtime_binding_mismatch`.
         let target_config_json: String = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT session_runtime_config_state_json
                  FROM session_runtime_bindings WHERE binding_id = ?1",
                 params![request.target_binding_id.as_str()],
@@ -1638,7 +1639,7 @@ impl RuntimeSwitchRepository {
         // configuration reads as one the apply path never confirmed, and
         // reconciliation deliberately ignores those.
         let next_generation: i64 = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT activation_generation + 1 FROM agent_sessions WHERE session_id = ?1",
                 params![request.session_id.as_str()],
                 |row| row.get(0),
@@ -1660,7 +1661,7 @@ impl RuntimeSwitchRepository {
         let settled_selection = json_to_db(&effective_selection)?;
 
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions
                  SET current_agent_id = ?2,
                      current_binding_id = ?3,
@@ -1699,7 +1700,7 @@ impl RuntimeSwitchRepository {
         if changed == 0 {
             // Distinguish a superseded desired selection from other conflicts.
             let selection_revision: Option<i64> = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT selection_revision FROM agent_sessions
                      WHERE session_id = ?1 AND deleted_at_ms IS NULL",
                     params![request.session_id.as_str()],
@@ -1712,7 +1713,7 @@ impl RuntimeSwitchRepository {
                 ))?;
             if selection_revision.is_some_and(|rev| rev != request.desired_selection_revision) {
                 // Durably record supersession and release the pending slot.
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE runtime_switches
                      SET status = ?2, updated_at_ms = ?3
                      WHERE switch_id = ?1",
@@ -1726,7 +1727,7 @@ impl RuntimeSwitchRepository {
                     "runtime_switch_supersede_failed",
                     "failed to mark runtime switch superseded",
                 ))?;
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE agent_sessions
                      SET pending_switch_id = NULL, updated_at_ms = ?3
                      WHERE session_id = ?1 AND pending_switch_id = ?2",
@@ -1761,7 +1762,7 @@ impl RuntimeSwitchRepository {
         }
 
         let next_generation: i64 = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT activation_generation FROM agent_sessions WHERE session_id = ?1",
                 params![request.session_id.as_str()],
                 |row| row.get(0),
@@ -1778,7 +1779,7 @@ impl RuntimeSwitchRepository {
         target_config.mark_generation_if_converged(next_generation);
 
         if let Some(source_binding_id) = &request.source_binding_id {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE session_runtime_bindings
                  SET binding_state = ?2, updated_at_ms = ?3 WHERE binding_id = ?1",
                 params![
@@ -1793,7 +1794,7 @@ impl RuntimeSwitchRepository {
             ))?;
         }
         let activated = tx
-            .execute(
+            .execute_cached(
                 "UPDATE session_runtime_bindings
              SET binding_state = ?2,
                  activation_generation = (
@@ -1820,7 +1821,7 @@ impl RuntimeSwitchRepository {
                 "runtime switch target binding was not found during commit",
             ));
         }
-        tx.execute(
+        tx.execute_cached(
             "UPDATE runtime_switches
              SET status = ?2, target_binding_id = ?3, committed_at_ms = ?4, updated_at_ms = ?4
              WHERE switch_id = ?1",
@@ -1895,7 +1896,7 @@ impl RuntimeSwitchRepository {
         switch_id: &RuntimeSwitchId,
     ) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions
                  SET pending_switch_id = NULL, updated_at_ms = ?3
                  WHERE session_id = ?1 AND pending_switch_id = ?2",
@@ -1912,7 +1913,7 @@ impl RuntimeSwitchRepository {
         conn: &Connection,
         switch_id: &RuntimeSwitchId,
     ) -> VibexResult<Option<RuntimeSwitchRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!(
                 "SELECT {} FROM runtime_switches WHERE switch_id = ?1",
                 Self::COLUMNS
@@ -1956,7 +1957,7 @@ impl RuntimeSwitchRepository {
         session_id: &VibexSessionId,
         idempotency_key: &str,
     ) -> VibexResult<Option<RuntimeSwitchRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!(
                 "SELECT {} FROM runtime_switches
                  WHERE session_id = ?1 AND idempotency_key = ?2",
@@ -2009,7 +2010,7 @@ impl RuntimeSwitchRepository {
             )
         };
         let raw = if let Some(statuses) = terminal_params {
-            conn.query_row(
+            conn.query_row_cached_fixed_sql(
                 &sql,
                 params![
                     session_id.as_str(),
@@ -2024,7 +2025,7 @@ impl RuntimeSwitchRepository {
             )
             .optional()
         } else {
-            conn.query_row(
+            conn.query_row_cached_fixed_sql(
                 &sql,
                 params![session_id.as_str(), selection_revision],
                 Self::read_record_row,
@@ -2066,7 +2067,7 @@ impl RuntimeSwitchRepository {
         }
 
         let session: Option<(i64, i64, Option<String>, Option<String>)> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT revision, selection_revision, current_binding_id, pending_switch_id
                  FROM agent_sessions WHERE session_id = ?1 AND deleted_at_ms IS NULL",
                 params![record.session_id.as_str()],
@@ -2087,7 +2088,7 @@ impl RuntimeSwitchRepository {
         let now = unix_timestamp_ms();
         if selection_revision != record.desired_selection_revision {
             let changed = tx
-                .execute(
+                .execute_cached(
                     "UPDATE runtime_switches SET status = ?2, updated_at_ms = ?3
                      WHERE switch_id = ?1 AND status = ?4",
                     params![
@@ -2143,7 +2144,7 @@ impl RuntimeSwitchRepository {
         }
 
         let claimed_session = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions SET pending_switch_id = ?2, updated_at_ms = ?3
                  WHERE session_id = ?1 AND revision = ?4 AND selection_revision = ?5
                    AND (current_binding_id IS ?6)
@@ -2163,7 +2164,7 @@ impl RuntimeSwitchRepository {
                 "failed to claim session pending slot for requested runtime switch",
             ))?;
         let claimed_switch = tx
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switches SET status = ?2, updated_at_ms = ?3
                  WHERE switch_id = ?1 AND status = ?4",
                 params![
@@ -2211,7 +2212,7 @@ impl RuntimeSwitchRepository {
         ))?;
         let now = unix_timestamp_ms();
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switches
                  SET status = ?2, updated_at_ms = ?3
                  WHERE switch_id = ?1 AND status = ?4",
@@ -2234,7 +2235,7 @@ impl RuntimeSwitchRepository {
         }
         if next == RuntimeSwitchStatus::Prepared {
             let session_id: String = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT session_id FROM runtime_switches WHERE switch_id = ?1",
                     params![switch_id.as_str()],
                     |row| row.get(0),
@@ -2288,7 +2289,7 @@ impl RuntimeSwitchRepository {
             return Ok(());
         };
         let session_id: Option<String> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT session_id FROM runtime_switches WHERE switch_id = ?1",
                 params![switch_id.as_str()],
                 |row| row.get(0),
@@ -2301,7 +2302,7 @@ impl RuntimeSwitchRepository {
         let Some(session_id) = session_id else {
             return Ok(());
         };
-        tx.execute(
+        tx.execute_cached(
             "UPDATE agent_sessions
              SET runtime_selection_status = ?2, runtime_selection_error_code = NULL,
                  updated_at_ms = ?3
@@ -2326,7 +2327,7 @@ impl RuntimeSwitchRepository {
         next: &RuntimeBindingId,
     ) -> VibexResult<()> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switches
                  SET target_binding_id = ?2, updated_at_ms = ?3
                  WHERE switch_id = ?1 AND status = ?4 AND target_binding_id IS ?5",
@@ -2403,7 +2404,7 @@ impl RuntimeSwitchRepository {
                 "failed to start runtime switch reconcile transaction",
             ))?;
         let row: Option<(String, String, Option<String>)> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT session_id, status, target_binding_id
                  FROM runtime_switches WHERE switch_id = ?1",
                 params![switch_id.as_str()],
@@ -2446,7 +2447,7 @@ impl RuntimeSwitchRepository {
             return Ok(false);
         };
         let current: Option<Option<String>> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT current_binding_id FROM agent_sessions
                  WHERE session_id = ?1 AND deleted_at_ms IS NULL",
                 params![&session_id],
@@ -2465,7 +2466,7 @@ impl RuntimeSwitchRepository {
         }
         let now = unix_timestamp_ms();
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switches
                  SET status = ?2, committed_at_ms = COALESCE(committed_at_ms, ?3),
                      updated_at_ms = ?3
@@ -2487,7 +2488,7 @@ impl RuntimeSwitchRepository {
                 "runtime switch is not in the expected status",
             ));
         }
-        tx.execute(
+        tx.execute_cached(
             "UPDATE agent_sessions
              SET pending_switch_id = NULL, updated_at_ms = ?3
              WHERE session_id = ?1 AND pending_switch_id = ?2",
@@ -2528,7 +2529,7 @@ impl RuntimeSwitchRepository {
                 "failed to start runtime switch reconcile transaction",
             ))?;
         let row: Option<(String, String, Option<String>)> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT session_id, status, source_binding_id
                  FROM runtime_switches WHERE switch_id = ?1",
                 params![switch_id.as_str()],
@@ -2550,7 +2551,7 @@ impl RuntimeSwitchRepository {
             return Ok(false);
         }
         let current: Option<Option<String>> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT current_binding_id FROM agent_sessions
                  WHERE session_id = ?1 AND deleted_at_ms IS NULL",
                 params![&session_id],
@@ -2570,7 +2571,7 @@ impl RuntimeSwitchRepository {
             return Ok(false);
         }
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switches
                  SET status = ?2, updated_at_ms = ?3
                  WHERE switch_id = ?1 AND status = ?4",
@@ -2616,7 +2617,7 @@ impl RuntimeSwitchRepository {
             ));
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switches
                  SET worker_lease_owner = ?2, worker_lease_deadline_ms = ?3,
                      updated_at_ms = ?4
@@ -2654,7 +2655,7 @@ impl RuntimeSwitchRepository {
         now_ms: i64,
     ) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switches
                  SET worker_lease_deadline_ms = ?3, updated_at_ms = ?4
                  WHERE switch_id = ?1 AND worker_lease_owner = ?2",
@@ -2679,7 +2680,7 @@ impl RuntimeSwitchRepository {
         switch_id: &RuntimeSwitchId,
         owner: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE runtime_switches
              SET worker_lease_owner = NULL, worker_lease_deadline_ms = NULL,
                  updated_at_ms = ?3
@@ -2850,7 +2851,7 @@ impl RuntimeSwitchRepository {
         switch_id: &RuntimeSwitchId,
     ) -> VibexResult<()> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switches
                  SET activation_completed_at_ms = COALESCE(activation_completed_at_ms, ?2)
                  WHERE switch_id = ?1 AND status = ?3",
@@ -2924,7 +2925,7 @@ impl RuntimeSwitchRepository {
         let expected_json = expected_result.map(json_to_db).transpose()?;
         let next_json = json_to_db(next_result)?;
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switches
                  SET restore_compatibility_result_json = ?2, updated_at_ms = ?3
                  WHERE switch_id = ?1 AND session_id = ?4 AND source_revision = ?5
@@ -2977,7 +2978,7 @@ impl RuntimeSwitchRepository {
                 "failed to start runtime switch finish transaction",
             ))?;
         let current_raw: Option<(String, String, i64)> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT status, session_id, desired_selection_revision
                  FROM runtime_switches WHERE switch_id = ?1",
                 params![switch_id.as_str()],
@@ -3010,7 +3011,7 @@ impl RuntimeSwitchRepository {
         let now = unix_timestamp_ms();
         if current != status {
             let changed = tx
-                .execute(
+                .execute_cached(
                     "UPDATE runtime_switches
                  SET status = ?2, error_code = COALESCE(?3, error_code),
                      error_detail_redacted = COALESCE(?4, error_detail_redacted),
@@ -3036,7 +3037,7 @@ impl RuntimeSwitchRepository {
                 ));
             }
         }
-        tx.execute(
+        tx.execute_cached(
             "UPDATE agent_sessions
              SET pending_switch_id = NULL, updated_at_ms = ?3
              WHERE session_id = ?1 AND pending_switch_id = ?2",
@@ -3048,7 +3049,7 @@ impl RuntimeSwitchRepository {
         ))?;
         match status {
             RuntimeSwitchStatus::Failed | RuntimeSwitchStatus::AmbiguousExternalEffect => {
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE agent_sessions
                      SET state = CASE
                              WHEN state = 'initializing' AND current_binding_id IS NULL THEN 'error'
@@ -3077,7 +3078,7 @@ impl RuntimeSwitchRepository {
                 ))?;
             }
             RuntimeSwitchStatus::Cancelled => {
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE agent_sessions
                      SET state = CASE
                              WHEN state = 'initializing' AND current_binding_id IS NULL THEN 'idle'
@@ -3284,7 +3285,7 @@ impl RuntimeSwitchEventRepository {
             ));
         }
         let visibility = kind.default_visibility();
-        conn.execute(
+        conn.execute_cached(
             "INSERT OR IGNORE INTO runtime_switch_events (
                 event_id, switch_id, session_id, event_kind, visibility,
                 status, error_code, created_at_ms
@@ -3343,7 +3344,7 @@ impl RuntimeSwitchEventRepository {
         conn: &Connection,
         switch_id: &RuntimeSwitchId,
     ) -> VibexResult<Option<RuntimeSwitchEventProjection>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT event_id, switch_id, session_id, event_kind, visibility,
                     status, error_code, created_at_ms
              FROM runtime_switch_events
@@ -3368,7 +3369,7 @@ impl RuntimeSwitchEventRepository {
         kind: RuntimeSwitchEventKind,
         status: RuntimeSwitchStatus,
     ) -> VibexResult<Option<RuntimeSwitchEventProjection>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT event_id, switch_id, session_id, event_kind, visibility,
                     status, error_code, created_at_ms
              FROM runtime_switch_events
@@ -3673,7 +3674,7 @@ impl SwitchOperationJournalRepository {
     ) -> VibexResult<()> {
         validate_operation_metadata(request)?;
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO runtime_switch_operations (
                 operation_id, switch_id, sequence, operation_kind,
@@ -3808,7 +3809,7 @@ impl SwitchOperationJournalRepository {
         operation_kind: &str,
     ) -> VibexResult<bool> {
         let found: Option<i64> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT 1 FROM runtime_switch_operations
                  WHERE switch_id = ?1 AND operation_kind = ?2 LIMIT 1",
                 params![switch_id.as_str(), operation_kind],
@@ -3829,7 +3830,7 @@ impl SwitchOperationJournalRepository {
         conn: &Connection,
         switch_id: &RuntimeSwitchId,
     ) -> VibexResult<Option<i64>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT MAX(sequence) FROM runtime_switch_operations WHERE switch_id = ?1",
             params![switch_id.as_str()],
             |row| row.get::<_, Option<i64>>(0),
@@ -3848,7 +3849,7 @@ impl SwitchOperationJournalRepository {
         error_detail_redacted: Option<&str>,
     ) -> VibexResult<()> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE runtime_switch_operations
                  SET status = ?2,
                      native_result_reference = COALESCE(?3, native_result_reference),
@@ -4040,7 +4041,7 @@ impl MessageSubmissionRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<bool> {
         let count: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM agent_message_submissions
                  WHERE session_id = ?1 AND status NOT IN (?2, ?3, ?4, ?5)",
                 params![
@@ -4274,7 +4275,7 @@ impl MessageSubmissionRepository {
         }
 
         let session = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT state, archived_at_ms, deleted_at_ms
                  FROM agent_sessions WHERE session_id = ?1",
                 params![request.session_id.as_str()],
@@ -4309,7 +4310,7 @@ impl MessageSubmissionRepository {
         }
 
         let non_terminal_count = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*) FROM agent_message_submissions
                  WHERE session_id = ?1 AND status NOT IN (?2, ?3, ?4, ?5)",
                 params![
@@ -4333,7 +4334,7 @@ impl MessageSubmissionRepository {
         }
 
         let actual_end_sequence = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT COALESCE(MAX(sequence), 0) FROM agent_timeline_items
                  WHERE session_id = ?1",
                 params![request.session_id.as_str()],
@@ -4350,7 +4351,7 @@ impl MessageSubmissionRepository {
             ));
         }
         let edit_kind = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT kind FROM agent_timeline_items
                  WHERE session_id = ?1 AND sequence = ?2",
                 params![request.session_id.as_str(), user_sequence],
@@ -4368,7 +4369,7 @@ impl MessageSubmissionRepository {
             ));
         }
         let latest_user_sequence = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT COALESCE(MAX(sequence), 0) FROM agent_timeline_items
                  WHERE session_id = ?1 AND kind = ?2",
                 params![
@@ -4389,7 +4390,7 @@ impl MessageSubmissionRepository {
         }
 
         let now = unix_timestamp_ms();
-        tx.execute(
+        tx.execute_cached(
             "UPDATE agent_message_submissions
              SET status = ?3,
                  error_code = 'message_submission_superseded_by_edit',
@@ -4413,7 +4414,7 @@ impl MessageSubmissionRepository {
             "message_edit_submission_supersede_failed",
             "failed to supersede replaced message submissions",
         ))?;
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM agent_timeline_items WHERE session_id = ?1 AND sequence >= ?2",
             params![request.session_id.as_str(), user_sequence],
         )
@@ -4421,7 +4422,7 @@ impl MessageSubmissionRepository {
             "message_edit_timeline_truncate_failed",
             "failed to replace Agent timeline tail",
         ))?;
-        tx.execute(
+        tx.execute_cached(
             "UPDATE agent_sessions SET updated_at_ms = ?2 WHERE session_id = ?1",
             params![request.session_id.as_str(), now],
         )
@@ -4475,7 +4476,7 @@ impl MessageSubmissionRepository {
         }
         crate::authorize_vibex_use_submission(conn, request, false)?;
         let submission_sequence = if prioritized {
-            conn.query_row(
+            conn.query_row_cached(
                 "SELECT CASE
                      WHEN EXISTS(
                          SELECT 1
@@ -4498,7 +4499,7 @@ impl MessageSubmissionRepository {
                 |row| row.get::<_, i64>(0),
             )
         } else {
-            conn.query_row(
+            conn.query_row_cached(
                 "SELECT COALESCE(MAX(submission_sequence), 0) + 1
                  FROM agent_message_submission_payloads
                  WHERE session_id = ?1",
@@ -4512,7 +4513,7 @@ impl MessageSubmissionRepository {
         ))?;
         let now = unix_timestamp_ms();
         let message_payload_reference = format!("message_payload_{}", submission_id.as_str());
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_message_submissions (
                 submission_id, session_id, message_idempotency_key,
@@ -4537,7 +4538,7 @@ impl MessageSubmissionRepository {
             "message_submission_insert_failed",
             "failed to insert message submission",
         ))?;
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO agent_message_submission_payloads (
                 payload_reference, submission_id, session_id, submission_sequence,
                 payload_json, created_at_ms, updated_at_ms
@@ -4609,7 +4610,7 @@ impl MessageSubmissionRepository {
         switch_id: &RuntimeSwitchId,
     ) -> VibexResult<()> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_message_submissions
                  SET required_switch_id = ?2, updated_at_ms = ?3
                  WHERE submission_id = ?1
@@ -4699,7 +4700,7 @@ impl MessageSubmissionRepository {
         request.reasoning_effort = normalized.reasoning_effort.clone();
         let now = unix_timestamp_ms();
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_message_submissions
                  SET desired_runtime_selection_json = ?2, updated_at_ms = ?3
                  WHERE submission_id = ?1 AND status = ?4",
@@ -4721,7 +4722,7 @@ impl MessageSubmissionRepository {
             ));
         }
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_message_submission_payloads
                  SET payload_json = ?2, updated_at_ms = ?3
                  WHERE submission_id = ?1",
@@ -4761,7 +4762,7 @@ impl MessageSubmissionRepository {
         })?;
         crate::authorize_vibex_use_submission(&tx, &payload.request, true)?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_message_submissions
                  SET status = ?2, dispatch_operation_id = ?1, updated_at_ms = ?3
                  WHERE submission_id = ?1 AND status = ?4",
@@ -4839,7 +4840,7 @@ impl MessageSubmissionRepository {
                 "failed to start message dispatch result transaction",
             ))?;
         let submission_session_id = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT session_id FROM agent_message_submissions WHERE submission_id = ?1",
                 params![submission_id.as_str()],
                 |row| row.get::<_, String>(0),
@@ -4856,7 +4857,7 @@ impl MessageSubmissionRepository {
                 )
             })?;
         let user_item = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT session_id, sequence, kind
                  FROM agent_timeline_items
                  WHERE timeline_item_id = ?1",
@@ -4891,7 +4892,7 @@ impl MessageSubmissionRepository {
             ));
         }
         let boundary_count = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*)
                  FROM agent_timeline_items
                  WHERE session_id = ?1 AND sequence IN (?2, ?3)",
@@ -4919,7 +4920,7 @@ impl MessageSubmissionRepository {
         }
         let now = unix_timestamp_ms();
         let payload_changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_message_submission_payloads
                  SET result_first_sequence = ?2,
                      result_last_sequence = ?3,
@@ -4939,7 +4940,7 @@ impl MessageSubmissionRepository {
                 "failed to persist message dispatch result range",
             ))?;
         let submission_changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_message_submissions
                  SET status = ?2,
                      user_message_timeline_item_id = ?3,
@@ -5018,7 +5019,7 @@ impl MessageSubmissionRepository {
                 "failed to record a failed dispatch",
             ))?;
         let valid: bool = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM agent_timeline_items u
              JOIN agent_message_submissions s ON s.session_id = u.session_id
              WHERE s.submission_id = ?1 AND u.timeline_item_id = ?2
@@ -5048,7 +5049,7 @@ impl MessageSubmissionRepository {
         }
         let now = unix_timestamp_ms();
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_message_submissions
              SET status = ?2, error_code = ?3, error_detail_redacted = ?4,
                  dispatched_at_ms = ?5, updated_at_ms = ?5, user_message_timeline_item_id = ?7
@@ -5067,7 +5068,7 @@ impl MessageSubmissionRepository {
                 "message_submission_update_failed",
                 "failed to persist terminal dispatch state",
             ))?;
-        let payload_changed = tx.execute(
+        let payload_changed = tx.execute_cached(
             "UPDATE agent_message_submission_payloads
              SET result_first_sequence = ?2, result_last_sequence = ?3, updated_at_ms = ?4
              WHERE submission_id = ?1 AND result_first_sequence IS NULL AND result_last_sequence IS NULL",
@@ -5101,7 +5102,7 @@ impl MessageSubmissionRepository {
     }
 
     pub fn cancel_for_switch(conn: &Connection, switch_id: &RuntimeSwitchId) -> VibexResult<usize> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE agent_message_submissions
              SET status = ?2,
                  error_code = ?3,
@@ -5129,7 +5130,7 @@ impl MessageSubmissionRepository {
         exclude_submission_id: Option<&MessageSubmissionId>,
     ) -> VibexResult<bool> {
         let count: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(1)
                  FROM agent_message_submissions
                  WHERE required_switch_id = ?1
@@ -5247,7 +5248,7 @@ impl MessageSubmissionRepository {
                 None,
             )?;
             let payload_changed = tx
-                .execute(
+                .execute_cached(
                     "UPDATE agent_message_submission_payloads
                  SET result_first_sequence = ?2,
                      result_last_sequence = ?2,
@@ -5268,7 +5269,7 @@ impl MessageSubmissionRepository {
                 ));
             }
             let submission_changed = tx
-                .execute(
+                .execute_cached(
                     "UPDATE agent_message_submissions
                  SET status = ?2,
                      error_code = ?3,
@@ -5299,7 +5300,7 @@ impl MessageSubmissionRepository {
             items.push(item);
         }
         if !items.is_empty() {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE agent_sessions SET updated_at_ms = ?2 WHERE session_id = ?1",
                 params![session_id.as_str(), now],
             )
@@ -5333,7 +5334,7 @@ impl MessageSubmissionRepository {
         let now = unix_timestamp_ms();
         let dispatched_at_ms = (to == MessageSubmissionStatus::Dispatched).then_some(now);
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_message_submissions
                  SET status = ?2,
                      dispatched_at_ms = COALESCE(?3, dispatched_at_ms),
@@ -5364,7 +5365,7 @@ impl MessageSubmissionRepository {
         conn: &Connection,
         submission_id: &MessageSubmissionId,
     ) -> VibexResult<Option<MessageSubmissionRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!(
                 "SELECT {} FROM agent_message_submissions s
                  JOIN agent_message_submission_payloads p
@@ -5404,7 +5405,7 @@ impl MessageSubmissionRepository {
         conn: &Connection,
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<MessageSubmissionRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!(
                 "SELECT {} FROM agent_message_submissions s
                  JOIN agent_message_submission_payloads p
@@ -5492,7 +5493,7 @@ impl MessageSubmissionRepository {
         session_id: &VibexSessionId,
         message_idempotency_key: &str,
     ) -> VibexResult<Option<MessageSubmissionRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!(
                 "SELECT {} FROM agent_message_submissions s
                  JOIN agent_message_submission_payloads p
@@ -5570,7 +5571,7 @@ impl MessageSubmissionRepository {
         conn: &Connection,
         submission_id: &MessageSubmissionId,
     ) -> VibexResult<Option<MessageSubmissionPayloadRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT submission_id, session_id, submission_sequence, payload_json,
                     result_first_sequence, result_last_sequence
              FROM agent_message_submission_payloads
@@ -5621,7 +5622,7 @@ impl MessageSubmissionRepository {
         }
         Self::validate_error_fields(error_code, error_detail_redacted)?;
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_message_submissions
                  SET status = ?2,
                      error_code = ?3,
@@ -5808,7 +5809,7 @@ impl AgentSessionRuntimeRepository {
         RuntimeBindingRepository::insert(&tx, binding)?;
         let now = unix_timestamp_ms();
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions
                  SET current_agent_id = ?2,
                      current_binding_id = ?3,
@@ -5892,7 +5893,7 @@ impl AgentSessionRuntimeRepository {
                 "failed to start activation generation transaction",
             ))?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions
                  SET activation_generation = activation_generation + 1,
                      updated_at_ms = ?4
@@ -5918,7 +5919,7 @@ impl AgentSessionRuntimeRepository {
             ));
         }
         let binding_changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE session_runtime_bindings
                  SET activation_generation = ?2, updated_at_ms = ?3
                  WHERE binding_id = ?1
@@ -5968,7 +5969,7 @@ impl AgentSessionRuntimeRepository {
             ));
         }
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions
                  SET runtime_selection_status = ?4,
                      runtime_selection_error_code = NULL,
@@ -6094,7 +6095,7 @@ impl AgentSessionRuntimeRepository {
 
         let now = unix_timestamp_ms();
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions
                  SET state = CASE WHEN state = 'idle' THEN 'initializing' ELSE state END,
                      desired_runtime_selection_json = ?2,
@@ -6131,7 +6132,7 @@ impl AgentSessionRuntimeRepository {
             ));
         }
 
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO runtime_switches (
                 switch_id, session_id, idempotency_key, source_revision,
                 source_binding_id, desired_selection_revision, target_binding_id,
@@ -6347,7 +6348,7 @@ impl AgentSessionRuntimeRepository {
             })?;
         let now = unix_timestamp_ms();
         let changed = tx
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions
                  SET desired_runtime_selection_json = ?2,
                      runtime_selection_status = ?3,
@@ -6377,7 +6378,7 @@ impl AgentSessionRuntimeRepository {
             ));
         }
 
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO runtime_switches (
                 switch_id, session_id, idempotency_key, source_revision,
                 source_binding_id, desired_selection_revision, target_binding_id,
@@ -6473,7 +6474,7 @@ impl AgentSessionRuntimeRepository {
         status: SessionRuntimeSelectionStatus,
     ) -> VibexResult<i64> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions
                  SET desired_runtime_selection_json = ?2,
                      runtime_selection_status = ?3,
@@ -6522,7 +6523,7 @@ impl AgentSessionRuntimeRepository {
             Option<String>,
             Option<String>,
         )> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT session_id, current_agent_id, current_binding_id, revision,
                         activation_generation, desired_runtime_selection_json,
                         effective_runtime_selection_json, runtime_selection_status,
@@ -6648,7 +6649,7 @@ impl AgentSessionRuntimeRepository {
             if settled_desired == desired && settled_effective == effective {
                 continue;
             }
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE agent_sessions
                  SET desired_runtime_selection_json = ?2,
                      effective_runtime_selection_json = ?3,
@@ -6757,7 +6758,7 @@ impl AgentSessionRuntimeRepository {
             bool,
             bool,
         )> = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT s.desired_runtime_selection_json, s.effective_runtime_selection_json,
                         s.runtime_selection_status, s.pending_switch_id,
                         s.activation_generation, b.session_runtime_config_state_json,
@@ -6854,7 +6855,7 @@ impl AgentSessionRuntimeRepository {
         }
         let now = unix_timestamp_ms();
         if next_config != config {
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE session_runtime_bindings
                  SET session_runtime_config_state_json = ?2, updated_at_ms = ?3
                  WHERE binding_id = ?1",
@@ -6867,7 +6868,7 @@ impl AgentSessionRuntimeRepository {
         }
         if next_selection != effective {
             let selection_json = json_to_db(&next_selection)?;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE agent_sessions
                  SET desired_runtime_selection_json = ?2,
                      effective_runtime_selection_json = ?2,

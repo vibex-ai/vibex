@@ -2483,7 +2483,7 @@ impl WorkspaceRepository {
         match Self::find_workspace(conn, &project.id, &root_path, &mode_text)? {
             Some(mut workspace) => {
                 if workspace.deleted_at_ms.is_some() {
-                    conn.execute(
+                    conn.execute_cached(
                         "
                         UPDATE workspaces
                         SET deleted_at_ms = NULL, updated_at_ms = ?2
@@ -2508,7 +2508,7 @@ impl WorkspaceRepository {
                     created_at_ms: now,
                     updated_at_ms: now,
                 };
-                conn.execute(
+                conn.execute_cached(
                     "
                     INSERT INTO workspaces
                         (workspace_id, project_id, root_path, mode, created_at_ms, updated_at_ms)
@@ -2589,7 +2589,7 @@ impl WorkspaceRepository {
         conn: &Connection,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<Option<(ProjectRecord, WorkspaceRecord)>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT
                 p.project_id, p.name, p.root_path, p.created_at_ms, p.updated_at_ms,
@@ -2644,7 +2644,7 @@ impl WorkspaceRepository {
             "failed to start workspace delete transaction",
         ))?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "
                 UPDATE workspaces
                 SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -2663,7 +2663,7 @@ impl WorkspaceRepository {
             ));
         }
         let removed = live_session_ids(&tx, "workspace_id", workspace_id.as_str())?;
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE agent_sessions
             SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -2686,7 +2686,7 @@ impl WorkspaceRepository {
         conn: &Connection,
         root_path: &str,
     ) -> VibexResult<Option<ProjectLookup>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT project_id, name, root_path, created_at_ms, updated_at_ms, deleted_at_ms
             FROM projects
@@ -2706,7 +2706,7 @@ impl WorkspaceRepository {
         conn: &Connection,
         project_id: &ProjectId,
     ) -> VibexResult<Option<ProjectRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT project_id, name, root_path, created_at_ms, updated_at_ms
             FROM projects
@@ -2728,7 +2728,7 @@ impl WorkspaceRepository {
         root_path: &str,
         mode: &str,
     ) -> VibexResult<Option<WorkspaceLookup>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT workspace_id, project_id, root_path, mode, created_at_ms, updated_at_ms,
                 deleted_at_ms
@@ -2750,7 +2750,7 @@ impl WorkspaceRepository {
         root_path: &str,
         mode: &str,
     ) -> VibexResult<Option<WorkspaceRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT
                 w.workspace_id, w.project_id, w.root_path, w.mode,
@@ -2815,7 +2815,7 @@ impl WorkspaceRepository {
             );
         };
 
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE projects
             SET name = ?2, updated_at_ms = ?3
@@ -2849,7 +2849,7 @@ impl WorkspaceRepository {
             "failed to start project delete transaction",
         ))?;
         let exists = tx
-            .query_row(
+            .query_row_cached(
                 "SELECT 1 FROM projects WHERE project_id = ?1",
                 params![project_id.as_str()],
                 |_row| Ok(()),
@@ -2867,7 +2867,7 @@ impl WorkspaceRepository {
             );
         }
 
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE projects
             SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -2879,7 +2879,7 @@ impl WorkspaceRepository {
             "project_delete_failed",
             "failed to delete project",
         ))?;
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE workspaces
             SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -2892,7 +2892,7 @@ impl WorkspaceRepository {
             "failed to delete project workspaces",
         ))?;
         let removed = live_session_ids(&tx, "project_id", project_id.as_str())?;
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE agent_sessions
             SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -2948,7 +2948,7 @@ fn live_session_ids(
 impl SessionRepository {
     pub fn lock_title(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<()> {
         let changed_rows = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_sessions
                 SET title_locked = 1, updated_at_ms = ?2
@@ -2971,7 +2971,7 @@ impl SessionRepository {
 
     pub fn unlock_title(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<()> {
         let changed_rows = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_sessions
                 SET title_locked = 0, updated_at_ms = ?2
@@ -2994,7 +2994,7 @@ impl SessionRepository {
 
     pub fn is_title_locked(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<bool> {
         let locked = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT title_locked
                 FROM agent_sessions
@@ -3012,7 +3012,7 @@ impl SessionRepository {
     }
 
     pub fn insert(conn: &Connection, session: &AgentSession) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_sessions (
                 session_id, title, project_id, workspace_id, workspace_root,
@@ -3061,7 +3061,7 @@ impl SessionRepository {
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<vibex_core::SessionToolSettings>> {
         let raw = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT tools_json FROM agent_sessions WHERE session_id = ?1",
                 params![session_id.as_str()],
                 |row| row.get::<_, String>(0),
@@ -3087,7 +3087,7 @@ impl SessionRepository {
         tools: &vibex_core::SessionToolSettings,
     ) -> VibexResult<()> {
         let updated = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_sessions SET tools_json = ?2, updated_at_ms = ?3 WHERE session_id = ?1",
                 params![
                     session_id.as_str(),
@@ -3112,7 +3112,7 @@ impl SessionRepository {
         conn: &Connection,
         session_id: &VibexSessionId,
     ) -> VibexResult<Option<AgentSession>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
                 SELECT session_id, title, project_id, workspace_id, workspace_root,
                     workspace_mode, state,
@@ -3155,7 +3155,7 @@ impl SessionRepository {
     }
 
     pub fn is_delegated_child(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<bool> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT EXISTS(
                 SELECT 1
@@ -3245,7 +3245,7 @@ impl SessionRepository {
         session_id: &VibexSessionId,
         state: AgentSessionState,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE agent_sessions
             SET state = ?2, updated_at_ms = ?3
@@ -3271,7 +3271,7 @@ impl SessionRepository {
         next_state: AgentSessionState,
     ) -> VibexResult<bool> {
         let changed_rows = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_sessions
                 SET state = ?3, updated_at_ms = ?4
@@ -3299,7 +3299,7 @@ impl SessionRepository {
         expected_state: AgentSessionState,
     ) -> VibexResult<()> {
         let changed_rows = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_sessions
                 SET state = ?3, updated_at_ms = ?4
@@ -3340,7 +3340,7 @@ impl SessionRepository {
             })?;
 
         let changed_rows = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_sessions
                 SET title = ?2, title_locked = 1, updated_at_ms = ?3
@@ -3377,7 +3377,7 @@ impl SessionRepository {
         let default_title = vibex_core::normalize_agent_session_title(default_title)
             .unwrap_or_else(|| default_title.trim().to_string());
         let changed_rows = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_sessions
                 SET title = ?2, updated_at_ms = ?3
@@ -3413,7 +3413,7 @@ impl SessionRepository {
             return Ok(None);
         };
         let changed_rows = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_sessions
                 SET title = ?2, updated_at_ms = ?3
@@ -3436,7 +3436,7 @@ impl SessionRepository {
 
     pub fn archive(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE agent_sessions
             SET state = ?2, archived_at_ms = COALESCE(archived_at_ms, ?3), updated_at_ms = ?3
@@ -3473,7 +3473,7 @@ impl SessionRepository {
         offset: usize,
     ) -> VibexResult<vibex_core::ArchivedSessionPage> {
         let total_count = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT COUNT(*)
                 FROM agent_sessions
@@ -3585,7 +3585,7 @@ impl SessionRepository {
     pub fn unarchive(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<AgentSession> {
         let now = unix_timestamp_ms();
         let changed_rows = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_sessions
                 SET state = ?2, archived_at_ms = NULL, updated_at_ms = ?3
@@ -3621,7 +3621,7 @@ impl SessionRepository {
     ) -> VibexResult<()> {
         let now = unix_timestamp_ms();
         let changed_rows = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_sessions
                 SET state = ?2, archived_at_ms = COALESCE(archived_at_ms, ?3), updated_at_ms = ?3
@@ -3657,7 +3657,7 @@ impl SessionRepository {
     }
 
     pub fn delete(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM agent_sessions WHERE session_id = ?1",
             params![session_id.as_str()],
         )
@@ -3688,7 +3688,7 @@ impl SessionSideChatRepository {
                 "a side chat session cannot belong to itself",
             ));
         }
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO session_side_chats (
                 side_chat_session_id, parent_session_id, created_at_ms
@@ -3711,7 +3711,7 @@ impl SessionSideChatRepository {
     }
 
     pub fn is_side_chat(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<bool> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT EXISTS(
                 SELECT 1
@@ -3733,7 +3733,7 @@ impl SessionSideChatRepository {
         side_chat_session_id: &VibexSessionId,
     ) -> VibexResult<Option<VibexSessionId>> {
         let raw = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT parent_session_id
                 FROM session_side_chats
@@ -3865,7 +3865,7 @@ impl SessionSideChatRepository {
     /// self-heal rows created later by older remote clients.
     pub fn reconcile_from_grants(conn: &Connection) -> VibexResult<usize> {
         let from_side_chat = conn
-            .execute(
+            .execute_cached(
                 "
                 INSERT OR IGNORE INTO session_side_chats (
                     side_chat_session_id, parent_session_id, created_at_ms
@@ -3884,7 +3884,7 @@ impl SessionSideChatRepository {
                 "failed to reconcile side-chat grants into session_side_chats",
             ))?;
         let from_legacy_referenced = conn
-            .execute(
+            .execute_cached(
                 "
                 INSERT OR IGNORE INTO session_side_chats (
                     side_chat_session_id, parent_session_id, created_at_ms
@@ -3987,7 +3987,7 @@ impl LocalHistoryImportRepository {
             ))?;
         let source = enum_to_db(&key.source)?;
         let reserved = tx
-            .execute(
+            .execute_cached(
                 "
                 INSERT OR IGNORE INTO local_history_imports (
                     source, external_id, session_id, imported_at_ms
@@ -4007,7 +4007,7 @@ impl LocalHistoryImportRepository {
 
         if reserved == 0 {
             let existing = tx
-                .query_row(
+                .query_row_cached(
                     "
                     SELECT imports.session_id, sessions.deleted_at_ms
                     FROM local_history_imports AS imports
@@ -4146,7 +4146,7 @@ impl AgentDelegationRepository {
             ));
         }
         let parent_task_id = crate::vibex_use_origin_task(&tx, &delegation.parent_session_id)?;
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO agent_delegations (
                 delegation_id, parent_session_id, parent_timeline_item_id,
@@ -4271,7 +4271,7 @@ impl AgentDelegationRepository {
         conn: &Connection,
         delegation_id: &AgentDelegationId,
     ) -> VibexResult<Option<AgentDelegation>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &agent_delegation_select_sql("WHERE delegation_id = ?1"),
             params![delegation_id.as_str()],
             map_agent_delegation,
@@ -4288,7 +4288,7 @@ impl AgentDelegationRepository {
         parent_session_id: &VibexSessionId,
         delegation_id: &AgentDelegationId,
     ) -> VibexResult<Option<AgentDelegation>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &agent_delegation_select_sql("WHERE parent_session_id = ?1 AND delegation_id = ?2"),
             params![parent_session_id.as_str(), delegation_id.as_str()],
             map_agent_delegation,
@@ -4305,7 +4305,7 @@ impl AgentDelegationRepository {
         parent_session_id: &VibexSessionId,
         idempotency_key: &str,
     ) -> VibexResult<Option<AgentDelegation>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &agent_delegation_select_sql("WHERE parent_session_id = ?1 AND idempotency_key = ?2"),
             params![parent_session_id.as_str(), idempotency_key],
             map_agent_delegation,
@@ -4429,7 +4429,7 @@ impl AgentDelegationRepository {
         let running = enum_to_db(&AgentDelegationStatus::Running)?;
         let needs_input = enum_to_db(&AgentDelegationStatus::NeedsInput)?;
         let count = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT COUNT(*) FROM agent_delegations
                 WHERE parent_session_id = ?1
@@ -4456,7 +4456,7 @@ impl AgentDelegationRepository {
         let mut depth = 0_u32;
         for _ in 0..32 {
             let parent = conn
-                .query_row(
+                .query_row_cached(
                     "
                     SELECT parent_session_id
                     FROM agent_delegations
@@ -4588,7 +4588,7 @@ impl AgentDelegationRepository {
     ) -> VibexResult<Option<AgentDelegation>> {
         let now = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_delegations
                 SET child_session_id = ?2,
@@ -4626,7 +4626,7 @@ impl AgentDelegationRepository {
         delegation_id: &AgentDelegationId,
         timeline_item_id: &TimelineItemId,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE agent_delegations
             SET parent_timeline_item_id = ?2, updated_at_ms = ?3
@@ -4654,7 +4654,7 @@ impl AgentDelegationRepository {
     ) -> VibexResult<Option<AgentDelegation>> {
         let now = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_delegations
                 SET status = ?2,
@@ -4718,7 +4718,7 @@ impl AgentDelegationRepository {
 
 impl AgentConfigRepository {
     pub fn upsert(conn: &Connection, config: &AgentConfig) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_configs (
                 agent_id, runtime_kind, source_kind, label_override,
@@ -4801,7 +4801,7 @@ impl AgentConfigRepository {
     }
 
     pub fn get(conn: &Connection, agent_id: &AgentId) -> VibexResult<Option<AgentConfig>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT agent_id, runtime_kind, source_kind, label_override,
                 description_override, enabled, order_index, command_json,
@@ -4824,7 +4824,7 @@ impl AgentConfigRepository {
 impl CustomAgentDefinitionRepository {
     pub fn upsert(conn: &Connection, definition: &AgentConfig) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO custom_agent_definitions (
                 agent_id, definition_json, created_at_ms, updated_at_ms, deleted_at_ms
@@ -4875,7 +4875,7 @@ impl CustomAgentDefinitionRepository {
     }
 
     pub fn get(conn: &Connection, agent_id: &AgentId) -> VibexResult<Option<AgentConfig>> {
-        let json = conn.query_row(
+        let json = conn.query_row_cached(
             "SELECT definition_json FROM custom_agent_definitions WHERE agent_id = ?1 AND deleted_at_ms IS NULL",
             params![agent_id.as_str()],
             |row| row.get::<_, String>(0),
@@ -4892,7 +4892,7 @@ impl CustomAgentDefinitionRepository {
     }
 
     pub fn delete(conn: &Connection, agent_id: &AgentId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE custom_agent_definitions SET deleted_at_ms = ?2, updated_at_ms = ?2 WHERE agent_id = ?1",
             params![agent_id.as_str(), unix_timestamp_ms()],
         ).map_err(storage_err("custom_agent_delete_failed", "failed to delete custom Agent definition"))?;
@@ -4902,7 +4902,7 @@ impl CustomAgentDefinitionRepository {
 
 impl AgentDiscoveryRepository {
     pub fn insert(conn: &Connection, record: &AgentDiscoveryRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_discovery_records (
                 discovery_record_id, agent_id, cwd_scope, install_status,
@@ -4952,7 +4952,7 @@ impl AgentDiscoveryRepository {
         agent_id: &AgentId,
         cwd_scope: &str,
     ) -> VibexResult<Option<AgentDiscoveryRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT discovery_record_id, agent_id, cwd_scope, install_status,
                 config_status, runtime_status, binary_path, version,
@@ -5030,7 +5030,7 @@ impl ProviderProfileRepository {
         ] {
             let profile = ProviderProfile::local_default(kind);
             let exists = conn
-                .query_row(
+                .query_row_cached(
                     "SELECT EXISTS(
                         SELECT 1 FROM provider_profiles WHERE provider_profile_id = ?1
                     )",
@@ -5044,7 +5044,7 @@ impl ProviderProfileRepository {
             if exists {
                 continue;
             }
-            conn.execute(
+            conn.execute_cached(
                 "
                 INSERT OR IGNORE INTO provider_profiles (
                     provider_profile_id, agent_id, provider_kind, display_name, status,
@@ -5067,7 +5067,7 @@ impl ProviderProfileRepository {
     }
 
     pub fn insert(conn: &Connection, profile: &ProviderProfile) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_profiles (
                 provider_profile_id, agent_id, provider_kind, display_name, status,
@@ -5208,7 +5208,7 @@ impl ProviderProfileRepository {
     ) -> VibexResult<Option<ProviderProfile>> {
         let enabled_status = enum_to_db(&ProviderProfileStatus::Enabled)?;
         let mut profile = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT provider_profile_id, agent_id, provider_kind, display_name, status,
                     account_alias, base_url, default_model, small_model,
@@ -5241,7 +5241,7 @@ impl ProviderProfileRepository {
         provider_profile_id: &ProviderProfileId,
     ) -> VibexResult<Option<ProviderProfile>> {
         let mut profile = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT provider_profile_id, agent_id, provider_kind, display_name, status,
                     account_alias, base_url, default_model, small_model,
@@ -5268,7 +5268,7 @@ impl ProviderProfileRepository {
     }
 
     pub fn update(conn: &Connection, profile: &ProviderProfile) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE provider_profiles
             SET agent_id = ?2,
@@ -5325,7 +5325,7 @@ impl ProviderProfileRepository {
             "provider_profile_delete_transaction_failed",
             "failed to start provider profile deletion transaction",
         ))?;
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE provider_profiles
             SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -5437,7 +5437,7 @@ impl ProviderProfileRepository {
 
 impl ProviderSecretReferenceRepository {
     pub fn insert(conn: &Connection, secret: &ProviderSecretReference) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_secret_references (
                 secret_ref_id, provider_profile_id, secret_kind, backend,
@@ -5509,7 +5509,7 @@ impl ProviderSecretReferenceRepository {
         provider_profile_id: &ProviderProfileId,
         secrets: &[ProviderSecretReference],
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM provider_secret_references WHERE provider_profile_id = ?1",
             params![provider_profile_id.as_str()],
         )
@@ -5533,7 +5533,7 @@ impl ProviderDefaultProfileRepository {
         let scope_kind = enum_to_db(&scope.kind)?;
         let scope_id = scope.storage_key();
         let row = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT d.provider_profile_id, d.updated_at_ms
                 FROM provider_default_profiles d
@@ -5577,7 +5577,7 @@ impl ProviderDefaultProfileRepository {
         let now = unix_timestamp_ms();
         let scope_kind = enum_to_db(&request.scope.kind)?;
         let scope_id = request.scope.storage_key();
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_default_profiles (
                 scope_kind, scope_id, provider_kind, provider_profile_id,
@@ -5618,7 +5618,7 @@ impl AgentDefaultModelProviderProfileRepository {
         let scope_kind = enum_to_db(&scope.kind)?;
         let scope_id = scope.storage_key();
         let row = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT d.provider_profile_id, d.updated_at_ms
                 FROM agent_default_model_provider_profiles d
@@ -5657,7 +5657,7 @@ impl AgentDefaultModelProviderProfileRepository {
         let now = unix_timestamp_ms();
         let scope_kind = enum_to_db(&scope.kind)?;
         let scope_id = scope.storage_key();
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_default_model_provider_profiles (
                 scope_kind, scope_id, agent_id, provider_profile_id,
@@ -5700,7 +5700,7 @@ impl AgentDefaultModelProviderProfileRepository {
         let scope_kind = enum_to_db(&scope.kind)?;
         let scope_id = scope.storage_key();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 DELETE FROM agent_default_model_provider_profiles
                 WHERE scope_kind = ?1 AND scope_id = ?2 AND agent_id = ?3
@@ -5768,7 +5768,7 @@ impl AgentModelProviderFailoverRepository {
             "agent_model_provider_failover_transaction_failed",
             "failed to start agent model provider failover transaction",
         ))?;
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM agent_model_provider_failover WHERE agent_id = ?1",
             params![agent_id.as_str()],
         )
@@ -5778,7 +5778,7 @@ impl AgentModelProviderFailoverRepository {
         ))?;
         let now = unix_timestamp_ms();
         for entry in entries {
-            tx.execute(
+            tx.execute_cached(
                 "
                 INSERT INTO agent_model_provider_failover (
                     agent_id, provider_profile_id, order_index, enabled,
@@ -5854,7 +5854,7 @@ impl AgentModelProviderDisplayOrderRepository {
             "agent_model_provider_display_order_transaction_failed",
             "failed to start agent model provider display order transaction",
         ))?;
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM agent_model_provider_display_order WHERE agent_id = ?1",
             params![agent_id.as_str()],
         )
@@ -5864,7 +5864,7 @@ impl AgentModelProviderDisplayOrderRepository {
         ))?;
         let now = unix_timestamp_ms();
         for entry in entries {
-            tx.execute(
+            tx.execute_cached(
                 "
                 INSERT INTO agent_model_provider_display_order (
                     agent_id, provider_profile_id, order_index, created_at_ms, updated_at_ms
@@ -5897,7 +5897,7 @@ impl ProviderInjectionPreviewRepository {
         request: &ProviderInjectionPreviewRequest,
         preview: &ProviderInjectionPreview,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_injection_previews (
                 preview_id, provider_profile_id, request_json, preview_json, created_at_ms
@@ -5926,7 +5926,7 @@ impl ProviderNativeExportRepository {
         preview: &ProviderNativeExportPreview,
     ) -> VibexResult<()> {
         let now = preview.created_at_ms;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_native_export_records (
                 export_id, provider_profile_id, source, mode, status, preview_json,
@@ -5964,7 +5964,7 @@ impl ProviderNativeExportRepository {
         export_id: &RequestId,
     ) -> VibexResult<Option<ProviderNativeExportPreview>> {
         let preview_json = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT preview_json
                 FROM provider_native_export_records
@@ -5986,7 +5986,7 @@ impl ProviderNativeExportRepository {
         result: &ProviderNativeExportApplyResult,
     ) -> VibexResult<()> {
         let status = enum_to_db(&result.status)?;
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE provider_native_export_records
             SET status = ?2, applied_at_ms = ?3, updated_at_ms = ?3
@@ -6009,7 +6009,7 @@ impl ProviderNativeExportRepository {
         result: &ProviderNativeExportRollbackResult,
     ) -> VibexResult<()> {
         let status = enum_to_db(&result.status)?;
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE provider_native_export_records
             SET status = ?2, rolled_back_at_ms = ?3, updated_at_ms = ?3
@@ -6105,7 +6105,7 @@ impl ProviderNativeExportRepository {
         file: &ProviderNativeExportFilePlan,
         updated_at_ms: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_native_export_file_operations (
                 operation_id, export_id, source, file_kind, operation_kind,
@@ -6150,7 +6150,7 @@ impl ProviderNativeExportRepository {
 
 impl ProviderCapabilityRepository {
     pub fn insert(conn: &Connection, result: &ProviderCapabilityProbeResult) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_capability_probe_records (
                 capability_record_id, provider_profile_id, provider_kind, status,
@@ -6240,7 +6240,7 @@ impl ProviderRuntimeOptionSnapshotRepository {
                 "successful runtime option snapshot requires a success timestamp",
             )
         })?;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_runtime_option_snapshots (
                 provider_profile_id, agent_id, model_response_json, session_config_json,
@@ -6278,7 +6278,7 @@ impl ProviderRuntimeOptionSnapshotRepository {
         attempted_at_ms: i64,
         error_code: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_runtime_option_snapshots (
                 provider_profile_id, agent_id, model_response_json, session_config_json,
@@ -6305,7 +6305,7 @@ impl ProviderRuntimeOptionSnapshotRepository {
     }
 
     pub fn delete(conn: &Connection, provider_profile_id: &ProviderProfileId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM provider_runtime_option_snapshots WHERE provider_profile_id = ?1",
             params![provider_profile_id.as_str()],
         )
@@ -6374,7 +6374,7 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
             .as_ref()
             .map(|identity| identity.adapter_version.trim())
             .filter(|value| !value.is_empty());
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_model_runtime_option_snapshots (
                 provider_profile_id, model_id, agent_id, session_config_json,
@@ -6423,7 +6423,7 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
         attempted_at_ms: i64,
         error_code: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_model_runtime_option_snapshots (
                 provider_profile_id, model_id, agent_id, session_config_json,
@@ -6464,7 +6464,7 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
         provider_profile_id: &ProviderProfileId,
         model_id: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM provider_model_runtime_option_snapshots
              WHERE provider_profile_id = ?1 AND model_id = ?2",
             params![provider_profile_id.as_str(), model_id],
@@ -6480,7 +6480,7 @@ impl ProviderModelRuntimeOptionSnapshotRepository {
         conn: &Connection,
         provider_profile_id: &ProviderProfileId,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM provider_model_runtime_option_snapshots
              WHERE provider_profile_id = ?1",
             params![provider_profile_id.as_str()],
@@ -6551,7 +6551,7 @@ impl AgentRuntimeOptionSnapshotRepository {
             .as_ref()
             .map(|identity| identity.adapter_version.trim())
             .filter(|value| !value.is_empty());
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_runtime_option_snapshots (
                 agent_id, session_config_json, last_success_at_ms,
@@ -6589,7 +6589,7 @@ impl AgentRuntimeOptionSnapshotRepository {
         attempted_at_ms: i64,
         error_code: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_runtime_option_snapshots (
                 agent_id, session_config_json, last_success_at_ms,
@@ -6622,7 +6622,7 @@ impl AgentRuntimeOptionSnapshotRepository {
     }
 
     pub fn delete(conn: &Connection, agent_id: &AgentId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM agent_runtime_option_snapshots WHERE agent_id = ?1",
             params![agent_id.as_str()],
         )
@@ -6670,7 +6670,7 @@ impl AgentAuthCatalogSnapshotRepository {
         agent_id: &AgentId,
         provider_profile_id: Option<&ProviderProfileId>,
     ) -> VibexResult<Option<AgentAuthCatalogSnapshotRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT agent_id, provider_profile_id, catalog_json, refreshed_at_ms
              FROM agent_auth_catalog_snapshots
              WHERE agent_id = ?1 AND provider_profile_id = ?2",
@@ -6692,7 +6692,7 @@ impl AgentAuthCatalogSnapshotRepository {
 
     pub fn upsert(conn: &Connection, record: &AgentAuthCatalogSnapshotRecord) -> VibexResult<()> {
         let catalog_json = json_to_db(&record.catalog)?;
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO agent_auth_catalog_snapshots
                 (agent_id, provider_profile_id, catalog_json, refreshed_at_ms)
              VALUES (?1, ?2, ?3, ?4)
@@ -6720,7 +6720,7 @@ impl AgentAuthCatalogSnapshotRepository {
     }
 
     pub fn delete_agent(conn: &Connection, agent_id: &AgentId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM agent_auth_catalog_snapshots WHERE agent_id = ?1",
             params![agent_id.as_str()],
         )
@@ -6740,7 +6740,7 @@ impl AgentManagedInstallationRepository {
         conn: &Connection,
         agent_id: &AgentId,
     ) -> VibexResult<Option<AgentManagedInstallationRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT agent_id, registry_agent_id, state_json, command_json,
                     install_root, updated_at_ms
              FROM agent_managed_installations
@@ -6784,7 +6784,7 @@ impl AgentManagedInstallationRepository {
     }
 
     pub fn upsert(conn: &Connection, record: &AgentManagedInstallationRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO agent_managed_installations
                 (agent_id, registry_agent_id, state_json, command_json,
                  install_root, updated_at_ms)
@@ -6812,7 +6812,7 @@ impl AgentManagedInstallationRepository {
     }
 
     pub fn delete(conn: &Connection, agent_id: &AgentId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM agent_managed_installations WHERE agent_id = ?1",
             params![agent_id.as_str()],
         )
@@ -6867,7 +6867,7 @@ fn map_agent_auth_catalog_snapshot(
 
 impl ProviderHealthRepository {
     pub fn insert(conn: &Connection, result: &ProviderHealthProbeResult) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_health_probe_records (
                 health_record_id, provider_profile_id, provider_kind, probe_kind,
@@ -6935,7 +6935,7 @@ impl ProviderHealthRepository {
 
 impl ProviderUsageRepository {
     pub fn insert(conn: &Connection, record: &ProviderUsageRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO provider_usage_records (
                 usage_record_id, provider_profile_id, provider_kind, source, unit,
@@ -7177,7 +7177,7 @@ impl ScheduledTaskRepository {
 
         let active = enum_to_db(&ScheduledTaskStatus::Active)?;
         let changed = tx
-            .execute(
+            .execute_cached(
                 "
                 UPDATE scheduled_tasks
                 SET next_run_at_ms = NULL, updated_at_ms = ?3
@@ -7792,7 +7792,7 @@ impl AutomationGraphRepository {
             .with_diagnostic("expectedVersion", expected_version.to_string())
             .with_diagnostic("actualVersion", graph.version.to_string()));
         }
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM automation_graph_edges WHERE automation_graph_id = ?1",
             params![graph_id.as_str()],
         )
@@ -7800,7 +7800,7 @@ impl AutomationGraphRepository {
             "automation_graph_edge_delete_failed",
             "failed to delete automation graph edges",
         ))?;
-        tx.execute(
+        tx.execute_cached(
             "DELETE FROM automation_graph_nodes WHERE automation_graph_id = ?1",
             params![graph_id.as_str()],
         )
@@ -8184,7 +8184,7 @@ impl McpServerRepository {
     }
 
     pub fn insert(conn: &Connection, server: &McpServer) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO mcp_servers (
                 mcp_server_id, display_name, transport_kind, status, scope_kind,
@@ -8372,7 +8372,7 @@ impl McpServerRepository {
 
     pub fn get(conn: &Connection, mcp_server_id: &McpServerId) -> VibexResult<Option<McpServer>> {
         let mut server = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT mcp_server_id, display_name, transport_kind, status, scope_kind,
                     project_id, workspace_id, command, args_json, url, description,
@@ -8396,7 +8396,7 @@ impl McpServerRepository {
     }
 
     pub fn update(conn: &Connection, server: &McpServer) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE mcp_servers
             SET display_name = ?2,
@@ -8443,7 +8443,7 @@ impl McpServerRepository {
 
     pub fn soft_delete(conn: &Connection, mcp_server_id: &McpServerId) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE mcp_servers
             SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -8464,7 +8464,7 @@ impl McpServerRepository {
         matrix: &[McpServerProviderMatrix],
     ) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM mcp_server_provider_matrix WHERE mcp_server_id = ?1",
             params![mcp_server_id.as_str()],
         )
@@ -8473,7 +8473,7 @@ impl McpServerRepository {
             "failed to replace MCP Provider matrix",
         ))?;
         for entry in matrix {
-            conn.execute(
+            conn.execute_cached(
                 "
                 INSERT OR REPLACE INTO mcp_server_provider_matrix (
                     mcp_server_id, provider_kind, enabled, created_at_ms, updated_at_ms
@@ -8502,7 +8502,7 @@ impl McpServerRepository {
         matrix: &[McpServerAgentMatrix],
     ) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM mcp_server_agent_matrix WHERE mcp_server_id = ?1",
             params![mcp_server_id.as_str()],
         )
@@ -8511,7 +8511,7 @@ impl McpServerRepository {
             "failed to replace MCP Agent matrix",
         ))?;
         for entry in matrix {
-            conn.execute(
+            conn.execute_cached(
                 "
                 INSERT INTO mcp_server_agent_matrix (
                     mcp_server_id, agent_id, enabled, source_kind, created_at_ms, updated_at_ms
@@ -8540,7 +8540,7 @@ impl McpServerRepository {
         mcp_server_id: &McpServerId,
         secrets: &[McpServerSecretReference],
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM mcp_server_secret_references WHERE mcp_server_id = ?1",
             params![mcp_server_id.as_str()],
         )
@@ -8549,7 +8549,7 @@ impl McpServerRepository {
             "failed to replace MCP secret references",
         ))?;
         for secret in secrets {
-            conn.execute(
+            conn.execute_cached(
                 "
                 INSERT INTO mcp_server_secret_references (
                     secret_ref_id, mcp_server_id, secret_kind, backend, setup_state,
@@ -8720,7 +8720,7 @@ impl SkillRepository {
     }
 
     pub fn insert(conn: &Connection, skill: &Skill) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO skills (
                 skill_id, display_name, source_kind, status, scope_kind,
@@ -8886,7 +8886,7 @@ impl SkillRepository {
 
     pub fn get(conn: &Connection, skill_id: &SkillId) -> VibexResult<Option<Skill>> {
         let mut skill = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT skill_id, display_name, source_kind, status, scope_kind,
                     project_id, workspace_id, source_uri, description, tags_json,
@@ -8906,7 +8906,7 @@ impl SkillRepository {
     }
 
     pub fn update(conn: &Connection, skill: &Skill) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE skills
             SET display_name = ?2,
@@ -8945,7 +8945,7 @@ impl SkillRepository {
 
     pub fn soft_delete(conn: &Connection, skill_id: &SkillId) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE skills
             SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -8963,7 +8963,7 @@ impl SkillRepository {
         matrix: &[SkillProviderMatrix],
     ) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM skill_provider_matrix WHERE skill_id = ?1",
             params![skill_id.as_str()],
         )
@@ -8972,7 +8972,7 @@ impl SkillRepository {
             "failed to replace Skill Provider matrix",
         ))?;
         for entry in matrix {
-            conn.execute(
+            conn.execute_cached(
                 "
                 INSERT INTO skill_provider_matrix (
                     skill_id, provider_kind, enabled, created_at_ms, updated_at_ms
@@ -9001,7 +9001,7 @@ impl SkillRepository {
         matrix: &[SkillAgentMatrix],
     ) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM skill_agent_matrix WHERE skill_id = ?1",
             params![skill_id.as_str()],
         )
@@ -9010,7 +9010,7 @@ impl SkillRepository {
             "failed to replace Skill Agent matrix",
         ))?;
         for entry in matrix {
-            conn.execute(
+            conn.execute_cached(
                 "
                 INSERT INTO skill_agent_matrix (
                     skill_id, agent_id, enabled, source_kind, created_at_ms, updated_at_ms
@@ -9128,7 +9128,7 @@ impl PromptRepository {
     }
 
     pub fn insert(conn: &Connection, prompt: &Prompt) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO prompts (
                 prompt_id, display_name, kind, status, scope_kind, project_id,
@@ -9246,7 +9246,7 @@ impl PromptRepository {
     }
 
     pub fn get(conn: &Connection, prompt_id: &PromptId) -> VibexResult<Option<Prompt>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT prompt_id, display_name, kind, status, scope_kind,
                 project_id, workspace_id, body, description, tags_json,
@@ -9265,7 +9265,7 @@ impl PromptRepository {
     }
 
     pub fn update(conn: &Connection, prompt: &Prompt) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE prompts
             SET display_name = ?2,
@@ -9303,7 +9303,7 @@ impl PromptRepository {
 
     pub fn soft_delete(conn: &Connection, prompt_id: &PromptId) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE prompts
             SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -9329,7 +9329,7 @@ impl PromptUsageRepository {
     /// user picks it, not when the message is sent, so the counter is written
     /// straight off the user's action.
     pub fn record_use(conn: &Connection, prompt_id: &PromptId) -> VibexResult<PromptUsage> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO prompt_usage (prompt_id, use_count, last_used_at_ms)
             VALUES (?1, 1, ?2)
@@ -9352,7 +9352,7 @@ impl PromptUsageRepository {
     }
 
     pub fn get(conn: &Connection, prompt_id: &PromptId) -> VibexResult<Option<PromptUsage>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT prompt_id, use_count, last_used_at_ms
             FROM prompt_usage
@@ -9391,7 +9391,7 @@ impl HookRepository {
     }
 
     pub fn insert(conn: &Connection, hook: &Hook) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO hooks (
                 hook_id, display_name, provider_kind, event_kind, status,
@@ -9439,7 +9439,7 @@ impl HookRepository {
     }
 
     pub fn get(conn: &Connection, hook_id: &HookId) -> VibexResult<Option<Hook>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT hook_id, display_name, provider_kind, event_kind, status,
                 install_state, command_preview, managed_marker, description,
@@ -9455,7 +9455,7 @@ impl HookRepository {
     }
 
     pub fn update(conn: &Connection, hook: &Hook) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE hooks
             SET display_name = ?2,
@@ -9488,7 +9488,7 @@ impl HookRepository {
 
     pub fn soft_delete(conn: &Connection, hook_id: &HookId) -> VibexResult<()> {
         let now = unix_timestamp_ms();
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE hooks
             SET deleted_at_ms = COALESCE(deleted_at_ms, ?2), updated_at_ms = ?2
@@ -9504,7 +9504,7 @@ impl HookRepository {
         conn: &Connection,
         preview: &HookInstallPreview,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO hook_install_previews (
                 preview_id, hook_id, target_path, marker, redacted_preview, created_at_ms
@@ -9573,7 +9573,7 @@ fn merge_retry_payload(
 
 impl TimelineRepository {
     pub fn latest_sequence(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<i64> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT COALESCE(MAX(sequence), 0)
              FROM agent_timeline_items WHERE session_id = ?1",
             params![session_id.as_str()],
@@ -9733,7 +9733,7 @@ impl TimelineRepository {
         // would have drawn.
         let run_tail = Self::timeline_end_sequence(&tx, session_id)?;
         let existing = tx
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT session_id, sequence, timeline_item_id, kind, source, timestamp_ms,
                     correlation_id, provider_correlation_id, payload_json, redaction_state,
@@ -9828,7 +9828,7 @@ impl TimelineRepository {
                 item.timestamp_ms = unix_timestamp_ms();
                 item.payload = merged_payload;
                 item.redaction_state = redaction_state;
-                tx.execute(
+                tx.execute_cached(
                     "
                     UPDATE agent_timeline_items
                     SET timestamp_ms = ?3,
@@ -9968,7 +9968,7 @@ impl TimelineRepository {
         let start_sequence = items.first().map(|item| item.sequence);
         let end_sequence = items.last().map(|item| item.sequence);
         let has_older = if let Some(start_sequence) = start_sequence {
-            conn.query_row(
+            conn.query_row_cached(
                 "
                 SELECT EXISTS(
                     SELECT 1 FROM agent_timeline_items
@@ -9987,7 +9987,7 @@ impl TimelineRepository {
         };
 
         let has_newer = if let Some(end_sequence) = end_sequence {
-            conn.query_row(
+            conn.query_row_cached(
                 "
                 SELECT EXISTS(
                     SELECT 1 FROM agent_timeline_items
@@ -10122,7 +10122,7 @@ impl TimelineRepository {
         let start_sequence = items.first().map(|item| item.sequence);
         let end_sequence = items.last().map(|item| item.sequence);
         let has_newer = if let Some(end_sequence) = end_sequence {
-            conn.query_row(
+            conn.query_row_cached(
                 "
                 SELECT EXISTS(
                     SELECT 1 FROM agent_timeline_items
@@ -10210,7 +10210,7 @@ impl TimelineRepository {
         session_id: &VibexSessionId,
         provider_correlation_id: &str,
     ) -> VibexResult<Option<TimelineItem>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT session_id, sequence, timeline_item_id, kind, source, timestamp_ms,
                 correlation_id, provider_correlation_id, payload_json, redaction_state,
@@ -10283,7 +10283,7 @@ impl TimelineRepository {
     /// pages are still being read.
     pub fn count_user_turns(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<usize> {
         let user_message = enum_to_db(&TimelineItemKind::UserMessage)?;
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT COUNT(*) FROM agent_timeline_items
             WHERE session_id = ?1
@@ -10452,7 +10452,7 @@ impl TimelineRepository {
             .replace('_', "\\_");
         let pattern = format!("{escaped}%");
         let found: Option<i64> = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT 1 FROM agent_timeline_items
                 WHERE session_id = ?1
@@ -10483,7 +10483,7 @@ impl TimelineRepository {
     ) -> VibexResult<Option<UserMessagePayload>> {
         let user_message = enum_to_db(&TimelineItemKind::UserMessage)?;
         let sequence = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT sequence FROM agent_timeline_items
                 WHERE session_id = ?1 AND kind = ?2
@@ -10929,7 +10929,7 @@ impl TimelineRepository {
         conn: &Connection,
         session_id: &VibexSessionId,
     ) -> VibexResult<i64> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT COALESCE(MAX(sequence), 0) FROM agent_timeline_items WHERE session_id = ?1",
             params![session_id.as_str()],
             |row| row.get::<_, i64>(0),
@@ -11244,7 +11244,7 @@ impl TimelineRepository {
             let Some(merged) = merged else {
                 continue;
             };
-            tx.execute(
+            tx.execute_cached(
                 "
                 UPDATE agent_timeline_items
                 SET payload_json = ?3
@@ -11261,7 +11261,7 @@ impl TimelineRepository {
                 "failed to write the merged streamed segment",
             ))?;
             for (sequence, _) in &run[1..] {
-                tx.execute(
+                tx.execute_cached(
                     "
                     DELETE FROM agent_timeline_items
                     WHERE session_id = ?1 AND sequence = ?2
@@ -11329,7 +11329,7 @@ impl TimelineRepository {
 
 impl PermissionRepository {
     pub fn insert_request(conn: &Connection, request: &PermissionRequest) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO permission_requests (
                 request_id, session_id, project_id, workspace_id, provider_request_id,
@@ -11403,7 +11403,7 @@ impl PermissionRepository {
             PermissionResponseKind::Deny => PermissionRequestStatus::Denied,
         };
         let updated = conn
-            .execute(
+            .execute_cached(
                 "
             UPDATE permission_requests
             SET status = ?3, resolution_json = ?4, resolved_at_ms = ?5
@@ -11445,7 +11445,7 @@ impl PermissionRepository {
         resolved_at_ms: i64,
     ) -> VibexResult<bool> {
         let updated = conn
-            .execute(
+            .execute_cached(
                 "
             UPDATE permission_requests
             SET status = ?3, resolved_at_ms = ?4, resolution_json = NULL
@@ -11590,7 +11590,7 @@ impl PermissionRepository {
 
 impl ElicitationRepository {
     pub fn insert_request(conn: &Connection, request: &ElicitationRequest) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO elicitation_requests (
                 request_id, session_id, status, request_json, requested_at_ms
@@ -11643,7 +11643,7 @@ impl ElicitationRepository {
             ElicitationResolutionAction::Cancel => ElicitationRequestStatus::Cancelled,
         };
         let updated = conn
-            .execute(
+            .execute_cached(
                 "
             UPDATE elicitation_requests
             SET status = ?3, resolution_json = ?4, resolved_at_ms = ?5
@@ -11743,7 +11743,7 @@ impl ElicitationRepository {
 
 impl AdapterDiagnosticsRepository {
     pub fn insert(conn: &Connection, diagnostic: &AdapterDiagnostic) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO adapter_diagnostics (
                 session_id, provider_kind, level, code, message,
@@ -11770,7 +11770,7 @@ impl AdapterDiagnosticsRepository {
 
     pub fn delete_all(conn: &Connection) -> VibexResult<u64> {
         let deleted = conn
-            .execute("DELETE FROM adapter_diagnostics", [])
+            .execute_cached("DELETE FROM adapter_diagnostics", [])
             .map_err(storage_err(
                 "adapter_diagnostics_delete_failed",
                 "failed to clear adapter diagnostics",
@@ -11782,7 +11782,7 @@ impl AdapterDiagnosticsRepository {
 impl TerminalSessionRepository {
     pub fn delete_all(conn: &Connection) -> VibexResult<u64> {
         let deleted = conn
-            .execute("DELETE FROM terminal_sessions", [])
+            .execute_cached("DELETE FROM terminal_sessions", [])
             .map_err(storage_err(
                 "terminal_sessions_delete_failed",
                 "failed to clear terminal sessions",
@@ -11791,7 +11791,7 @@ impl TerminalSessionRepository {
     }
 
     pub fn upsert(conn: &Connection, session: &TerminalSession) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO terminal_sessions (
                 terminal_id, workspace_id, title, shell, cwd, rows, cols, status,
@@ -11869,7 +11869,7 @@ impl TerminalSessionRepository {
         conn: &Connection,
         terminal_id: &TerminalId,
     ) -> VibexResult<Option<TerminalSession>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT terminal_id, workspace_id, title, shell, cwd, rows, cols, status,
                 created_at_ms, updated_at_ms, closed_at_ms
@@ -11889,7 +11889,7 @@ impl TerminalSessionRepository {
 
 impl RecentFileRepository {
     pub fn touch(conn: &Connection, workspace_id: &WorkspaceId, path: &str) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO workbench_recent_files (workspace_id, path, last_opened_at_ms)
             VALUES (?1, ?2, ?3)
@@ -11954,7 +11954,7 @@ impl GitSnapshotRepository {
         changed_files: u32,
         captured_at_ms: i64,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO git_snapshots (
                 workspace_id, branch, short_commit, dirty, changed_files, captured_at_ms
@@ -12064,7 +12064,7 @@ impl ManagedWorktreeRepository {
                         &record.worktree_path,
                     ));
             if existing_is_stale {
-                conn.execute(
+                conn.execute_cached(
                     "
                     UPDATE git_managed_worktrees
                     SET worktree_identity_key = NULL
@@ -12099,7 +12099,7 @@ impl ManagedWorktreeRepository {
             .map(json_to_db)
             .transpose()?;
         let diagnostic_json = record.diagnostic.as_ref().map(json_to_db).transpose()?;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO git_managed_worktrees (
                 worktree_id, project_id, workspace_id, repo_root, worktree_path,
@@ -12167,7 +12167,7 @@ impl ManagedWorktreeRepository {
             .map(json_to_db)
             .transpose()?;
         let diagnostic_json = record.diagnostic.as_ref().map(json_to_db).transpose()?;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO git_managed_worktrees (
                 worktree_id, project_id, workspace_id, repo_root, worktree_path,
@@ -12246,7 +12246,7 @@ impl ManagedWorktreeRepository {
         worktree_path: &str,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE git_managed_worktrees
             SET workspace_id = ?2, updated_at_ms = ?3
@@ -12271,7 +12271,7 @@ impl ManagedWorktreeRepository {
         let clear_identity_key =
             closed_at_ms.is_some() || status != GitManagedWorktreeStatus::Active;
         if clear_identity_key {
-            conn.execute(
+            conn.execute_cached(
                 "
                 UPDATE git_managed_worktrees
                 SET status = ?2,
@@ -12294,7 +12294,7 @@ impl ManagedWorktreeRepository {
                 "failed to update managed worktree status",
             ))?;
         } else {
-            conn.execute(
+            conn.execute_cached(
                 "
                 UPDATE git_managed_worktrees
                 SET status = ?2, head = COALESCE(?3, head), updated_at_ms = ?4, closed_at_ms = ?5
@@ -12322,7 +12322,7 @@ impl ManagedWorktreeRepository {
         branch: &str,
     ) -> VibexResult<()> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE git_managed_worktrees
                 SET branch = ?2, updated_at_ms = ?3
@@ -12351,7 +12351,7 @@ impl ManagedWorktreeRepository {
     ) -> VibexResult<()> {
         let diagnostic_json = diagnostic.map(json_to_db).transpose()?;
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE git_managed_worktrees
                 SET reconciliation_state = ?2, diagnostic_json = ?3, updated_at_ms = ?4
@@ -12381,7 +12381,7 @@ impl ManagedWorktreeRepository {
         conn: &Connection,
         worktree_path: &str,
     ) -> VibexResult<Option<ManagedWorktreeRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT worktree_id, project_id, workspace_id, repo_root, worktree_path,
                 repository_identity_json, worktree_identity_json, branch, origin_workspace_id,
@@ -12404,7 +12404,7 @@ impl ManagedWorktreeRepository {
         conn: &Connection,
         identity_key: &str,
     ) -> VibexResult<Option<ManagedWorktreeRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT worktree_id, project_id, workspace_id, repo_root, worktree_path,
                 repository_identity_json, worktree_identity_json, branch, origin_workspace_id,
@@ -12427,7 +12427,7 @@ impl ManagedWorktreeRepository {
         conn: &Connection,
         worktree_id: &RequestId,
     ) -> VibexResult<Option<ManagedWorktreeRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT worktree_id, project_id, workspace_id, repo_root, worktree_path,
                 repository_identity_json, worktree_identity_json, branch, origin_workspace_id,
@@ -12515,7 +12515,7 @@ impl ManagedWorktreeRepository {
 
 impl WorktreeReadinessRepository {
     pub fn upsert(conn: &Connection, record: &GitWorktreeReadinessRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO git_worktree_readiness (
                 worktree_id, workspace_id, state, source_head, dirty_fingerprint,
@@ -12557,7 +12557,7 @@ impl WorktreeReadinessRepository {
         conn: &Connection,
         worktree_id: &RequestId,
     ) -> VibexResult<Option<GitWorktreeReadinessRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT worktree_id, workspace_id, state, source_head, dirty_fingerprint,
                 target_workspace_id, target_branch, checks_json, revision, updated_at_ms
@@ -12578,7 +12578,7 @@ impl WorktreeReadinessRepository {
         conn: &Connection,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<Option<GitWorktreeReadinessRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT worktree_id, workspace_id, state, source_head, dirty_fingerprint,
                 target_workspace_id, target_branch, checks_json, revision, updated_at_ms
@@ -12640,7 +12640,7 @@ impl WorktreeOperationRepository {
             .as_ref()
             .map(json_to_db)
             .transpose()?;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO git_worktree_operations (
                 operation_id, project_id, source_workspace_id, target_workspace_id,
@@ -12785,7 +12785,7 @@ impl WorktreeOperationRepository {
         let failed = enum_to_db(&GitWorktreeOperationStatus::Failed)?;
         let recoverable = enum_to_db(&GitWorktreeOperationStatus::Recoverable)?;
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE git_worktree_operations
                 SET status = ?2, detail_json = ?3, lease_owner = ?4,
@@ -12846,7 +12846,7 @@ impl WorktreeOperationRepository {
             record.head_after = Some(head_after.to_string());
         }
         let detail_json = json_to_db(&record.detail)?;
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE git_worktree_operations
             SET checkpoint = ?2, detail_json = ?3,
@@ -12885,7 +12885,7 @@ impl WorktreeOperationRepository {
             .map(json_to_db)
             .transpose()?;
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE git_worktree_operations
                 SET status = ?2, checkpoint = ?3, detail_json = ?4,
@@ -12951,7 +12951,7 @@ impl WorktreeOperationRepository {
         }
         let detail_json = json_to_db(&record.detail)?;
         let diagnostic_json = diagnostic.map(json_to_db).transpose()?;
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE git_worktree_operations
             SET status = ?2, checkpoint = ?3, detail_json = ?4,
@@ -13021,7 +13021,7 @@ impl WorktreeOperationRepository {
         conn: &Connection,
         operation_id: &RequestId,
     ) -> VibexResult<Option<GitWorktreeOperationRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT operation_id, project_id, source_workspace_id, target_workspace_id,
                 operation, status, worktree_path, branch, base_ref, head_before,
@@ -13045,7 +13045,7 @@ impl WorktreeOperationRepository {
         conn: &Connection,
         idempotency_key: &str,
     ) -> VibexResult<Option<GitWorktreeOperationRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT operation_id, project_id, source_workspace_id, target_workspace_id,
                 operation, status, worktree_path, branch, base_ref, head_before,
@@ -13143,7 +13143,7 @@ impl RemoteDeviceRepository {
     /// worker or the reverse.
     pub fn upsert(conn: &Connection, record: &RemoteDeviceRecord) -> VibexResult<()> {
         let detail = &record.detail;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO remote_devices (
                 device_id, display_name, public_key, auth_secret_hash, grant_revision,
@@ -13187,7 +13187,7 @@ impl RemoteDeviceRepository {
     }
 
     pub fn get(conn: &Connection, device_id: &DeviceId) -> VibexResult<Option<RemoteDeviceRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT device_id, display_name, public_key, auth_secret_hash, grant_revision,
                 permission_level, status, paired_at_ms, last_seen_at_ms,
@@ -13214,7 +13214,7 @@ impl RemoteDeviceRepository {
         conn: &Connection,
         public_key: &str,
     ) -> VibexResult<Option<RemoteDeviceRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT device_id, display_name, public_key, auth_secret_hash, grant_revision,
                 permission_level, status, paired_at_ms, last_seen_at_ms,
@@ -13261,7 +13261,7 @@ impl RemoteDeviceRepository {
     }
 
     pub fn update_last_seen(conn: &Connection, device_id: &DeviceId, now: i64) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE remote_devices
             SET last_seen_at_ms = ?2, updated_at_ms = ?2
@@ -13281,7 +13281,7 @@ impl RemoteDeviceRepository {
         device_id: &DeviceId,
         revoked_at_ms: i64,
     ) -> VibexResult<RemoteDeviceRecord> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE remote_devices
             SET status = ?2, revoked_at_ms = ?3, updated_at_ms = ?3
@@ -13316,7 +13316,7 @@ impl RemoteDeviceRepository {
         device_id: &DeviceId,
         restored_at_ms: i64,
     ) -> VibexResult<RemoteDeviceRecord> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE remote_devices
             SET status = ?2, revoked_at_ms = NULL,
@@ -13352,7 +13352,7 @@ impl RemoteDeviceRepository {
         display_name: &str,
         renamed_at_ms: i64,
     ) -> VibexResult<RemoteDeviceRecord> {
-        conn.execute(
+        conn.execute_cached(
             "
             UPDATE remote_devices
             SET display_name = ?2, updated_at_ms = ?3
@@ -13379,7 +13379,7 @@ impl RemoteDeviceRepository {
     /// summary written when the action happened.
     pub fn delete(conn: &Connection, device_id: &DeviceId) -> VibexResult<bool> {
         let removed = conn
-            .execute(
+            .execute_cached(
                 "
                 DELETE FROM remote_devices
                 WHERE device_id = ?1
@@ -13397,7 +13397,7 @@ impl RemoteDeviceRepository {
 impl RemotePairingCodeRepository {
     pub fn insert(conn: &Connection, record: &RemotePairingCodeRecord) -> VibexResult<()> {
         let pairing = &record.pairing;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO remote_pairing_codes (
                 pairing_id, code_hash, permission_level, expires_at_ms,
@@ -13427,7 +13427,7 @@ impl RemotePairingCodeRepository {
         conn: &Connection,
         code_hash: &str,
     ) -> VibexResult<Option<RemotePairingCodeRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT pairing_id, code_hash, permission_level, expires_at_ms,
                 claimed_device_id, created_at_ms, claimed_at_ms, device_role
@@ -13451,7 +13451,7 @@ impl RemotePairingCodeRepository {
         claimed_at_ms: i64,
     ) -> VibexResult<RemotePairingCodeRecord> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
             UPDATE remote_pairing_codes
             SET claimed_device_id = ?2, claimed_at_ms = ?3
@@ -13481,7 +13481,7 @@ impl RemotePairingCodeRepository {
         conn: &Connection,
         pairing_id: &RequestId,
     ) -> VibexResult<Option<RemotePairingCodeRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "
             SELECT pairing_id, code_hash, permission_level, expires_at_ms,
                 claimed_device_id, created_at_ms, claimed_at_ms, device_role
@@ -13501,7 +13501,7 @@ impl RemotePairingCodeRepository {
 
 impl RemoteAuditRepository {
     pub fn insert(conn: &Connection, record: &RemoteAuditRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO remote_audit_logs (
                 audit_id, device_id, action, target_kind, target_id, outcome,
@@ -13545,7 +13545,7 @@ impl RemoteAuditRepository {
         summary_prefix: &str,
         summary_suffix: &str,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO remote_audit_logs (
                 audit_id, device_id, action, target_kind, target_id, outcome,
@@ -13646,7 +13646,7 @@ impl RemoteAuditRepository {
 
 impl BrowserAuditRepository {
     pub fn insert(conn: &Connection, record: &BrowserAuditRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO browser_audit_records (
                 id, session_id, workspace_id, agent_session_id, tab_id, kind,
@@ -13709,7 +13709,7 @@ impl BrowserAuditRepository {
     }
 
     pub fn delete_for_session(conn: &Connection, session_id: &str) -> VibexResult<usize> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM browser_audit_records WHERE session_id = ?1",
             params![session_id],
         )
@@ -13720,7 +13720,7 @@ impl BrowserAuditRepository {
     }
 
     pub fn prune(conn: &Connection, keep_per_session: i64) -> VibexResult<usize> {
-        conn.execute(
+        conn.execute_cached(
             "
             DELETE FROM browser_audit_records
             WHERE id IN (
@@ -13746,7 +13746,7 @@ impl BrowserAuditRepository {
 
 impl BrowserOriginGrantRepository {
     pub fn upsert(conn: &Connection, grant: &BrowserOriginGrant) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO browser_origin_grants (origin, granted_at_ms, expires_at_ms)
             VALUES (?1, ?2, ?3)
@@ -13808,7 +13808,7 @@ impl BrowserOriginGrantRepository {
 
     pub fn is_granted(conn: &Connection, origin: &str) -> VibexResult<bool> {
         let granted = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT 1
                 FROM browser_origin_grants
@@ -13827,7 +13827,7 @@ impl BrowserOriginGrantRepository {
     }
 
     pub fn revoke(conn: &Connection, origin: &str) -> VibexResult<usize> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM browser_origin_grants WHERE origin = ?1",
             params![origin.to_ascii_lowercase()],
         )
@@ -13838,7 +13838,7 @@ impl BrowserOriginGrantRepository {
     }
 
     pub fn clear(conn: &Connection) -> VibexResult<usize> {
-        conn.execute("DELETE FROM browser_origin_grants", [])
+        conn.execute_cached("DELETE FROM browser_origin_grants", [])
             .map_err(storage_err(
                 "browser_origin_grant_clear_failed",
                 "failed to clear browser origin grants",
@@ -13848,7 +13848,7 @@ impl BrowserOriginGrantRepository {
 
 impl ComputerAuditRepository {
     pub fn insert(conn: &Connection, record: &ComputerAuditRecord) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO computer_audit_records (
                 id, session_id, workspace_id, agent_session_id, kind, summary,
@@ -13951,7 +13951,7 @@ impl ComputerAuditRepository {
 
 impl ComputerAppGrantRepository {
     pub fn upsert(conn: &Connection, grant: &ComputerAppGrant) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO computer_app_grants (app_identity, granted_at_ms, expires_at_ms)
             VALUES (?1, ?2, ?3)
@@ -14001,7 +14001,7 @@ impl ComputerAppGrantRepository {
     }
 
     pub fn revoke(conn: &Connection, app_identity: &str) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM computer_app_grants WHERE app_identity = ?1",
             params![app_identity],
         )
@@ -14013,7 +14013,7 @@ impl ComputerAppGrantRepository {
     }
 
     pub fn revoke_all(conn: &Connection) -> VibexResult<()> {
-        conn.execute("DELETE FROM computer_app_grants", [])
+        conn.execute_cached("DELETE FROM computer_app_grants", [])
             .map_err(storage_err(
                 "computer_app_grant_revoke_failed",
                 "failed to revoke computer app grants",
@@ -14031,7 +14031,7 @@ pub struct RuntimeIdentityRepository;
 
 impl RuntimeIdentityRepository {
     pub fn display_name(conn: &Connection) -> VibexResult<Option<String>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT display_name FROM runtime_identity WHERE singleton = 1",
             [],
             |row| row.get::<_, String>(0),
@@ -14045,7 +14045,7 @@ impl RuntimeIdentityRepository {
 
     /// Stores the runtime's published name, replacing any previous one.
     pub fn set_display_name(conn: &Connection, display_name: &str, now_ms: i64) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO runtime_identity (singleton, display_name, updated_at_ms)
             VALUES (1, ?1, ?2)
@@ -14147,6 +14147,122 @@ pub fn open_database(path: &Path) -> VibexResult<Connection> {
     Ok(conn)
 }
 
+/// Helper trait for executing static or fixed-shape SQL through rusqlite's
+/// per-connection prepared statement cache (`prepare_cached`).
+///
+/// `rusqlite::Connection::execute` and `Connection::query_row` always call
+/// uncached `prepare(sql)`, reparsing SQL and recompiling VDBE bytecode on
+/// every call even on pooled connections. Use [`Self::execute_cached`] /
+/// [`Self::query_row_cached`] for compile-time static SQL strings, and
+/// [`Self::query_row_cached_fixed_sql`] only for fixed-shape queries built
+/// from compile-time column lists (never variable-length `IN (...)` clauses
+/// or dynamic table names).
+pub(crate) trait CachedConnectionExt {
+    fn execute_cached<P: rusqlite::Params>(
+        &self,
+        sql: &'static str,
+        params: P,
+    ) -> rusqlite::Result<usize>;
+
+    fn query_row_cached<T, P, F>(&self, sql: &'static str, params: P, f: F) -> rusqlite::Result<T>
+    where
+        P: rusqlite::Params,
+        F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>;
+
+    fn query_row_cached_fixed_sql<T, P, F>(
+        &self,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> rusqlite::Result<T>
+    where
+        P: rusqlite::Params,
+        F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>;
+}
+
+impl CachedConnectionExt for Connection {
+    #[inline]
+    fn execute_cached<P: rusqlite::Params>(
+        &self,
+        sql: &'static str,
+        params: P,
+    ) -> rusqlite::Result<usize> {
+        self.prepare_cached(sql)
+            .and_then(|mut stmt| stmt.execute(params))
+    }
+
+    #[inline]
+    fn query_row_cached<T, P, F>(&self, sql: &'static str, params: P, f: F) -> rusqlite::Result<T>
+    where
+        P: rusqlite::Params,
+        F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    {
+        self.prepare_cached(sql)
+            .and_then(|mut stmt| stmt.query_row(params, f))
+    }
+
+    #[inline]
+    fn query_row_cached_fixed_sql<T, P, F>(&self, sql: &str, params: P, f: F) -> rusqlite::Result<T>
+    where
+        P: rusqlite::Params,
+        F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    {
+        self.prepare_cached(sql)
+            .and_then(|mut stmt| stmt.query_row(params, f))
+    }
+}
+
+pub(crate) struct AppliedMigrations {
+    versions: HashSet<i64>,
+    applied: Vec<String>,
+}
+
+impl AppliedMigrations {
+    pub(crate) fn load(conn: &Connection) -> VibexResult<Self> {
+        let mut stmt = conn
+            .prepare_cached("SELECT version FROM schema_migrations")
+            .map_err(storage_err(
+                "migration_lookup_failed",
+                "failed to inspect migration state",
+            ))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(storage_err(
+                "migration_lookup_failed",
+                "failed to inspect migration state",
+            ))?;
+        let mut versions = HashSet::new();
+        for row in rows {
+            versions.insert(row.map_err(storage_err(
+                "migration_lookup_failed",
+                "failed to inspect migration state",
+            ))?);
+        }
+        Ok(Self {
+            versions,
+            applied: Vec::new(),
+        })
+    }
+
+    pub(crate) fn contains(&self, version: i64) -> bool {
+        self.versions.contains(&version)
+    }
+
+    pub(crate) fn record(&mut self, version: i64, name: &str) {
+        self.versions.insert(version);
+        self.applied.push(format!("{version}:{name}"));
+    }
+
+    pub(crate) fn record_label(&mut self, version: i64, label: String) {
+        self.versions.insert(version);
+        self.applied.push(label);
+    }
+
+    pub(crate) fn into_applied(self) -> Vec<String> {
+        self.applied
+    }
+}
+
 pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     conn.execute_batch(
         "
@@ -14162,10 +14278,9 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
         "failed to initialize migrations table",
     ))?;
 
-    let mut applied = Vec::new();
+    let mut migrations = AppliedMigrations::load(conn)?;
     for migration in MIGRATIONS {
-        let already_applied = migration_applied(conn, migration.version)?;
-        if already_applied {
+        if migrations.contains(migration.version) {
             continue;
         }
 
@@ -14189,44 +14304,44 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
             "migration_commit_failed",
             "failed to commit migration",
         ))?;
-        applied.push(format!("{}:{}", migration.version, migration.name));
+        migrations.record(migration.version, migration.name);
     }
 
-    apply_runtime_auth_source_table_rebuild(conn, &mut applied)?;
-    apply_usage_model_id_nullable_table_rebuild(conn, &mut applied)?;
-    apply_usage_counter_scope_column(conn, &mut applied)?;
-    apply_message_submission_runtime_policy(conn, &mut applied)?;
-    apply_mcp_server_env_and_headers(conn, &mut applied)?;
-    apply_custom_acp_agent_definitions(conn, &mut applied)?;
-    apply_agent_delegations(conn, &mut applied)?;
-    apply_session_title_lock(conn, &mut applied)?;
-    apply_local_history_import_index(conn, &mut applied)?;
-    apply_skill_body_column(conn, &mut applied)?;
-    apply_runtime_identity(conn, &mut applied)?;
-    apply_browser_audit(conn, &mut applied)?;
-    apply_drop_duplicate_timeline_index(conn, &mut applied)?;
-    apply_browser_origin_grants(conn, &mut applied)?;
-    apply_prompt_usage_table(conn, &mut applied)?;
-    apply_computer_use(conn, &mut applied)?;
-    apply_vibex_use(conn, &mut applied)?;
-    vibex_use::budget::migrate(conn, &mut applied)?;
-    model_gateway::migrate(conn, &mut applied)?;
-    model_gateway::migrate_route_trace(conn, &mut applied)?;
-    model_gateway::migrate_gateway_agents(conn, &mut applied)?;
-    apply_model_routes(conn, &mut applied)?;
-    apply_binding_launch_fields(conn, &mut applied)?;
-    apply_route_launch_policy(conn, &mut applied)?;
-    apply_binding_provider_options_repair(conn, &mut applied)?;
-    apply_bound_provider_kind_repair(conn, &mut applied)?;
-    apply_runtime_profile_acp_catalog(conn, &mut applied)?;
-    apply_v2_authority_cutover(conn, &mut applied)?;
-    apply_drop_local_default_placeholders(conn, &mut applied)?;
-    apply_binding_provider_optional(conn, &mut applied)?;
-    apply_runtime_auth_source_route_shape(conn, &mut applied)?;
-    model_gateway::migrate_retire_gateway_inputs(conn, &mut applied)?;
-    apply_gateway_profile_kind_repair(conn, &mut applied)?;
-    model_gateway::migrate_endpoint_protocol(conn, &mut applied)?;
-    apply_route_failover(conn, &mut applied)?;
+    apply_runtime_auth_source_table_rebuild(conn, &mut migrations)?;
+    apply_usage_model_id_nullable_table_rebuild(conn, &mut migrations)?;
+    apply_usage_counter_scope_column(conn, &mut migrations)?;
+    apply_message_submission_runtime_policy(conn, &mut migrations)?;
+    apply_mcp_server_env_and_headers(conn, &mut migrations)?;
+    apply_custom_acp_agent_definitions(conn, &mut migrations)?;
+    apply_agent_delegations(conn, &mut migrations)?;
+    apply_session_title_lock(conn, &mut migrations)?;
+    apply_local_history_import_index(conn, &mut migrations)?;
+    apply_skill_body_column(conn, &mut migrations)?;
+    apply_runtime_identity(conn, &mut migrations)?;
+    apply_browser_audit(conn, &mut migrations)?;
+    apply_drop_duplicate_timeline_index(conn, &mut migrations)?;
+    apply_browser_origin_grants(conn, &mut migrations)?;
+    apply_prompt_usage_table(conn, &mut migrations)?;
+    apply_computer_use(conn, &mut migrations)?;
+    apply_vibex_use(conn, &mut migrations)?;
+    vibex_use::budget::migrate(conn, &mut migrations)?;
+    model_gateway::migrate(conn, &mut migrations)?;
+    model_gateway::migrate_route_trace(conn, &mut migrations)?;
+    model_gateway::migrate_gateway_agents(conn, &mut migrations)?;
+    apply_model_routes(conn, &mut migrations)?;
+    apply_binding_launch_fields(conn, &mut migrations)?;
+    apply_route_launch_policy(conn, &mut migrations)?;
+    apply_binding_provider_options_repair(conn, &mut migrations)?;
+    apply_bound_provider_kind_repair(conn, &mut migrations)?;
+    apply_runtime_profile_acp_catalog(conn, &mut migrations)?;
+    apply_v2_authority_cutover(conn, &mut migrations)?;
+    apply_drop_local_default_placeholders(conn, &mut migrations)?;
+    apply_binding_provider_optional(conn, &mut migrations)?;
+    apply_runtime_auth_source_route_shape(conn, &mut migrations)?;
+    model_gateway::migrate_retire_gateway_inputs(conn, &mut migrations)?;
+    apply_gateway_profile_kind_repair(conn, &mut migrations)?;
+    model_gateway::migrate_endpoint_protocol(conn, &mut migrations)?;
+    apply_route_failover(conn, &mut migrations)?;
 
     // Seeding the per-kind placeholders used to happen here, before the backfill,
     // so a caller always had a Provider id to fall back on. They are gone: a missing
@@ -14242,71 +14357,71 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     // The unified default reads the bindings the compatibility backfill above
     // creates, so it runs after them rather than in the middle of the recorded
     // migration list.
-    apply_agent_model_source_defaults(conn, &mut applied)?;
-    provider_projection::migrate_provider_metadata(conn, &mut applied)?;
+    apply_agent_model_source_defaults(conn, &mut migrations)?;
+    provider_projection::migrate_provider_metadata(conn, &mut migrations)?;
     // Model-group columns come after the recorded tail so a database migrated
     // from an older build reports an ascending version list. The migration
     // itself is column-by-column, so a rewound version row over an existing
     // schema is safe to re-run.
-    apply_model_group_routing(conn, &mut applied)?;
-    apply_retire_provider_groups(conn, &mut applied)?;
+    apply_model_group_routing(conn, &mut migrations)?;
+    apply_retire_provider_groups(conn, &mut migrations)?;
     // Recorded after the older tail so a migrated database reports an
     // ascending version list; the discovery index has no dependency on the
     // Provider work above it.
-    apply_agent_discovery_latest_only(conn, &mut applied)?;
-    apply_session_tool_settings(conn, &mut applied)?;
+    apply_agent_discovery_latest_only(conn, &mut migrations)?;
+    apply_session_tool_settings(conn, &mut migrations)?;
     // The preset writes the session header when a Provider is created, but a
     // record that predates that rule still points at the gateway without one.
     // Recorded after the older tail so a migrated database reports an ascending
     // version list; it needs the v2 Provider rows the backfill above creates.
-    provider_projection::migrate_opencode_session_header(conn, &mut applied)?;
+    provider_projection::migrate_opencode_session_header(conn, &mut migrations)?;
     // Terminal-mode sessions keep the same `agent_sessions` row and add the
     // terminal they run in beside it, so the column and the link table are
     // recorded last and independent of the ACP tables above.
-    apply_session_transport(conn, &mut applied)?;
-    apply_im_chat_channels(conn, &mut applied)?;
+    apply_session_transport(conn, &mut migrations)?;
+    apply_im_chat_channels(conn, &mut migrations)?;
     // A provider names a session from the prompt it was sent, and the
     // authority instructions that open a prompt used to be reported back as
     // the name; recorded last because it only repairs titles the earlier
     // migrations made possible.
-    apply_session_title_instruction_echo(conn, &mut applied)?;
-    apply_cloned_session_runtime_hints(conn, &mut applied)?;
-    apply_operator_access(conn, &mut applied)?;
-    apply_ui_surfaces(conn, &mut applied)?;
-    apply_ui_surfaces_pin(conn, &mut applied)?;
-    apply_bots(conn, &mut applied)?;
-    apply_timeline_session_timestamp_index(conn, &mut applied)?;
+    apply_session_title_instruction_echo(conn, &mut migrations)?;
+    apply_cloned_session_runtime_hints(conn, &mut migrations)?;
+    apply_operator_access(conn, &mut migrations)?;
+    apply_ui_surfaces(conn, &mut migrations)?;
+    apply_ui_surfaces_pin(conn, &mut migrations)?;
+    apply_bots(conn, &mut migrations)?;
+    apply_timeline_session_timestamp_index(conn, &mut migrations)?;
     // Recorded after the timeline index so a migrated database reports an
     // ascending version list. It touches only the two runtime-option snapshot
     // tables, which no later step in this list reads.
-    apply_runtime_option_snapshot_adapter_identity(conn, &mut applied)?;
-    apply_forge_foundation(conn, &mut applied)?;
+    apply_runtime_option_snapshot_adapter_identity(conn, &mut migrations)?;
+    apply_forge_foundation(conn, &mut migrations)?;
     // Recorded last; it only adds a defaulted column to the two remote trust
     // tables, which nothing earlier in this list reads.
-    apply_remote_device_roles(conn, &mut applied)?;
+    apply_remote_device_roles(conn, &mut migrations)?;
     // Recorded last; it only adds a defaulted column to the remote audit log,
     // which nothing earlier in this list reads.
-    apply_remote_audit_event_count(conn, &mut applied)?;
-    apply_agent_program_preference(conn, &mut applied)?;
-    apply_forge_repo_steward(conn, &mut applied)?;
-    apply_zero_config_bootstrap_and_auth_metadata(conn, &mut applied)?;
-    apply_forge_steward_workflows_and_review_cache(conn, &mut applied)?;
-    compute_jobs::apply_compute_jobs(conn, &mut applied)?;
-    apply_bot_cross_instance_orchestration(conn, &mut applied)?;
-    apply_session_side_chats(conn, &mut applied)?;
-    bot::apply_unlock_bot_direct_topic_placeholder_titles(conn, &mut applied)?;
-    apply_timeline_provider_correlation_index(conn, &mut applied)?;
+    apply_remote_audit_event_count(conn, &mut migrations)?;
+    apply_agent_program_preference(conn, &mut migrations)?;
+    apply_forge_repo_steward(conn, &mut migrations)?;
+    apply_zero_config_bootstrap_and_auth_metadata(conn, &mut migrations)?;
+    apply_forge_steward_workflows_and_review_cache(conn, &mut migrations)?;
+    compute_jobs::apply_compute_jobs(conn, &mut migrations)?;
+    apply_bot_cross_instance_orchestration(conn, &mut migrations)?;
+    apply_session_side_chats(conn, &mut migrations)?;
+    bot::apply_unlock_bot_direct_topic_placeholder_titles(conn, &mut migrations)?;
+    apply_timeline_provider_correlation_index(conn, &mut migrations)?;
     // Recorded last; a new table keyed by the timeline rows it extends,
     // which nothing earlier in this list reads.
-    timeline_detail::apply_timeline_item_details(conn, &mut applied)?;
-    apply_bot_peer_link_collaboration(conn, &mut applied)?;
-    plugin::apply_plugin_system(conn, &mut applied)?;
-    apply_forge_github_app_identity(conn, &mut applied)?;
-    apply_bot_peer_direct_messages(conn, &mut applied)?;
-    cloud_assistant::apply_cloud_assistants(conn, &mut applied)?;
-    cloud_assistant::apply_cloud_assistants_phase2(conn, &mut applied)?;
-    apply_automation_graph_runtime_v2(conn, &mut applied)?;
-    Ok(applied)
+    timeline_detail::apply_timeline_item_details(conn, &mut migrations)?;
+    apply_bot_peer_link_collaboration(conn, &mut migrations)?;
+    plugin::apply_plugin_system(conn, &mut migrations)?;
+    apply_forge_github_app_identity(conn, &mut migrations)?;
+    apply_bot_peer_direct_messages(conn, &mut migrations)?;
+    cloud_assistant::apply_cloud_assistants(conn, &mut migrations)?;
+    cloud_assistant::apply_cloud_assistants_phase2(conn, &mut migrations)?;
+    apply_automation_graph_runtime_v2(conn, &mut migrations)?;
+    Ok(migrations.into_applied())
 }
 
 /// Extends automation run and step rows with per-run task input, step retry
@@ -14314,11 +14429,11 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
 /// handoff.
 fn apply_automation_graph_runtime_v2(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 117;
     const NAME: &str = "automation_graph_runtime_v2";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -14387,7 +14502,7 @@ fn apply_automation_graph_runtime_v2(
         "migration_commit_failed",
         "failed to commit automation_graph_runtime_v2 migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -14395,10 +14510,13 @@ fn apply_automation_graph_runtime_v2(
 /// attached to their parent conversation and never appear as top-level
 /// conversations on desktop, remote mirrors, mobile, or TUI. Also backfills
 /// legacy side-chat rows created before this table existed.
-fn apply_session_side_chats(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_session_side_chats(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 107;
     const NAME: &str = "session_side_chats";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -14455,7 +14573,7 @@ fn apply_session_side_chats(conn: &mut Connection, applied: &mut Vec<String>) ->
         "migration_commit_failed",
         "failed to commit session side-chat migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -14466,11 +14584,11 @@ fn apply_session_side_chats(conn: &mut Connection, applied: &mut Vec<String>) ->
 /// selections.
 fn apply_zero_config_bootstrap_and_auth_metadata(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 103;
     const NAME: &str = "zero_config_bootstrap_and_auth_metadata";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -14556,7 +14674,7 @@ fn apply_zero_config_bootstrap_and_auth_metadata(
         "migration_commit_failed",
         "failed to commit zero-config bootstrap migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -14566,11 +14684,11 @@ fn apply_zero_config_bootstrap_and_auth_metadata(
 /// new installations default to preferring user-installed CLIs.
 fn apply_agent_program_preference(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 101;
     const NAME: &str = "agent_program_preference";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -14727,7 +14845,7 @@ fn apply_agent_program_preference(
         "migration_commit_failed",
         "failed to commit agent program preference migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -14739,11 +14857,11 @@ fn apply_agent_program_preference(
 /// is what the column default says, so older history reads unchanged.
 fn apply_remote_audit_event_count(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 100;
     const NAME: &str = "remote_audit_event_count";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -14779,17 +14897,20 @@ fn apply_remote_audit_event_count(
         "migration_commit_failed",
         "failed to commit remote audit event count migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
 /// Adds the compute-worker role to paired devices and to the pairing codes and
 /// offers that mint them. Every existing row is a client, which is what the
 /// column default says.
-fn apply_remote_device_roles(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_remote_device_roles(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 99;
     const NAME: &str = "remote_device_roles";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -14827,7 +14948,7 @@ fn apply_remote_device_roles(conn: &mut Connection, applied: &mut Vec<String>) -
         "migration_commit_failed",
         "failed to commit remote device role migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -14836,11 +14957,11 @@ fn apply_remote_device_roles(conn: &mut Connection, applied: &mut Vec<String>) -
 /// B-tree seek instead of scanning every timeline row for each session.
 fn apply_timeline_session_timestamp_index(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 96;
     const NAME: &str = "timeline_session_timestamp_index";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -14870,7 +14991,7 @@ fn apply_timeline_session_timestamp_index(
         "migration_commit_failed",
         "failed to commit timeline session timestamp index migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -14880,11 +15001,11 @@ fn apply_timeline_session_timestamp_index(
 /// session's timeline.
 fn apply_timeline_provider_correlation_index(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 109;
     const NAME: &str = "timeline_provider_correlation_index";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -14915,7 +15036,7 @@ fn apply_timeline_provider_correlation_index(
         "migration_commit_failed",
         "failed to commit timeline provider correlation index migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -14935,11 +15056,11 @@ fn apply_timeline_provider_correlation_index(
 /// really carried.
 fn apply_runtime_option_snapshot_adapter_identity(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 97;
     const NAME: &str = "runtime_option_snapshot_adapter_identity";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -14984,7 +15105,7 @@ fn apply_runtime_option_snapshot_adapter_identity(
         "migration_commit_failed",
         "failed to commit runtime option snapshot adapter identity migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15005,11 +15126,11 @@ fn apply_runtime_option_snapshot_adapter_identity(
 /// rename, restore the indexes.
 fn apply_binding_provider_optional(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 75;
     const NAME: &str = "binding_provider_optional";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.pragma_update(None, "foreign_keys", false)
@@ -15110,7 +15231,7 @@ fn apply_binding_provider_optional(
         "migration_record_failed",
         "failed to record the binding provider rebuild",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15131,11 +15252,11 @@ fn apply_binding_provider_optional(
 /// must for an Agent account.
 fn apply_runtime_auth_source_route_shape(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 76;
     const NAME: &str = "runtime_auth_source_route_shape";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     // Foreign keys must be off outside the transaction: the rebuild drops and
@@ -15473,7 +15594,7 @@ fn apply_runtime_auth_source_route_shape(
         "migration_record_failed",
         "failed to record the runtime auth source route migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15485,11 +15606,11 @@ fn apply_runtime_auth_source_route_shape(
 /// replace the one row, and this migration collapses the existing history.
 fn apply_agent_discovery_latest_only(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 85;
     const NAME: &str = "agent_discovery_latest_only";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch(
@@ -15524,7 +15645,7 @@ fn apply_agent_discovery_latest_only(
         "migration_record_failed",
         "failed to record Agent discovery retention",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15541,11 +15662,11 @@ fn apply_agent_discovery_latest_only(
 /// was supposed to stop asking for it.
 fn apply_drop_local_default_placeholders(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 74;
     const NAME: &str = "drop_local_default_placeholders";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     // The binding and the shared record that projected from each placeholder go
@@ -15593,7 +15714,7 @@ fn apply_drop_local_default_placeholders(
         "migration_record_failed",
         "failed to record the local default removal",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15608,10 +15729,13 @@ fn apply_drop_local_default_placeholders(
 /// alone: it creates records that are missing, and repairs ones that were never
 /// written, but it does not overwrite one that already exists. Writing v2 first and
 /// projecting to v1 is then the only direction that changes anything.
-fn apply_v2_authority_cutover(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_v2_authority_cutover(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 73;
     const NAME: &str = "v2_authority_cutover";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     // Nothing to rewrite: the cutover is a recorded decision that the backfill
@@ -15624,7 +15748,7 @@ fn apply_v2_authority_cutover(conn: &mut Connection, applied: &mut Vec<String>) 
         "migration_record_failed",
         "failed to record the v2 authority cutover",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15637,11 +15761,11 @@ fn apply_v2_authority_cutover(conn: &mut Connection, applied: &mut Vec<String>) 
 /// reading the legacy row.
 fn apply_runtime_profile_acp_catalog(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 72;
     const NAME: &str = "runtime_profile_acp_catalog";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     for column in [
@@ -15677,7 +15801,7 @@ fn apply_runtime_profile_acp_catalog(
         "migration_record_failed",
         "failed to record the runtime Profile ACP catalogue migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15694,11 +15818,11 @@ fn apply_runtime_profile_acp_catalog(
 /// left alone.
 fn apply_bound_provider_kind_repair(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 71;
     const NAME: &str = "bound_provider_kind_repair";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute(
@@ -15725,7 +15849,7 @@ fn apply_bound_provider_kind_repair(
         "migration_record_failed",
         "failed to record the bound Provider kind repair",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15749,11 +15873,11 @@ fn apply_bound_provider_kind_repair(
 /// importer reads, so neither is this migration's business.
 fn apply_gateway_profile_kind_repair(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 78;
     const NAME: &str = "gateway_profile_kind_repair";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute(
@@ -15778,7 +15902,7 @@ fn apply_gateway_profile_kind_repair(
         "migration_record_failed",
         "failed to record the gateway Profile kind repair",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15792,7 +15916,7 @@ fn apply_gateway_profile_kind_repair(
 /// migration, and the empty object is rewritten to the type's actual empty form.
 fn apply_binding_provider_options_repair(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 70;
     const NAME: &str = "binding_provider_options_repair";
@@ -15811,7 +15935,7 @@ fn apply_binding_provider_options_repair(
         "binding_provider_options_repair_failed",
         "failed to repair binding provider options written with an empty default",
     ))?;
-    if !migration_applied(conn, VERSION)? {
+    if !migrations.contains(VERSION) {
         conn.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
             params![VERSION, NAME, unix_timestamp_ms()],
@@ -15820,7 +15944,7 @@ fn apply_binding_provider_options_repair(
             "migration_record_failed",
             "failed to record the binding provider options repair",
         ))?;
-        applied.push(format!("{VERSION}:{NAME}"));
+        migrations.record(VERSION, NAME);
     }
     Ok(())
 }
@@ -15831,10 +15955,13 @@ fn apply_binding_provider_options_repair(
 /// routes over the same Providers may want different conversation pinning, and a
 /// route naming several members needs its own ceiling because per-Key limits do
 /// not compose — three Keys with a limit each still allow three times the spend.
-fn apply_route_launch_policy(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_route_launch_policy(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 69;
     const NAME: &str = "route_launch_policy";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     for (column, definition) in [
@@ -15868,7 +15995,7 @@ fn apply_route_launch_policy(conn: &mut Connection, applied: &mut Vec<String>) -
         "migration_record_failed",
         "failed to record the route launch policy migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15878,10 +16005,13 @@ fn apply_route_launch_policy(conn: &mut Connection, applied: &mut Vec<String>) -
 /// how it leaves when that member fails. They are two halves of one decision and
 /// live on the same row for the same reason: a group of interchangeable clones
 /// wants to switch silently, while a group that mixes vendors wants to ask.
-fn apply_route_failover(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_route_failover(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 80;
     const NAME: &str = "route_failover";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let exists: i64 = conn
@@ -15912,7 +16042,7 @@ fn apply_route_failover(conn: &mut Connection, applied: &mut Vec<String>) -> Vib
         "migration_record_failed",
         "failed to record the route failover migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -15929,11 +16059,11 @@ fn apply_route_failover(conn: &mut Connection, applied: &mut Vec<String>) -> Vib
 /// `RouteKind::from_id`; this migration is what gives them a callable shape.
 fn apply_retire_provider_groups(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 84;
     const NAME: &str = "retire_provider_groups";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -16143,7 +16273,7 @@ fn apply_retire_provider_groups(
         "migration_commit_failed",
         "failed to commit the provider group retirement migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -16190,10 +16320,13 @@ fn unique_route_group_model_id(base: &str, taken: &BTreeSet<String>) -> String {
 /// groups publishing the same virtual model: the service checks first for a
 /// readable error, but a direct write that skipped it would otherwise make the
 /// gateway catalogue ambiguous.
-fn apply_model_group_routing(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_model_group_routing(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 83;
     const NAME: &str = "model_group_routing";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -16314,7 +16447,7 @@ fn apply_model_group_routing(conn: &mut Connection, applied: &mut Vec<String>) -
         "migration_commit_failed",
         "failed to commit the model group routing migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 ///
@@ -16326,11 +16459,11 @@ fn apply_model_group_routing(conn: &mut Connection, applied: &mut Vec<String>) -
 /// own.
 fn apply_binding_launch_fields(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 68;
     const NAME: &str = "binding_launch_fields";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     // Added one at a time: `ALTER TABLE ... ADD COLUMN` has no `IF NOT EXISTS`
@@ -16389,7 +16522,7 @@ fn apply_binding_launch_fields(
         "migration_record_failed",
         "failed to record the binding launch fields migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -16399,10 +16532,13 @@ fn apply_binding_launch_fields(
 /// one route can serve several Agents. The partial unique index is the last
 /// fence against an Agent holding two defaults: the write path demotes the old
 /// one, but a direct write that skips it would otherwise leave two.
-fn apply_model_routes(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_model_routes(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 67;
     const NAME: &str = "model_routes";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch(
@@ -16473,17 +16609,17 @@ fn apply_model_routes(conn: &mut Connection, applied: &mut Vec<String>) -> Vibex
         "migration_record_failed",
         "failed to record the model route migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
 fn apply_local_history_import_index(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 54;
     const NAME: &str = "local_history_import_index";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch(
@@ -16514,7 +16650,7 @@ fn apply_local_history_import_index(
         "migration_record_failed",
         "failed to record local history import migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -16524,10 +16660,13 @@ fn apply_local_history_import_index(
 /// `source_uri`; a `Manual` Skill has no folder, and `content_preview` is a
 /// 2 KiB summary. Native Skill export has to write the whole manifest, so the
 /// full text needs a column of its own.
-fn apply_skill_body_column(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_skill_body_column(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 55;
     const NAME: &str = "skill_body";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     // `ALTER TABLE ... ADD COLUMN` is not idempotent, so the version check above
@@ -16545,7 +16684,7 @@ fn apply_skill_body_column(conn: &mut Connection, applied: &mut Vec<String>) -> 
         "migration_record_failed",
         "failed to record Skill body migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -16555,10 +16694,13 @@ fn apply_skill_body_column(conn: &mut Connection, applied: &mut Vec<String>) -> 
 /// and be readable by every client handshake, so it lives in the authority's
 /// database beside the device trust store. A single row keyed by a constant is
 /// enough — there is exactly one runtime per database.
-fn apply_runtime_identity(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_runtime_identity(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 56;
     const NAME: &str = "runtime_identity";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch(
@@ -16582,7 +16724,7 @@ fn apply_runtime_identity(conn: &mut Connection, applied: &mut Vec<String>) -> V
         "migration_record_failed",
         "failed to record the runtime identity migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -16591,10 +16733,13 @@ fn apply_runtime_identity(conn: &mut Connection, applied: &mut Vec<String>) -> V
 ///
 /// The browser layer has no shared permission policy store to lean on, so a
 /// remembered `AlwaysAllowForSession` decision has to be durable here instead.
-fn apply_browser_audit(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_browser_audit(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 57;
     const NAME: &str = "browser_audit";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch(
@@ -16640,7 +16785,7 @@ fn apply_browser_audit(conn: &mut Connection, applied: &mut Vec<String>) -> Vibe
         "migration_record_failed",
         "failed to record the embedded browser migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -16653,11 +16798,11 @@ fn apply_browser_audit(conn: &mut Connection, applied: &mut Vec<String>) -> Vibe
 /// carry an origin are carried over.
 fn apply_browser_origin_grants(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 59;
     const NAME: &str = "browser_origin_grants";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -16694,7 +16839,7 @@ fn apply_browser_origin_grants(
         "migration_commit_failed",
         "failed to commit the browser origin grant migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -16704,10 +16849,13 @@ fn apply_browser_origin_grants(
 /// The computer-use layer drives applications the runtime did not author, so a
 /// remembered grant and a redacted record of what was done both have to be
 /// durable here instead of in a shared permission policy store.
-fn apply_computer_use(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_computer_use(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 61;
     const NAME: &str = "computer_use";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch(
@@ -16757,7 +16905,7 @@ fn apply_computer_use(conn: &mut Connection, applied: &mut Vec<String>) -> Vibex
         "migration_record_failed",
         "failed to record the computer-use migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -16767,10 +16915,13 @@ fn apply_computer_use(conn: &mut Connection, applied: &mut Vec<String>) -> Vibex
 /// quick phrases by how often the user picked them. That count is behavioural
 /// state about a Prompt rather than part of its definition, so it lives in a
 /// table of its own instead of widening the Prompt contract clients receive.
-fn apply_prompt_usage_table(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_prompt_usage_table(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 60;
     const NAME: &str = "prompt_usage";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch(
@@ -16796,17 +16947,17 @@ fn apply_prompt_usage_table(conn: &mut Connection, applied: &mut Vec<String>) ->
         "migration_record_failed",
         "failed to record the prompt usage migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
 fn apply_custom_acp_agent_definitions(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 51;
     const NAME: &str = "custom_acp_agent_definitions";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute_batch(
@@ -16832,14 +16983,17 @@ fn apply_custom_acp_agent_definitions(
         "migration_record_failed",
         "failed to record custom Agent migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
-fn apply_agent_delegations(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_agent_delegations(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 52;
     const NAME: &str = "agent_delegations";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -16887,7 +17041,7 @@ fn apply_agent_delegations(conn: &mut Connection, applied: &mut Vec<String>) -> 
         "migration_commit_failed",
         "failed to commit Agent delegation migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -16901,10 +17055,10 @@ fn apply_agent_delegations(conn: &mut Connection, applied: &mut Vec<String>) -> 
 /// contract never had. `task_phase` is backfilled from the compatibility
 /// `status` column and then maintained by the same transition helper, so the
 /// two can never disagree.
-fn apply_vibex_use(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_vibex_use(conn: &mut Connection, migrations: &mut AppliedMigrations) -> VibexResult<()> {
     const VERSION: i64 = 62;
     const NAME: &str = "vibex_use";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -17135,7 +17289,7 @@ fn apply_vibex_use(conn: &mut Connection, applied: &mut Vec<String>) -> VibexRes
         "migration_commit_failed",
         "failed to commit the Vibex-use migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -17317,11 +17471,11 @@ fn session_tree_root(conn: &Connection, session_id: &str) -> VibexResult<String>
 /// primary-key index to fall back on.
 fn apply_drop_duplicate_timeline_index(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 58;
     const NAME: &str = "drop_duplicate_timeline_index";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -17345,7 +17499,7 @@ fn apply_drop_duplicate_timeline_index(
         "migration_commit_failed",
         "failed to commit the duplicate timeline index migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -17358,11 +17512,11 @@ fn apply_drop_duplicate_timeline_index(
 /// keep following their Agent exactly as they did before the upgrade.
 fn apply_session_tool_settings(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 86;
     const NAME: &str = "agent_session_tool_settings";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     // A database restored from a newer snapshot can already carry the column
@@ -17396,14 +17550,17 @@ fn apply_session_tool_settings(
         "migration_record_failed",
         "failed to record Agent session tool settings migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
-fn apply_session_title_lock(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_session_title_lock(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 53;
     const NAME: &str = "agent_session_title_lock";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     conn.execute(
@@ -17430,17 +17587,17 @@ fn apply_session_title_lock(conn: &mut Connection, applied: &mut Vec<String>) ->
         "migration_record_failed",
         "failed to record Agent session title lock migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
 fn apply_message_submission_runtime_policy(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 49;
     const NAME: &str = "message_submission_runtime_policy";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -17467,17 +17624,17 @@ fn apply_message_submission_runtime_policy(
         "migration_commit_failed",
         "failed to commit message submission runtime policy migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
 fn apply_runtime_auth_source_table_rebuild(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 46;
     const NAME: &str = "runtime_auth_source_nullable_legacy_columns";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -17829,17 +17986,17 @@ fn apply_runtime_auth_source_table_rebuild(
         ));
     migration_result?;
     enable_result?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
 fn apply_usage_model_id_nullable_table_rebuild(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 47;
     const NAME: &str = "agent_default_usage_model_nullable";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -18042,7 +18199,7 @@ fn apply_usage_model_id_nullable_table_rebuild(
         "migration_commit_failed",
         "failed to commit Agent usage model migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -18062,11 +18219,11 @@ fn apply_usage_model_id_nullable_table_rebuild(
 /// above, and a recorded version must match the order it ran in.
 fn apply_mcp_server_env_and_headers(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 50;
     const NAME: &str = "mcp_server_env_and_headers";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -18096,17 +18253,17 @@ fn apply_mcp_server_env_and_headers(
         "migration_commit_failed",
         "failed to commit MCP server env and header migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
 fn apply_usage_counter_scope_column(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 48;
     const NAME: &str = "agent_usage_counter_scope";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -18138,7 +18295,7 @@ fn apply_usage_counter_scope_column(
         "migration_commit_failed",
         "failed to commit Agent usage counter scope migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -18247,7 +18404,7 @@ pub(crate) fn append_timeline_in_transaction(
     let mut payload = payload;
     let full_detail = payload.take_full_detail();
     let sequence = tx
-        .query_row(
+        .query_row_cached(
             "
             SELECT COALESCE(MAX(sequence), 0) + 1
             FROM agent_timeline_items
@@ -18350,12 +18507,14 @@ fn restates_settled_tool_call(stored: &TimelinePayload, incoming: &TimelinePaylo
 }
 
 pub(crate) fn migration_applied(conn: &Connection, version: i64) -> VibexResult<bool> {
-    let value = conn
-        .query_row(
-            "SELECT 1 FROM schema_migrations WHERE version = ?1",
-            params![version],
-            |row| row.get::<_, i64>(0),
-        )
+    let mut stmt = conn
+        .prepare_cached("SELECT 1 FROM schema_migrations WHERE version = ?1")
+        .map_err(storage_err(
+            "migration_lookup_failed",
+            "failed to inspect migration state",
+        ))?;
+    let value = stmt
+        .query_row(params![version], |row| row.get::<_, i64>(0))
         .optional()
         .map_err(storage_err(
             "migration_lookup_failed",
@@ -21847,9 +22006,12 @@ mod tests {
             .unwrap();
             tx.commit().unwrap();
         }
-        let mut applied = Vec::new();
-        apply_runtime_auth_source_table_rebuild(&mut conn, &mut applied).unwrap();
-        assert_eq!(applied, ["46:runtime_auth_source_nullable_legacy_columns"]);
+        let mut migrations = AppliedMigrations::load(&conn).unwrap();
+        apply_runtime_auth_source_table_rebuild(&mut conn, &mut migrations).unwrap();
+        assert_eq!(
+            migrations.into_applied(),
+            ["46:runtime_auth_source_nullable_legacy_columns"]
+        );
         assert_eq!(current_schema_version(&conn).unwrap(), 46);
         // The repository always writes the tool map now. A database frozen at
         // v46 gains that column from every later migration, so the fixture
@@ -26467,9 +26629,9 @@ mod tests {
         )
         .unwrap();
 
-        let mut applied = Vec::new();
-        apply_session_title_lock(&mut conn, &mut applied).unwrap();
-        assert_eq!(applied, ["53:agent_session_title_lock"]);
+        let mut migrations = AppliedMigrations::load(&conn).unwrap();
+        apply_session_title_lock(&mut conn, &mut migrations).unwrap();
+        assert_eq!(migrations.into_applied(), ["53:agent_session_title_lock"]);
         let locked: i64 = conn
             .query_row(
                 "SELECT title_locked FROM agent_sessions WHERE session_id = 'legacy-session'",
@@ -26479,9 +26641,9 @@ mod tests {
             .unwrap();
         assert_eq!(locked, 1);
 
-        let mut reapplied = Vec::new();
+        let mut reapplied = AppliedMigrations::load(&conn).unwrap();
         apply_session_title_lock(&mut conn, &mut reapplied).unwrap();
-        assert!(reapplied.is_empty());
+        assert!(reapplied.into_applied().is_empty());
 
         cleanup_db(temp);
     }
@@ -26534,9 +26696,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut applied = Vec::new();
-        apply_session_title_instruction_echo(&mut conn, &mut applied).unwrap();
-        assert_eq!(applied, ["90:agent_session_title_instruction_echo"]);
+        let mut migrations = AppliedMigrations::load(&conn).unwrap();
+        apply_session_title_instruction_echo(&mut conn, &mut migrations).unwrap();
+        assert_eq!(
+            migrations.into_applied(),
+            ["90:agent_session_title_instruction_echo"]
+        );
 
         fn title(conn: &Connection, session_id: &str) -> String {
             conn.query_row(
@@ -26563,9 +26728,9 @@ mod tests {
             "Runtime instruction: a short emoji"
         );
 
-        let mut reapplied = Vec::new();
+        let mut reapplied = AppliedMigrations::load(&conn).unwrap();
         apply_session_title_instruction_echo(&mut conn, &mut reapplied).unwrap();
-        assert!(reapplied.is_empty());
+        assert!(reapplied.into_applied().is_empty());
         assert_eq!(title(&conn, "echoed"), "Fix the emoji reaction title");
 
         cleanup_db(temp);
@@ -31565,9 +31730,12 @@ mod tests {
         // prove the statement does the work rather than the schema.
         conn.execute("DELETE FROM schema_migrations WHERE version = 78", [])
             .unwrap();
-        let mut applied = Vec::new();
-        apply_gateway_profile_kind_repair(&mut conn, &mut applied).unwrap();
-        assert_eq!(applied, vec!["78:gateway_profile_kind_repair".to_string()]);
+        let mut migrations = AppliedMigrations::load(&conn).unwrap();
+        apply_gateway_profile_kind_repair(&mut conn, &mut migrations).unwrap();
+        assert_eq!(
+            migrations.into_applied(),
+            vec!["78:gateway_profile_kind_repair".to_string()]
+        );
 
         let kind_of = |id: &str| -> String {
             conn.query_row(
@@ -31591,9 +31759,9 @@ mod tests {
         );
 
         // Running again is a no-op, not a second application.
-        let mut applied = Vec::new();
-        apply_gateway_profile_kind_repair(&mut conn, &mut applied).unwrap();
-        assert!(applied.is_empty());
+        let mut migrations = AppliedMigrations::load(&conn).unwrap();
+        apply_gateway_profile_kind_repair(&mut conn, &mut migrations).unwrap();
+        assert!(migrations.into_applied().is_empty());
 
         drop(conn);
         cleanup_db(temp);
@@ -32375,10 +32543,13 @@ mod migration_regression_tests {
 /// The column therefore only carries the transport switch; the terminal's
 /// argv and identity live in `session_terminals`, which may be absent while the
 /// PTY is being restarted.
-fn apply_session_transport(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_session_transport(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 88;
     const NAME: &str = "agent_session_transport";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     // A database restored from a newer snapshot can already carry the column
@@ -32466,7 +32637,7 @@ fn apply_session_transport(conn: &mut Connection, applied: &mut Vec<String>) -> 
         "migration_record_failed",
         "failed to record the Agent session transport migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -32923,7 +33094,10 @@ fn map_session_terminal(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionTerm
 /// can already carry this version for an unrelated change, and trusting the
 /// slot alone then leaves the tables missing and every IM write failing with a
 /// storage error. The version row is recorded only while the slot is free.
-fn apply_im_chat_channels(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+fn apply_im_chat_channels(
+    conn: &mut Connection,
+    migrations: &mut AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 89;
     const NAME: &str = "im_chat_channels";
     let present = conn
@@ -33093,7 +33267,7 @@ fn apply_im_chat_channels(conn: &mut Connection, applied: &mut Vec<String>) -> V
         "migration_apply_failed",
         "failed to apply the IM channel migration",
     ))?;
-    let already_recorded = migration_applied(&tx, VERSION)?;
+    let already_recorded = migrations.contains(VERSION);
     if !already_recorded {
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
@@ -33109,7 +33283,7 @@ fn apply_im_chat_channels(conn: &mut Connection, applied: &mut Vec<String>) -> V
         "failed to commit the IM channel migration",
     ))?;
     if !already_recorded {
-        applied.push(format!("{VERSION}:{NAME}"));
+        migrations.record(VERSION, NAME);
     }
     Ok(())
 }
@@ -33126,11 +33300,11 @@ fn apply_im_chat_channels(conn: &mut Connection, applied: &mut Vec<String>) -> V
 /// locked title is a manual rename and is left alone.
 fn apply_session_title_instruction_echo(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 90;
     const NAME: &str = "agent_session_title_instruction_echo";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let echoed = {
@@ -33213,6 +33387,6 @@ fn apply_session_title_instruction_echo(
         "migration_commit_failed",
         "failed to commit the Agent session title repair migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }

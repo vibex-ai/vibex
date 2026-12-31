@@ -33,10 +33,10 @@ use vibex_core::{
     TimelineSource, VibexError, VibexResult, VibexSessionId, WorkspaceMode, unix_timestamp_ms,
 };
 use vibex_db::{
-    CURRENT_SCHEMA_VERSION, DbConnection, ImChannelRepository, ImChannelSecretRepository,
-    RecentFileRepository, ScheduledTaskRepository, SessionRepository, TimelineRepository,
-    WorkspaceRepository, apply_migrations, current_schema_version, default_database_path,
-    open_database,
+    CURRENT_SCHEMA_VERSION, DbConnection, DbConnectionPool, ImChannelRepository,
+    ImChannelSecretRepository, RecentFileRepository, ScheduledTaskRepository, SessionRepository,
+    TimelineRepository, WorkspaceRepository, apply_migrations, current_schema_version,
+    default_database_path, open_database,
 };
 use vibex_fs::WorkspaceFileService;
 use vibex_terminal::TerminalManager;
@@ -64,6 +64,7 @@ pub struct DiagnosticBundleServiceConfig {
 #[derive(Debug, Clone)]
 pub struct DiagnosticBundleService {
     config: DiagnosticBundleServiceConfig,
+    db_pool: DbConnectionPool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -100,16 +101,20 @@ impl DiagnosticBundleServiceConfig {
 
 impl DiagnosticBundleService {
     pub fn new(config: DiagnosticBundleServiceConfig) -> Self {
-        Self { config }
+        let db_pool = DbConnectionPool::new(&config.db_path);
+        Self::with_pool(config, db_pool)
+    }
+
+    pub fn with_pool(config: DiagnosticBundleServiceConfig, db_pool: DbConnectionPool) -> Self {
+        Self { config, db_pool }
     }
 
     pub fn export_bundle(&self, request: DiagnosticBundleRequest) -> VibexResult<DiagnosticBundle> {
         let limit = bounded_limit(request.record_limit);
         let include_smoke_references = request.include_smoke_references.unwrap_or(true);
-        let mut conn = open_database(&self.config.db_path)?;
-        apply_migrations(&mut conn)?;
+        let conn = self.db_pool.open_migrated()?;
 
-        let provider_service = ProviderConfigService::new(self.config.db_path.clone());
+        let provider_service = ProviderConfigService::with_pool(self.db_pool.clone());
         let health_summaries = provider_service.list_health_summaries()?;
         let capability_summaries = provider_service.list_capability_summaries()?;
         let usage_summaries = provider_service.list_usage_summaries(ProviderUsageListRequest {

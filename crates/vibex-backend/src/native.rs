@@ -4892,9 +4892,10 @@ impl ManagementBackend for NativeBackend {
             let payload = request.payload;
             let service = runtime.model_gateway();
             let provider = runtime.providers().service();
-            let current = vibex_db::ModelGatewaySettingsRepository::get_or_create(
-                &vibex_db::open_database(service.database_path())?,
-            )?;
+            let current = {
+                let conn = service.database_pool().open_migrated()?;
+                vibex_db::ModelGatewaySettingsRepository::get_or_create(&conn)?
+            };
             // A Key command names a Provider and a Key; both have to be real
             // and still named by an enabled group before anything is written,
             // so a typo cannot create a state row for a Key that does not
@@ -4961,8 +4962,7 @@ impl ManagementBackend for NativeBackend {
             next.display_name = payload.display_name;
             next.policy = policy;
             next.revision = payload.expected_revision.saturating_add(1);
-            let mut connection = vibex_db::open_database(service.database_path())?;
-            vibex_db::apply_migrations(&mut connection)?;
+            let connection = service.database_pool().open_migrated()?;
             vibex_db::ModelGatewaySettingsRepository::update(
                 &connection,
                 &next,
@@ -5043,8 +5043,7 @@ impl ManagementBackend for NativeBackend {
             runtime.ensure_accepting_actions()?;
             let service = runtime.model_gateway();
             let provider = runtime.providers().service();
-            let mut connection = vibex_db::open_database(service.database_path())?;
-            vibex_db::apply_migrations(&mut connection)?;
+            let connection = service.database_pool().open_migrated()?;
             let current = vibex_db::ModelGatewaySettingsRepository::get_or_create(&connection)?;
             let mut next = current.clone();
             next.policy.enabled = enabled;

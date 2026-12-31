@@ -4,6 +4,7 @@
 //! settlement records for `UiSurface` timeline cards across desktop, mobile,
 //! terminal, and IM clients.
 
+use crate::CachedConnectionExt as _;
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -16,7 +17,7 @@ use vibex_core::{
 };
 
 use crate::{
-    enum_from_db_sql, enum_to_db, json_to_db, migration_applied, optional_json_from_db_sql,
+    AppliedMigrations, enum_from_db_sql, enum_to_db, json_to_db, optional_json_from_db_sql,
     parse_id_sql, parse_optional_id_sql, storage_err,
 };
 
@@ -86,11 +87,11 @@ fn ui_surface_tables_present(conn: &Connection) -> VibexResult<bool> {
 /// Schema migration `93:ui_surfaces`.
 pub(crate) fn apply_ui_surfaces(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 93;
     const NAME: &str = "ui_surfaces";
-    if migration_applied(conn, VERSION)? && ui_surface_tables_present(conn)? {
+    if migrations.contains(VERSION) && ui_surface_tables_present(conn)? {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -103,7 +104,7 @@ pub(crate) fn apply_ui_surfaces(
             "failed to apply ui_surfaces migration",
         ))?;
     let now_ms = unix_timestamp_ms();
-    let already_recorded = migration_applied(&tx, VERSION)?;
+    let already_recorded = migrations.contains(VERSION);
     if !already_recorded {
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
@@ -119,7 +120,7 @@ pub(crate) fn apply_ui_surfaces(
         "failed to commit ui_surfaces migration",
     ))?;
     if !already_recorded {
-        applied.push(format!("{VERSION}:{NAME}"));
+        migrations.record(VERSION, NAME);
     }
     Ok(())
 }
@@ -153,13 +154,13 @@ fn ui_surfaces_has_column(conn: &Connection, column: &str) -> VibexResult<bool> 
 /// columns for Saved / Pinned UI views.
 pub(crate) fn apply_ui_surfaces_pin(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 94;
     const NAME: &str = "ui_surfaces_pin";
     let has_pinned = ui_surfaces_has_column(conn, "pinned")?;
     let has_pinned_at = ui_surfaces_has_column(conn, "pinned_at_ms")?;
-    if migration_applied(conn, VERSION)? && has_pinned && has_pinned_at {
+    if migrations.contains(VERSION) && has_pinned && has_pinned_at {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -196,7 +197,7 @@ pub(crate) fn apply_ui_surfaces_pin(
         "failed to create idx_ui_surfaces_session_pinned index",
     ))?;
     let now_ms = unix_timestamp_ms();
-    let already_recorded = migration_applied(&tx, VERSION)?;
+    let already_recorded = migrations.contains(VERSION);
     if !already_recorded {
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
@@ -212,7 +213,7 @@ pub(crate) fn apply_ui_surfaces_pin(
         "failed to commit ui_surfaces_pin migration",
     ))?;
     if !already_recorded {
-        applied.push(format!("{VERSION}:{NAME}"));
+        migrations.record(VERSION, NAME);
     }
     Ok(())
 }
@@ -414,7 +415,7 @@ impl UiSurfaceRepository {
                 "failed to start ui_surface insert transaction",
             ))?;
 
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO ui_surfaces (
                 id, session_id, turn_id, mode, interaction, status, title, subtitle,
@@ -446,7 +447,7 @@ impl UiSurfaceRepository {
             "failed to insert ui_surface record",
         ))?;
 
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO ui_surface_revisions (
                 surface_id, revision, spec_json, fallback_markdown, created_at_ms
@@ -466,7 +467,7 @@ impl UiSurfaceRepository {
         ))?;
 
         let record = tx
-            .query_row(
+            .query_row_cached_fixed_sql(
                 &format!("SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces WHERE id = ?1"),
                 params![payload.surface_id.as_str()],
                 Self::from_row,
@@ -495,7 +496,7 @@ impl UiSurfaceRepository {
             ))?;
 
         let existing = tx
-            .query_row(
+            .query_row_cached_fixed_sql(
                 &format!("SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces WHERE id = ?1"),
                 params![update.surface_id.as_str()],
                 Self::from_row,
@@ -529,7 +530,7 @@ impl UiSurfaceRepository {
         let html_meta_json = next_html_meta.as_ref().map(json_to_db).transpose()?;
         let now_ms = unix_timestamp_ms();
 
-        tx.execute(
+        tx.execute_cached(
             "
             UPDATE ui_surfaces
                SET title = ?1,
@@ -559,7 +560,7 @@ impl UiSurfaceRepository {
             "failed to update ui_surface revision",
         ))?;
 
-        tx.execute(
+        tx.execute_cached(
             "
             INSERT INTO ui_surface_revisions (
                 surface_id, revision, spec_json, fallback_markdown, created_at_ms
@@ -579,7 +580,7 @@ impl UiSurfaceRepository {
         ))?;
 
         let record = tx
-            .query_row(
+            .query_row_cached_fixed_sql(
                 &format!("SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces WHERE id = ?1"),
                 params![update.surface_id.as_str()],
                 Self::from_row,
@@ -600,7 +601,7 @@ impl UiSurfaceRepository {
         conn: &Connection,
         surface_id: &UiSurfaceId,
     ) -> VibexResult<Option<UiSurfaceRecord>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!("SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces WHERE id = ?1"),
             params![surface_id.as_str()],
             Self::from_row,
@@ -675,7 +676,7 @@ impl UiSurfaceRepository {
             ))?;
 
         let Some(existing) = tx
-            .query_row(
+            .query_row_cached_fixed_sql(
                 &format!("SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces WHERE id = ?1"),
                 params![request.surface_id.as_str()],
                 Self::from_row,
@@ -713,7 +714,7 @@ impl UiSurfaceRepository {
         let current_status_str = enum_to_db(&existing.status)?;
 
         let updated = tx
-            .execute(
+            .execute_cached(
                 "
                 UPDATE ui_surfaces
                    SET status = ?1,
@@ -748,7 +749,7 @@ impl UiSurfaceRepository {
             ))?;
 
         let record = tx
-            .query_row(
+            .query_row_cached_fixed_sql(
                 &format!("SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces WHERE id = ?1"),
                 params![request.surface_id.as_str()],
                 Self::from_row,
@@ -817,7 +818,7 @@ impl UiSurfaceRepository {
         let mut dismissed = Vec::with_capacity(waiting_ids.len());
         for surface_id in waiting_ids {
             let changed = tx
-                .execute(
+                .execute_cached(
                     "
                     UPDATE ui_surfaces
                        SET status = ?1,
@@ -843,7 +844,7 @@ impl UiSurfaceRepository {
                 ))?;
             if changed > 0 {
                 let record = tx
-                    .query_row(
+                    .query_row_cached_fixed_sql(
                         &format!("SELECT {SELECT_SURFACE_COLUMNS} FROM ui_surfaces WHERE id = ?1"),
                         params![surface_id],
                         Self::from_row,
@@ -873,7 +874,7 @@ impl UiSurfaceRepository {
         let pinned_int: i64 = if pinned { 1 } else { 0 };
         let pinned_at_ms: Option<i64> = if pinned { Some(now_ms) } else { None };
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE ui_surfaces \
                  SET pinned = ?1, pinned_at_ms = ?2, updated_at_ms = ?3 \
                  WHERE id = ?4",

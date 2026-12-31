@@ -57,11 +57,14 @@ use vibex_core::{
     RemoteDevicePermissionLevel, RemoteDeviceRole, RemoteDeviceStatus, RemoteRetryClass, RequestId,
     VibexError, VibexResult, unix_timestamp_ms,
 };
-use vibex_db::{DbConnection, RemoteAuditRepository, RemoteDeviceRecord, RemoteDeviceRepository};
-
-use super::{
-    RemoteTrustService, audit_target_for_action, hash_secret, open_migrated_database, remote_error,
+use vibex_db::{
+    DbConnection, DbConnectionPool, RemoteAuditRepository, RemoteDeviceRecord,
+    RemoteDeviceRepository,
 };
+
+#[cfg(test)]
+use super::open_migrated_database;
+use super::{RemoteTrustService, audit_target_for_action, hash_secret, remote_error};
 
 /// How often a connection may write its device's `last_seen`.
 pub(crate) const LAST_SEEN_WRITE_INTERVAL_MS: i64 = 30_000;
@@ -276,6 +279,7 @@ struct State {
 
 struct Inner {
     db_path: PathBuf,
+    db_pool: DbConnectionPool,
     device_id: DeviceId,
     token_hash: String,
     /// Subscribed before the store was read at establishment, so every bump
@@ -307,9 +311,18 @@ impl ConnectionAuth {
     /// authenticated `proof`. Reads the store once and writes nothing on
     /// success: the authentication that admitted the connection is what wrote
     /// its `DeviceAuthenticated` row and `last_seen`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn establish(
         conn: &DbConnection,
         db_path: &Path,
+        proof: &RemoteAuthProof,
+    ) -> VibexResult<Self> {
+        Self::establish_with_pool(conn, DbConnectionPool::new(db_path), proof)
+    }
+
+    pub(crate) fn establish_with_pool(
+        conn: &DbConnection,
+        db_pool: DbConnectionPool,
         proof: &RemoteAuthProof,
     ) -> VibexResult<Self> {
         let epoch_guard = EpochSubscriptionGuard::subscribe(&proof.device_id);
@@ -328,9 +341,11 @@ impl ConnectionAuth {
         let last_seen = record.detail.last_seen_at_ms.unwrap_or(i64::MIN);
         let (rejected, _) = watch::channel(None);
         let epoch_seen = epoch_guard.into_receiver();
+        let db_path = db_pool.db_path().to_path_buf();
         Ok(Self {
             inner: Arc::new(Inner {
-                db_path: db_path.to_path_buf(),
+                db_path,
+                db_pool,
                 device_id: proof.device_id.clone(),
                 token_hash,
                 epoch_seen: Some(epoch_seen),
@@ -580,7 +595,7 @@ impl ConnectionAuth {
             (due, reschedule)
         };
         if !due.is_empty()
-            && let Ok(conn) = open_migrated_database(&self.inner.db_path)
+            && let Ok(conn) = self.inner.db_pool.open_migrated()
         {
             let _ = self.inner.write_reads(&conn, due);
         }
@@ -658,7 +673,7 @@ impl Inner {
         if !create_database && !self.db_path.exists() {
             return Ok(());
         }
-        let conn = match open_migrated_database(&self.db_path) {
+        let conn = match self.db_pool.open_migrated() {
             Ok(conn) => conn,
             Err(error) => {
                 self.requeue(reads);

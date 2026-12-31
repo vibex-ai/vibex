@@ -12,6 +12,7 @@
 //! an old row or field: the legacy defaults stay readable until a later wave
 //! removes them.
 
+use crate::CachedConnectionExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -23,7 +24,7 @@ use vibex_core::{
 
 use super::{
     AgentDefaultModelProviderProfileRepository, AgentModelRouteBindingRepository,
-    ModelRouteRepository, ProviderProfileRepository, enum_from_db, enum_to_db, migration_applied,
+    AppliedMigrations, ModelRouteRepository, ProviderProfileRepository, enum_from_db, enum_to_db,
     storage_err,
 };
 
@@ -44,7 +45,7 @@ impl AgentModelSourceDefaultRepository {
     ) -> VibexResult<Option<AgentModelSourceDefault>> {
         let (scope_kind, scope_id) = scope_db_parts(&scope)?;
         let row = conn
-            .query_row(
+            .query_row_cached(
                 "
                 SELECT source_kind, source_id, updated_at_ms
                 FROM agent_model_source_defaults
@@ -91,7 +92,7 @@ impl AgentModelSourceDefaultRepository {
         } else {
             unix_timestamp_ms()
         };
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_model_source_defaults (
                 scope_kind, scope_id, agent_id, source_kind, source_id, updated_at_ms
@@ -126,7 +127,7 @@ impl AgentModelSourceDefaultRepository {
     ) -> VibexResult<bool> {
         let (scope_kind, scope_id) = scope_db_parts(&scope)?;
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 DELETE FROM agent_model_source_defaults
                 WHERE scope_kind = ?1 AND scope_id = ?2 AND agent_id = ?3
@@ -146,7 +147,7 @@ impl AgentModelSourceDefaultRepository {
         agent_id: &AgentId,
     ) -> VibexResult<Vec<AgentModelSourceDefault>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT scope_kind, scope_id, source_kind, source_id, updated_at_ms
                 FROM agent_model_source_defaults
@@ -194,7 +195,7 @@ impl AgentModelSourceDefaultRepository {
     /// Every explicit row, in Agent then scope order.
     pub fn list_all(conn: &Connection) -> VibexResult<Vec<AgentModelSourceDefault>> {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT scope_kind, scope_id, agent_id, source_kind, source_id, updated_at_ms
                 FROM agent_model_source_defaults
@@ -413,11 +414,11 @@ pub struct AgentModelSourceMigrationPlan {
 /// Creates the unified table and backfills it from the legacy defaults.
 pub(crate) fn apply_agent_model_source_defaults(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 81;
     const NAME: &str = "agent_model_source_defaults";
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let transaction = conn
@@ -509,7 +510,7 @@ pub(crate) fn apply_agent_model_source_defaults(
         "agent_model_source_default_migration_commit_failed",
         "failed to commit the agent model source defaults migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -527,7 +528,7 @@ pub(crate) fn plan_agent_model_source_backfill(
     let mut route_defaults: BTreeMap<AgentId, (ModelRouteId, i64)> = BTreeMap::new();
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_id, model_route_id, updated_at_ms
                 FROM agent_model_route_bindings
@@ -588,7 +589,7 @@ pub(crate) fn plan_agent_model_source_backfill(
     > = BTreeMap::new();
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT scope_kind, scope_id, agent_id, provider_profile_id, updated_at_ms
                 FROM agent_default_model_provider_profiles
@@ -647,7 +648,7 @@ pub(crate) fn plan_agent_model_source_backfill(
     let mut route_bindings: BTreeMap<AgentId, Vec<ModelRouteId>> = BTreeMap::new();
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "
                 SELECT agent_id, model_route_id
                 FROM agent_model_route_bindings
@@ -861,7 +862,7 @@ fn provider_binding_stamp(
     agent_id: &AgentId,
     provider_id: &ProviderProfileId,
 ) -> VibexResult<i64> {
-    conn.query_row(
+    conn.query_row_cached(
         "
         SELECT updated_at_ms
         FROM agent_model_provider_bindings_v2
@@ -884,7 +885,7 @@ fn route_binding_stamp(
     agent_id: &AgentId,
     route_id: &ModelRouteId,
 ) -> VibexResult<i64> {
-    conn.query_row(
+    conn.query_row_cached(
         "
         SELECT updated_at_ms
         FROM agent_model_route_bindings
@@ -903,7 +904,7 @@ fn route_binding_stamp(
 /// Live Provider bindings that name a real, user-visible, enabled Provider.
 fn bindings_by_agent(conn: &Connection) -> VibexResult<BTreeMap<AgentId, Vec<ProviderProfileId>>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "
             SELECT b.agent_id, p.provider_profile_id
             FROM agent_model_provider_bindings_v2 b
@@ -948,7 +949,7 @@ fn user_provider_bindings(
     agent_id: &AgentId,
 ) -> VibexResult<Vec<(ProviderProfileId, i64)>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "
             SELECT p.provider_profile_id, b.updated_at_ms
             FROM agent_model_provider_bindings_v2 b
@@ -1169,9 +1170,12 @@ mod tests {
         let plan = plan_agent_model_source_backfill(conn).unwrap();
         conn.execute("DELETE FROM schema_migrations WHERE version = 81", [])
             .unwrap();
-        let mut applied = Vec::new();
-        apply_agent_model_source_defaults(conn, &mut applied).unwrap();
-        assert_eq!(applied, vec!["81:agent_model_source_defaults".to_string()]);
+        let mut migrations = AppliedMigrations::load(conn).unwrap();
+        apply_agent_model_source_defaults(conn, &mut migrations).unwrap();
+        assert_eq!(
+            migrations.into_applied(),
+            vec!["81:agent_model_source_defaults".to_string()]
+        );
         plan
     }
 

@@ -4,7 +4,7 @@ use super::*;
 /// before the runtime admits any new delegated work.
 pub(crate) fn load_budget_policy(
     home_dir: &std::path::Path,
-    db_path: &std::path::Path,
+    db_pool: &vibex_db::DbConnectionPool,
 ) -> VibexResult<vibex_core::VibexUseBudgetPolicy> {
     let path = home_dir.join("vibex-use.json");
     let settings = match std::fs::File::open(path) {
@@ -41,7 +41,7 @@ pub(crate) fn load_budget_policy(
         }
     };
     let policy = settings.resolve()?;
-    let conn = vibex_db::open_database(db_path)?;
+    let conn = db_pool.open()?;
     vibex_db::VibexUseBudgetRepository::set_policy(&conn, &policy)?;
     Ok(policy)
 }

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -249,7 +249,6 @@ impl Settled {
 
 pub struct ComputeRuntime {
     home_dir: PathBuf,
-    db_path: PathBuf,
     manager: Arc<AgentManager>,
     gateway: RemoteGateway,
     enabled: StdMutex<BTreeSet<String>>,
@@ -258,18 +257,7 @@ pub struct ComputeRuntime {
     jobs: StdMutex<HashMap<String, Arc<LiveJob>>>,
     statuses: StdMutex<HashMap<String, ComputeExecStatusResponse>>,
     changed: watch::Sender<u64>,
-    /// Set once the ledger's migrations ran; every later open skips them.
-    migrated: Arc<AtomicBool>,
-}
-
-/// Opens the runtime database, applying migrations only the first time.
-fn open_database(db_path: &Path, migrated: &AtomicBool) -> VibexResult<vibex_db::DbConnection> {
-    let mut conn = vibex_db::open_database(db_path)?;
-    if !migrated.load(Ordering::Acquire) {
-        vibex_db::apply_migrations(&mut conn)?;
-        migrated.store(true, Ordering::Release);
-    }
-    Ok(conn)
+    db_pool: vibex_db::DbConnectionPool,
 }
 
 /// Writes one per-call audit row against the worker device. The audit
@@ -458,12 +446,11 @@ fn load_enabled_compute_workers(home_dir: &Path) -> BTreeSet<String> {
 
 impl ComputeRuntime {
     pub fn new(home_dir: PathBuf, manager: Arc<AgentManager>, gateway: RemoteGateway) -> Arc<Self> {
-        let db_path = manager.database_path().to_path_buf();
+        let db_pool = manager.database_pool().clone();
         let enabled = load_enabled_compute_workers(&home_dir);
         let (changed, _) = watch::channel(0);
         Arc::new(Self {
             home_dir,
-            db_path,
             manager,
             gateway,
             enabled: StdMutex::new(enabled),
@@ -471,25 +458,27 @@ impl ComputeRuntime {
             jobs: StdMutex::new(HashMap::new()),
             statuses: StdMutex::new(HashMap::new()),
             changed,
-            migrated: Arc::new(AtomicBool::new(false)),
+            db_pool,
         })
     }
 
-    fn open(&self) -> VibexResult<vibex_db::DbConnection> {
-        open_database(&self.db_path, &self.migrated)
+    fn open(&self) -> VibexResult<vibex_db::PooledDbConnection> {
+        self.db_pool.open_migrated()
     }
 
-    /// Runs `work` on a blocking thread with its own connection, so SQLite
+    /// Runs `work` on a blocking thread with a pooled connection, so SQLite
     /// never blocks a Tokio worker.
     async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&vibex_db::DbConnection) -> VibexResult<T> + Send + 'static,
     ) -> VibexResult<T> {
-        let db_path = self.db_path.clone();
-        let migrated = self.migrated.clone();
-        tokio::task::spawn_blocking(move || work(&open_database(&db_path, &migrated)?))
-            .await
-            .map_err(|_| storage("a compute ledger task was interrupted"))?
+        let db_pool = self.db_pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = db_pool.open_migrated()?;
+            work(&conn)
+        })
+        .await
+        .map_err(|_| storage("a compute ledger task was interrupted"))?
     }
 
     /// Writes `record` to the ledger off the async thread.
@@ -587,7 +576,8 @@ impl ComputeRuntime {
     /// Paired compute workers with their connection state.
     pub fn list_workers(&self) -> VibexResult<Vec<ComputeWorkerSummary>> {
         let (connected, enabled, statuses) = self.cached_inputs();
-        worker_summaries(&self.open()?, &connected, &enabled, &statuses)
+        let conn = self.open()?;
+        worker_summaries(&conn, &connected, &enabled, &statuses)
     }
 
     /// Asks every connected worker for its status and caches the answers.
@@ -1195,7 +1185,8 @@ impl ComputeRuntime {
                 state.disconnected,
             ));
         }
-        let record = ComputeJobRepository::get(&self.open()?, job_id)?.ok_or_else(not_found)?;
+        let conn = self.open()?;
+        let record = ComputeJobRepository::get(&conn, job_id)?.ok_or_else(not_found)?;
         let name = self.worker_name(&record.device_id);
         Ok(summary_of(&record, &name, None, false))
     }
@@ -2016,17 +2007,18 @@ impl ComputeRuntime {
                     .await;
                 return Approval::Cancelled;
             }
-            let db_path = self.db_path.clone();
+            let db_pool = self.db_pool.clone();
             let id = request.id.clone();
             let resolved = tokio::task::spawn_blocking(move || {
-                let conn = vibex_db::open_database(&db_path).ok()?;
+                let conn = db_pool.open().ok()?;
                 let request = PermissionRepository::get_request(&conn, &id).ok()??;
                 let always = conn
-                    .query_row(
+                    .prepare_cached(
                         "SELECT resolution_json FROM permission_requests WHERE request_id = ?1",
-                        [id.as_str()],
-                        |row| row.get::<_, Option<String>>(0),
                     )
+                    .and_then(|mut stmt| {
+                        stmt.query_row([id.as_str()], |row| row.get::<_, Option<String>>(0))
+                    })
                     .ok()
                     .flatten()
                     .and_then(|raw| {

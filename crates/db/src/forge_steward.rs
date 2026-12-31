@@ -2,6 +2,7 @@
 //! bindings (L3), incremental event polling cursors, and automation run audit logs
 //! (schema migration 102).
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use vibex_core::{
     AutomationRuleMode, BotForgeRepoGrant, BotId, BotItemId, ForgeAutomationPolicyDecision,
@@ -12,7 +13,7 @@ use vibex_core::{
     StewardWorkflowStage, VibexError, VibexResult, VibexSessionId, WorkspaceId, unix_timestamp_ms,
 };
 
-use crate::{enum_from_db_sql, enum_to_db, migration_applied, parse_id_sql, storage_err};
+use crate::{AppliedMigrations, enum_from_db_sql, enum_to_db, parse_id_sql, storage_err};
 
 const FORGE_STEWARD_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS forge_bot_repo_grants (
@@ -136,12 +137,12 @@ CREATE INDEX IF NOT EXISTS idx_forge_steward_workflows_repo_stage
 
 pub(crate) fn apply_forge_repo_steward(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 102;
     const NAME: &str = "forge_repo_steward";
 
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -170,18 +171,18 @@ pub(crate) fn apply_forge_repo_steward(
         "failed to commit forge repo steward migration",
     ))?;
 
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
 pub(crate) fn apply_forge_steward_workflows_and_review_cache(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 104;
     const NAME: &str = "forge_steward_workflows_and_review_cache";
 
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -210,7 +211,7 @@ pub(crate) fn apply_forge_steward_workflows_and_review_cache(
         "failed to commit forge steward workflows migration",
     ))?;
 
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -235,12 +236,12 @@ CREATE INDEX IF NOT EXISTS idx_forge_github_app_profiles_host
 
 pub(crate) fn apply_forge_github_app_identity(
     conn: &mut Connection,
-    applied: &mut Vec<String>,
+    migrations: &mut AppliedMigrations,
 ) -> VibexResult<()> {
     const VERSION: i64 = 113;
     const NAME: &str = "forge_github_app_identity";
 
-    if migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
 
@@ -286,7 +287,7 @@ pub(crate) fn apply_forge_github_app_identity(
         "failed to commit forge github app identity migration",
     ))?;
 
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
@@ -310,7 +311,7 @@ impl ForgeStewardRepository {
         let normalized_key = normalize_repo_key(repo_key);
         let access_str = enum_to_db(&access_level)?;
 
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_bot_repo_grants (
                 bot_id, repo_key, access_level, created_at_ms, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?4)
@@ -338,7 +339,7 @@ impl ForgeStewardRepository {
         repo_key: &str,
     ) -> VibexResult<Option<BotForgeRepoGrant>> {
         let normalized_key = normalize_repo_key(repo_key);
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT bot_id, repo_key, access_level, created_at_ms, updated_at_ms
              FROM forge_bot_repo_grants
              WHERE bot_id = ?1 AND repo_key = ?2",
@@ -415,7 +416,7 @@ impl ForgeStewardRepository {
     ) -> VibexResult<bool> {
         let normalized_key = normalize_repo_key(repo_key);
         let changed = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM forge_bot_repo_grants WHERE bot_id = ?1 AND repo_key = ?2",
                 params![bot_id.as_str(), normalized_key],
             )
@@ -456,7 +457,7 @@ impl ForgeStewardRepository {
         let max_workers = i64::from(binding.max_concurrent_workers.max(1));
         let daily_budget = binding.daily_budget_micro_usd.map(|v| v as i64);
 
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_repo_steward_bindings (
                 repo_key, forge_kind, host, owner, repo_name, remote_name,
                 primary_project_id, primary_workspace_id, account_login,
@@ -535,7 +536,7 @@ impl ForgeStewardRepository {
         repo_key: &str,
     ) -> VibexResult<Option<RepoStewardBinding>> {
         let normalized_key = normalize_repo_key(repo_key);
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT repo_key, forge_kind, host, owner, repo_name, remote_name,
                     primary_project_id, primary_workspace_id, account_login,
                     auth_identity_json,
@@ -650,7 +651,7 @@ impl ForgeStewardRepository {
         })?;
         let bot_user_id_i = profile.bot_user_id.and_then(|id| i64::try_from(id).ok());
 
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_github_app_profiles (
                 id, host, app_id, app_slug, bot_login, bot_user_id,
                 private_key_secret_ref, secret_backend, created_at_ms, updated_at_ms
@@ -696,7 +697,7 @@ impl ForgeStewardRepository {
         conn: &Connection,
         profile_id: &str,
     ) -> VibexResult<Option<ForgeGitHubAppProfile>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, host, app_id, app_slug, bot_login, bot_user_id,
                     private_key_secret_ref, secret_backend, created_at_ms, updated_at_ms
              FROM forge_github_app_profiles
@@ -720,7 +721,7 @@ impl ForgeStewardRepository {
         let Ok(app_id_i) = i64::try_from(app_id) else {
             return Ok(None);
         };
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, host, app_id, app_slug, bot_login, bot_user_id,
                     private_key_secret_ref, secret_backend, created_at_ms, updated_at_ms
              FROM forge_github_app_profiles
@@ -778,7 +779,7 @@ impl ForgeStewardRepository {
         let bindings = Self::list_steward_bindings(conn, false)?;
         for binding in bindings {
             if binding.auth_identity.app_profile_id() == Some(trimmed) {
-                conn.execute(
+                conn.execute_cached(
                     "UPDATE forge_repo_steward_bindings
                      SET auth_identity_json = NULL, updated_at_ms = ?2
                      WHERE repo_key = ?1",
@@ -790,7 +791,7 @@ impl ForgeStewardRepository {
                 ))?;
             }
         }
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM forge_github_app_profiles WHERE id = ?1",
             params![trimmed],
         )
@@ -808,7 +809,7 @@ impl ForgeStewardRepository {
     ) -> VibexResult<Option<RepoStewardBinding>> {
         let normalized_key = normalize_repo_key(repo_key);
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE forge_repo_steward_bindings
                  SET enabled = ?2, updated_at_ms = ?3
                  WHERE repo_key = ?1",
@@ -831,7 +832,7 @@ impl ForgeStewardRepository {
     pub fn unbind_steward(conn: &Connection, repo_key: &str) -> VibexResult<bool> {
         let normalized_key = normalize_repo_key(repo_key);
         let changed = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM forge_repo_steward_bindings WHERE repo_key = ?1",
                 params![normalized_key],
             )
@@ -847,7 +848,7 @@ impl ForgeStewardRepository {
     /// never retain orphaned steward rows pointing to nonexistent Bots.
     pub fn delete_all_for_bot(conn: &Connection, bot_id: &BotId) -> VibexResult<(usize, usize)> {
         let stewards_deleted = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM forge_repo_steward_bindings WHERE bot_id = ?1",
                 params![bot_id.as_str()],
             )
@@ -856,7 +857,7 @@ impl ForgeStewardRepository {
                 "failed to delete repository steward bindings for bot",
             ))?;
         let grants_deleted = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM forge_bot_repo_grants WHERE bot_id = ?1",
                 params![bot_id.as_str()],
             )
@@ -871,7 +872,7 @@ impl ForgeStewardRepository {
     /// grants whose `bot_id` no longer exists in `bots`.
     pub fn prune_orphaned_bot_records(conn: &Connection) -> VibexResult<(usize, usize)> {
         let stewards_pruned = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM forge_repo_steward_bindings
                  WHERE NOT EXISTS (
                      SELECT 1 FROM bots WHERE bots.id = forge_repo_steward_bindings.bot_id
@@ -883,7 +884,7 @@ impl ForgeStewardRepository {
                 "failed to prune orphaned repository steward bindings",
             ))?;
         let grants_pruned = conn
-            .execute(
+            .execute_cached(
                 "DELETE FROM forge_bot_repo_grants
                  WHERE NOT EXISTS (
                      SELECT 1 FROM bots WHERE bots.id = forge_bot_repo_grants.bot_id
@@ -917,7 +918,7 @@ impl ForgeStewardRepository {
             touched_repos.push(binding.repo_key.clone());
             match action {
                 StewardRevokeAction::PauseSteward => {
-                    conn.execute(
+                    conn.execute_cached(
                         "UPDATE forge_repo_steward_bindings
                          SET enabled = 0, primary_project_id = NULL, primary_workspace_id = NULL, updated_at_ms = ?2
                          WHERE repo_key = ?1",
@@ -933,7 +934,7 @@ impl ForgeStewardRepository {
                     let policy_json = serde_json::to_string(&binding.policy).map_err(|e| {
                         VibexError::storage("forge_steward_policy_encode_failed", e.to_string())
                     })?;
-                    conn.execute(
+                    conn.execute_cached(
                         "UPDATE forge_repo_steward_bindings
                          SET primary_project_id = NULL, primary_workspace_id = NULL, policy_json = ?2, updated_at_ms = ?3
                          WHERE repo_key = ?1",
@@ -963,7 +964,7 @@ impl ForgeStewardRepository {
     ) -> VibexResult<Option<ForgeEventCursor>> {
         let normalized_key = normalize_repo_key(repo_key);
         let stream_str = enum_to_db(&stream_kind)?;
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT repo_key, stream_kind, last_updated_at_ms, last_etag, last_seen_ids_json, updated_at_ms
              FROM forge_event_cursors
              WHERE repo_key = ?1 AND stream_kind = ?2",
@@ -987,7 +988,7 @@ impl ForgeStewardRepository {
             .map_err(|e| VibexError::storage("forge_event_cursor_encode_failed", e.to_string()))?;
         let now = unix_timestamp_ms();
 
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_event_cursors (
                 repo_key, stream_kind, last_updated_at_ms, last_etag, last_seen_ids_json, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1035,7 +1036,7 @@ impl ForgeStewardRepository {
         let status_str = enum_to_db(&run.status)?;
 
         let inserted = conn
-            .execute(
+            .execute_cached(
                 "INSERT OR IGNORE INTO forge_automation_runs (
                     id, repo_key, bot_id, event_kind, entity_kind, entity_ref,
                     dedup_digest, actor_login, actor_trust, policy_decision,
@@ -1088,7 +1089,7 @@ impl ForgeStewardRepository {
     ) -> VibexResult<bool> {
         let status_str = enum_to_db(&status)?;
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE forge_automation_runs
                  SET status = ?2,
                      summary = COALESCE(?3, summary),
@@ -1188,7 +1189,7 @@ impl ForgeStewardRepository {
     ) -> VibexResult<u64> {
         let normalized = normalize_repo_key(repo_key);
         let sum: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0)
                  FROM forge_automation_runs
                  WHERE repo_key = ?1 AND created_at_ms >= ?2",
@@ -1215,7 +1216,7 @@ impl ForgeStewardRepository {
     ) -> VibexResult<Option<ForgePrReviewCacheEntry>> {
         let normalized = normalize_repo_key(repo_key);
         let strictness_str = enum_to_db(&strictness)?;
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT repo_key, pr_number, head_sha, strictness, summary, findings_count,
                     used_model, publish_mode, changed_files_json, reviewed_at_ms
              FROM forge_pr_review_cache
@@ -1251,7 +1252,7 @@ impl ForgeStewardRepository {
             unix_timestamp_ms()
         };
 
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_pr_review_cache (
                 repo_key, pr_number, head_sha, strictness, summary, findings_count,
                 used_model, publish_mode, changed_files_json, reviewed_at_ms
@@ -1318,7 +1319,7 @@ impl ForgeStewardRepository {
             now
         };
 
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO forge_steward_workflows (
                 id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
                 worker_session_id, worktree_path, bot_item_id, stage,
@@ -1384,7 +1385,7 @@ impl ForgeStewardRepository {
     }
 
     pub fn get_workflow(conn: &Connection, id: &str) -> VibexResult<Option<ForgeStewardWorkflow>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
                     worker_session_id, worktree_path, bot_item_id, stage,
                     ci_retry_count, review_retry_count, conflict_retry_count,
@@ -1408,7 +1409,7 @@ impl ForgeStewardRepository {
         issue_number: u64,
     ) -> VibexResult<Option<ForgeStewardWorkflow>> {
         let normalized = normalize_repo_key(repo_key);
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
                     worker_session_id, worktree_path, bot_item_id, stage,
                     ci_retry_count, review_retry_count, conflict_retry_count,
@@ -1434,7 +1435,7 @@ impl ForgeStewardRepository {
         pr_number: u64,
     ) -> VibexResult<Option<ForgeStewardWorkflow>> {
         let normalized = normalize_repo_key(repo_key);
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT id, repo_key, bot_id, issue_number, pr_number, branch_name, head_sha,
                     worker_session_id, worktree_path, bot_item_id, stage,
                     ci_retry_count, review_retry_count, conflict_retry_count,
@@ -1545,7 +1546,7 @@ impl ForgeStewardRepository {
     pub fn count_active_coding_workflows(conn: &Connection, repo_key: &str) -> VibexResult<u32> {
         let normalized = normalize_repo_key(repo_key);
         let count: i64 = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT COUNT(*)
                  FROM forge_steward_workflows
                  WHERE repo_key = ?1

@@ -5,6 +5,7 @@
 //! or cancelled without retaining process output, credentials, prompts, or
 //! native session handles.
 
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use vibex_core::{
     AgentModelProviderBindingId, AgentRuntimeProbeId, AgentRuntimeProbeRecord,
@@ -19,7 +20,7 @@ pub struct AgentRuntimeProbeRepository;
 impl AgentRuntimeProbeRepository {
     pub fn insert(conn: &Connection, record: &AgentRuntimeProbeRecord) -> VibexResult<()> {
         record.validate()?;
-        conn.execute(
+        conn.execute_cached(
             "
             INSERT INTO agent_runtime_provider_probes (
                 probe_id, agent_runtime_profile_id,
@@ -62,7 +63,7 @@ impl AgentRuntimeProbeRepository {
         conn: &Connection,
         id: &AgentRuntimeProbeId,
     ) -> VibexResult<Option<AgentRuntimeProbeRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT record_json FROM agent_runtime_provider_probes WHERE probe_id = ?1",
             params![id.as_str()],
             |row| json_from_db_sql(row.get(0)?),
@@ -82,7 +83,7 @@ impl AgentRuntimeProbeRepository {
         let limit = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
         let rows = if let Some(runtime_profile_id) = runtime_profile_id {
             let mut statement = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT record_json FROM agent_runtime_provider_probes
                      WHERE agent_runtime_profile_id = ?1
                      ORDER BY updated_at_ms DESC LIMIT ?2",
@@ -105,7 +106,7 @@ impl AgentRuntimeProbeRepository {
             ))?
         } else {
             let mut statement = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT record_json FROM agent_runtime_provider_probes
                      ORDER BY updated_at_ms DESC LIMIT ?1",
                 )
@@ -140,7 +141,7 @@ impl AgentRuntimeProbeRepository {
         conn: &Connection,
         binding_id: &AgentModelProviderBindingId,
     ) -> VibexResult<Option<AgentRuntimeProbeRecord>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT record_json FROM agent_runtime_provider_probes
              WHERE agent_model_provider_binding_id = ?1
              ORDER BY updated_at_ms DESC LIMIT 1",
@@ -156,7 +157,7 @@ impl AgentRuntimeProbeRepository {
 
     pub fn list_non_terminal(conn: &Connection) -> VibexResult<Vec<AgentRuntimeProbeRecord>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT record_json FROM agent_runtime_provider_probes
                  WHERE status IN ('requested', 'running')
                  ORDER BY created_at_ms ASC, probe_id ASC",
@@ -227,7 +228,7 @@ impl AgentRuntimeProbeRepository {
     ) -> VibexResult<AgentRuntimeProbeRecord> {
         record.validate()?;
         let changed = conn
-            .execute(
+            .execute_cached(
                 "
                 UPDATE agent_runtime_provider_probes
                 SET status = ?2, stage = ?3, record_json = ?4,

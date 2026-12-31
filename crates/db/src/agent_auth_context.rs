@@ -1,3 +1,4 @@
+use crate::CachedConnectionExt as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use vibex_core::{
@@ -37,7 +38,7 @@ impl AgentAuthContextRepository {
     pub fn ensure_default(conn: &Connection, agent_id: &AgentId) -> VibexResult<AgentAuthContext> {
         let now = unix_timestamp_ms();
         let context_id = AgentAuthContextId::new();
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO agent_auth_contexts (
                 auth_context_id, agent_id, status, revision, created_at_ms, updated_at_ms
              ) VALUES (?1, ?2, 'unverified', 1, ?3, ?3)
@@ -72,7 +73,7 @@ impl AgentAuthContextRepository {
 
     pub fn list(conn: &Connection) -> VibexResult<Vec<AgentAuthContext>> {
         let mut statement = conn
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {} FROM agent_auth_contexts ORDER BY agent_id ASC",
                 Self::COLUMNS
             ))
@@ -122,7 +123,7 @@ impl AgentAuthContextRepository {
             None
         };
         let changed = if clear_metadata {
-            conn.execute(
+            conn.execute_cached(
                 "UPDATE agent_auth_contexts
                  SET status = ?3,
                      account_hint_redacted = ?4,
@@ -149,7 +150,7 @@ impl AgentAuthContextRepository {
                 ],
             )
         } else {
-            conn.execute(
+            conn.execute_cached(
                 "UPDATE agent_auth_contexts
                  SET status = ?3,
                      account_hint_redacted = ?4,
@@ -283,7 +284,7 @@ impl AgentAuthContextRepository {
             .transpose()?;
 
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_auth_contexts
                  SET status = ?3,
                      account_hint_redacted = ?4,
@@ -336,7 +337,7 @@ impl AgentAuthContextRepository {
         }
         let now = unix_timestamp_ms();
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_auth_contexts
                  SET status = 'authenticated',
                      last_verified_at_ms = COALESCE(last_verified_at_ms, ?3),
@@ -363,7 +364,7 @@ impl AgentAuthContextRepository {
     }
 
     pub fn delete_agent(conn: &Connection, agent_id: &AgentId) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM agent_auth_contexts WHERE agent_id = ?1",
             params![agent_id.as_str()],
         )
@@ -385,7 +386,7 @@ impl AgentAuthContextRepository {
         auth_context_id: &AgentAuthContextId,
     ) -> VibexResult<Vec<VibexSessionId>> {
         let mut statement = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT refs.session_id
                  FROM (
                      SELECT session_id FROM session_runtime_bindings
@@ -442,7 +443,7 @@ impl AgentAuthContextRepository {
         predicate: &str,
         value: &str,
     ) -> VibexResult<Option<AgentAuthContext>> {
-        conn.query_row(
+        conn.query_row_cached_fixed_sql(
             &format!(
                 "SELECT {} FROM agent_auth_contexts WHERE {predicate}",
                 Self::COLUMNS
@@ -526,7 +527,7 @@ impl RuntimeBootstrapStateRepository {
     pub const FIRST_START_AGENT_DISCOVERY_KEY: &'static str = "first_start_agent_discovery_v1";
 
     pub fn get(conn: &Connection, key: &str) -> VibexResult<Option<String>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT value_text FROM runtime_bootstrap_state WHERE key = ?1",
             params![key],
             |row| row.get::<_, String>(0),
@@ -539,7 +540,7 @@ impl RuntimeBootstrapStateRepository {
     }
 
     pub fn set(conn: &Connection, key: &str, value: &str) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO runtime_bootstrap_state (key, value_text, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET
@@ -556,7 +557,7 @@ impl RuntimeBootstrapStateRepository {
 
     pub fn set_if_absent(conn: &Connection, key: &str, value: &str) -> VibexResult<bool> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "INSERT OR IGNORE INTO runtime_bootstrap_state (key, value_text, updated_at_ms)
                  VALUES (?1, ?2, ?3)",
                 params![key, value, unix_timestamp_ms()],
@@ -577,7 +578,7 @@ impl AgentAuthenticationOperationRepository {
         auth_context_id: &AgentAuthContextId,
     ) -> VibexResult<Option<AgentAuthenticationOperation>> {
         let operation_id = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT operation_id
                  FROM agent_authentication_operations
                  WHERE auth_context_id = ?1 AND state IN (
@@ -603,7 +604,7 @@ impl AgentAuthenticationOperationRepository {
     }
 
     pub fn insert(conn: &Connection, operation: &AgentAuthenticationOperation) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO agent_authentication_operations (
                 operation_id, auth_context_id, expected_context_revision,
                 method_id, state, error_code, created_at_ms, updated_at_ms
@@ -642,7 +643,7 @@ impl AgentAuthenticationOperationRepository {
         conn: &Connection,
         operation_id: &AgentAuthenticationOperationId,
     ) -> VibexResult<Option<AgentAuthenticationOperation>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT auth_context_id, expected_context_revision, method_id, state,
                     error_code, created_at_ms, updated_at_ms
              FROM agent_authentication_operations WHERE operation_id = ?1",
@@ -688,7 +689,7 @@ impl AgentAuthenticationOperationRepository {
         error_code: Option<&str>,
     ) -> VibexResult<()> {
         let changed = conn
-            .execute(
+            .execute_cached(
                 "UPDATE agent_authentication_operations
                  SET state = ?3, error_code = ?4, updated_at_ms = ?5
                  WHERE operation_id = ?1 AND state = ?2",
@@ -714,7 +715,7 @@ impl AgentAuthenticationOperationRepository {
     }
 
     pub fn cancel_incomplete_on_startup(conn: &Connection) -> VibexResult<usize> {
-        conn.execute(
+        conn.execute_cached(
             "UPDATE agent_authentication_operations
              SET state = 'cancelled', error_code = 'application_restarted', updated_at_ms = ?1
              WHERE state IN (
@@ -750,7 +751,7 @@ struct AgentAuthModelCatalogPayload {
 
 impl AgentAuthModelCatalogRepository {
     pub fn upsert(conn: &Connection, snapshot: &AgentAuthModelCatalogSnapshot) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO agent_auth_model_catalog_snapshots (
                 auth_context_id, auth_context_revision, runtime_fingerprint,
                 discovery_source, status, catalog_json, last_success_at_ms,
@@ -796,7 +797,7 @@ impl AgentAuthModelCatalogRepository {
         auth_context_revision: i64,
         runtime_fingerprint: &str,
     ) -> VibexResult<Option<AgentAuthModelCatalogSnapshot>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT discovery_source, status, catalog_json, last_success_at_ms,
                     last_attempt_at_ms, last_error_code
              FROM agent_auth_model_catalog_snapshots
@@ -867,7 +868,7 @@ impl AgentAuthModelCatalogRepository {
         auth_context_id: &AgentAuthContextId,
         auth_context_revision: i64,
     ) -> VibexResult<Option<AgentAuthModelCatalogSnapshot>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT runtime_fingerprint, discovery_source, status, catalog_json,
                     last_success_at_ms, last_attempt_at_ms, last_error_code
              FROM agent_auth_model_catalog_snapshots
@@ -928,7 +929,7 @@ impl AgentAuthModelCatalogRepository {
         let mut snapshots = Vec::new();
         for context in contexts {
             let mut statement = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT runtime_fingerprint, discovery_source, status, catalog_json,
                             last_success_at_ms, last_attempt_at_ms, last_error_code
                      FROM agent_auth_model_catalog_snapshots
@@ -988,7 +989,7 @@ impl AgentAuthModelCatalogRepository {
         conn: &Connection,
         auth_context_id: &AgentAuthContextId,
     ) -> VibexResult<()> {
-        conn.execute(
+        conn.execute_cached(
             "DELETE FROM agent_auth_model_catalog_snapshots WHERE auth_context_id = ?1",
             params![auth_context_id.as_str()],
         )

@@ -24,7 +24,7 @@ use vibex_core::{
     ProviderProfileId, RuntimeOptionAvailability, SessionRuntimeOption, SessionRuntimeSelection,
     VibexResult, VibexUseRef, WorkspaceId,
 };
-use vibex_db::{AgentModelSourceDefaultRepository, ProviderProfileRepository, open_database};
+use vibex_db::{AgentModelSourceDefaultRepository, ProviderProfileRepository};
 use vibex_desktop_model::runtime_selection_use_count;
 use vibex_fs::MentionFileEntry;
 
@@ -226,18 +226,21 @@ fn resolve_session_request_scope(files: &FileHandle, request: &mut AgentCommandD
     let Some(session_id) = request.session_id.as_ref() else {
         return;
     };
-    let Ok(connection) = open_database(files.database_path()) else {
+    let Ok(connection) = files.db_pool.open() else {
         return;
     };
     let Ok(Some((workspace_id, agent_id))) = connection
-        .query_row(
+        .prepare_cached(
             "SELECT workspace_id, current_agent_id \
              FROM agent_sessions \
              WHERE session_id = ?1 AND deleted_at_ms IS NULL",
-            params![session_id.as_str()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
-        .optional()
+        .and_then(|mut stmt| {
+            stmt.query_row(params![session_id.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()
+        })
     else {
         return;
     };
@@ -455,7 +458,7 @@ impl DelegationSelection {
             .filter(|(_, count)| *count > 1)
             .map(|(agent_id, _)| agent_id)
             .collect::<Vec<_>>();
-        let Ok(connection) = open_database(files.database_path()) else {
+        let Ok(connection) = files.db_pool.open() else {
             return Self {
                 default_sources,
                 default_models,

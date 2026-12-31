@@ -65,13 +65,15 @@ use vibex_core::{
     remote_device_rpc_capability_requirement, remote_device_rpc_target_role,
     remote_permissions_for_handshake, split_rpc_response_chunks, unix_timestamp_ms,
 };
-use vibex_db::{DbConnection, RemotePairingOfferRepository};
+use vibex_db::{DbConnection, DbConnectionPool, RemotePairingOfferRepository};
 use vibex_terminal::TerminalManager;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::catalog::{CatalogChangeKind, RemoteCatalogLog};
 use super::connection_auth::{self, ConnectionAuth};
 use super::lan_pairing::{LanPairingCoordinator, normalize_https_origin};
+#[cfg(test)]
+use super::open_migrated_database;
 use super::pairing_v2::secure_secret;
 use super::zero_config_pairing::{
     ZERO_CONFIG_PAIRING_CLAIM_PATH, ZERO_CONFIG_PAIRING_HELLO_PATH,
@@ -83,8 +85,7 @@ use super::{
     RemoteDispatcher, RemoteIdentity, RemoteIdentityStore, RemoteLanPairingSource,
     RemotePairingRouteSource, RemoteRecoverySource, RemoteRequestEnvelope, RemoteResponseEnvelope,
     RemoteServiceConfig, RemoteTrustService, build_router_with_dispatcher,
-    file_service_for_workspace, open_migrated_database, remote_timeline_event,
-    replay_agent_timelines,
+    file_service_for_workspace, remote_timeline_event, replay_agent_timelines,
 };
 
 const DEFAULT_WS_TICKET_TTL_MS: u32 = 30_000;
@@ -674,45 +675,6 @@ pub struct RemoteGateway {
     inner: Arc<RemoteGatewayInner>,
 }
 
-struct CachedGatewayDbConnection {
-    #[cfg(unix)]
-    file_id: Option<(u64, u64)>,
-    conn: DbConnection,
-}
-
-impl CachedGatewayDbConnection {
-    fn open(path: &std::path::Path) -> VibexResult<Self> {
-        let conn = open_migrated_database(path)?;
-        conn.set_prepared_statement_cache_capacity(16);
-        Ok(Self {
-            #[cfg(unix)]
-            file_id: gateway_db_file_id(path),
-            conn,
-        })
-    }
-
-    fn matches_path(&self, path: &std::path::Path) -> bool {
-        #[cfg(unix)]
-        {
-            self.file_id.is_some() && self.file_id == gateway_db_file_id(path)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            true
-        }
-    }
-}
-
-#[cfg(unix)]
-fn gateway_db_file_id(path: &std::path::Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    std::fs::metadata(path)
-        .ok()
-        .map(|metadata| (metadata.dev(), metadata.ino()))
-}
-
 struct RemoteGatewayInner {
     config: RemoteGatewayConfig,
     config_state: RwLock<RemoteGatewayConfig>,
@@ -730,13 +692,9 @@ struct RemoteGatewayInner {
     relay_server_live_preview: Arc<std::sync::atomic::AtomicBool>,
     config_guard: Mutex<()>,
     dispatcher: RemoteDispatcher,
+    #[cfg_attr(not(test), allow(dead_code))]
     db_path: PathBuf,
-    /// Shared SQLite connection reused by the 500 ms Relay authorization
-    /// revalidation loop (`relay_active_state`) so active remote sessions do
-    /// not open a cold SQLite connection and re-parse `sqlite_master` twice a
-    /// second. Reopened automatically if the backing file inode changes or a
-    /// read fails.
-    device_reader: Mutex<Option<CachedGatewayDbConnection>>,
+    db_pool: DbConnectionPool,
     identity_store: RemoteIdentityStore,
     lifecycle: Mutex<GatewayLifecycle>,
     lifecycle_guard: tokio::sync::Mutex<()>,
@@ -931,6 +889,18 @@ impl RemoteGateway {
         db_path: impl Into<PathBuf>,
         identity_path: impl Into<PathBuf>,
     ) -> Self {
+        let db_path = db_path.into();
+        let db_pool = DbConnectionPool::new(&db_path);
+        Self::with_pool(config, dispatcher, db_pool, identity_path)
+    }
+
+    pub fn with_pool(
+        config: RemoteGatewayConfig,
+        dispatcher: RemoteDispatcher,
+        db_pool: DbConnectionPool,
+        identity_path: impl Into<PathBuf>,
+    ) -> Self {
+        let db_path = db_pool.db_path().to_path_buf();
         let initial_config = config.clone();
         let pairing_routes = config.pairing_routes.clone();
         let catalog = dispatcher.catalog_log();
@@ -944,8 +914,8 @@ impl RemoteGateway {
                 config_state: RwLock::new(initial_config),
                 config_guard: Mutex::new(()),
                 dispatcher,
-                db_path: db_path.into(),
-                device_reader: Mutex::new(None),
+                db_path,
+                db_pool,
                 identity_store: RemoteIdentityStore::new(identity_path),
                 lifecycle: Mutex::new(GatewayLifecycle::default()),
                 lifecycle_guard: tokio::sync::Mutex::new(()),
@@ -1278,7 +1248,7 @@ impl RemoteGateway {
         &self,
         request: RemoteCreatePairingOfferRequest,
     ) -> VibexResult<RemoteCreatePairingOfferResponse> {
-        let connection = open_migrated_database(&self.inner.db_path)?;
+        let connection = self.inner.db_pool.open_migrated()?;
         let identity = self.identity()?;
         create_pairing_offer_with_routes(
             &connection,
@@ -1306,7 +1276,7 @@ impl RemoteGateway {
         // runtime, so it publishes the same renamed name the handshake does.
         let config = self.current_config();
         let display_name = {
-            let connection = open_migrated_database(&self.inner.db_path)?;
+            let connection = self.inner.db_pool.open_migrated()?;
             gateway_server_display_name_for(&config, &connection)
         };
         match self.inner.lan_pairing.start(
@@ -1556,7 +1526,7 @@ impl RemoteGateway {
         let offer_id = offer.offer.summary.offer_id.clone();
         let config = self.current_config();
         let display_name = {
-            let connection = open_migrated_database(&self.inner.db_path)?;
+            let connection = self.inner.db_pool.open_migrated()?;
             gateway_server_display_name_for(&config, &connection)
         };
         let snapshot = match self.inner.zero_config_lan_pairing.start_zero_config(
@@ -1609,7 +1579,7 @@ impl RemoteGateway {
         permission_level: RemoteDevicePermissionLevel,
         ttl_ms: u32,
     ) -> VibexResult<RemoteCreatePairingOfferResponse> {
-        let connection = open_migrated_database(&self.inner.db_path)?;
+        let connection = self.inner.db_pool.open_migrated()?;
         let identity = self.identity()?;
         let request = RemoteCreatePairingOfferRequest {
             permission_level,
@@ -1690,7 +1660,7 @@ impl RemoteGateway {
             ));
         }
         let normalized_origin = parsed.origin().ascii_serialization();
-        let connection = open_migrated_database(&self.inner.db_path)?;
+        let connection = self.inner.db_pool.open_migrated()?;
         let identity = self.identity()?;
         let request = RemoteCreatePairingOfferRequest {
             permission_level,
@@ -1892,7 +1862,7 @@ impl RemoteGateway {
         &self,
         offer_id: &RequestId,
     ) -> VibexResult<RemotePairingOfferSummary> {
-        let connection = open_migrated_database(&self.inner.db_path)?;
+        let connection = self.inner.db_pool.open_migrated()?;
         RemotePairingOfferRepository::get(&connection, offer_id)?
             .map(|record| record.summary)
             .ok_or_else(|| {
@@ -1908,7 +1878,7 @@ impl RemoteGateway {
         &self,
         request: RemoteCancelPairingOfferRequest,
     ) -> VibexResult<RemotePairingOfferSummary> {
-        let connection = open_migrated_database(&self.inner.db_path)?;
+        let connection = self.inner.db_pool.open_migrated()?;
         let offer_id = request.offer_id.clone();
         let summary = RemoteTrustService::cancel_pairing_offer(&connection, request)?;
         let _ = self.inner.lan_pairing.clear_offer(&offer_id);
@@ -1926,7 +1896,7 @@ impl RemoteGateway {
         &self,
         request: RemoteClaimPairingOfferRequest,
     ) -> VibexResult<RemoteClaimPairingOfferResponse> {
-        let connection = open_migrated_database(&self.inner.db_path)?;
+        let connection = self.inner.db_pool.open_migrated()?;
         let offer_id = request.offer_id.clone();
         let response = RemoteTrustService::claim_pairing_offer(&connection, request)?;
         let _ = self.inner.lan_pairing.clear_offer(&offer_id);
@@ -1940,7 +1910,7 @@ impl RemoteGateway {
         transport_endpoint: &str,
     ) -> VibexResult<RelayRemoteHandshakeContext> {
         let identity = self.identity()?;
-        let connection = open_migrated_database(&self.inner.db_path)?;
+        let connection = self.inner.db_pool.open_migrated()?;
         let device =
             vibex_db::RemoteDeviceRepository::get(&connection, device_id)?.ok_or_else(|| {
                 VibexError::new(
@@ -2008,7 +1978,7 @@ impl RemoteGateway {
                 "relay Remote v2 desktop identity changed",
             ));
         }
-        let connection = open_migrated_database(&self.inner.db_path)?;
+        let connection = self.inner.db_pool.open_migrated()?;
         let device = vibex_db::RemoteDeviceRepository::get(&connection, &context.device_id)?
             .ok_or_else(|| {
                 VibexError::new(
@@ -2040,7 +2010,7 @@ impl RemoteGateway {
         let state = GatewayState {
             config: Arc::new(self.current_config()),
             dispatcher: self.inner.dispatcher.clone(),
-            db_path: self.inner.db_path.clone(),
+            db_pool: self.inner.db_pool.clone(),
             identity,
             tickets: self.inner.tickets.clone(),
             registry: self.inner.registry.clone(),
@@ -2138,7 +2108,7 @@ impl RemoteGateway {
                         "relay Remote v2 grant belongs to another device",
                     ));
                 }
-                let connection = open_migrated_database(&self.inner.db_path)?;
+                let connection = self.inner.db_pool.open_migrated()?;
                 let auth = RemoteTrustService::authenticate(&connection, proof.clone())?;
                 // The hello's role and identity proof are verified before it
                 // may change anything: a hello that fails them leaves the
@@ -2168,7 +2138,7 @@ impl RemoteGateway {
                 request.fill_auth(proof);
                 if let Some(outbound) = session_outbound {
                     let connection_auth =
-                        attachment_tasks.connection_auth(&self.inner.db_path, proof)?;
+                        attachment_tasks.connection_auth(&self.inner.db_pool, proof)?;
                     let outbound = if request.is_priority() {
                         outbound.clone()
                     } else {
@@ -2491,7 +2461,7 @@ impl RemoteGateway {
                 "relay Remote v2 grant belongs to another device",
             ));
         }
-        let connection = open_migrated_database(&self.inner.db_path)?;
+        let connection = self.inner.db_pool.open_migrated()?;
         RemoteTrustService::verify_active_proof(&connection, proof)?;
         Ok(proof)
     }
@@ -2655,28 +2625,8 @@ impl RemoteGateway {
         &self,
         f: impl FnOnce(&DbConnection) -> VibexResult<R>,
     ) -> VibexResult<R> {
-        let mut guard = self
-            .inner
-            .device_reader
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let needs_reopen = guard
-            .as_ref()
-            .is_none_or(|cached| !cached.matches_path(&self.inner.db_path));
-        if needs_reopen {
-            *guard = Some(CachedGatewayDbConnection::open(&self.inner.db_path)?);
-        }
-        let conn = &guard
-            .as_ref()
-            .expect("the gateway device reader was opened just above")
-            .conn;
-        match f(conn) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                *guard = None;
-                Err(error)
-            }
-        }
+        let conn = self.inner.db_pool.open_migrated()?;
+        f(&conn)
     }
 
     fn relay_active_state(
@@ -2735,7 +2685,7 @@ impl RemoteGateway {
             GatewayState {
                 config: Arc::new(self.current_config()),
                 dispatcher: self.inner.dispatcher.clone(),
-                db_path: self.inner.db_path.clone(),
+                db_pool: self.inner.db_pool.clone(),
                 identity,
                 tickets: self.inner.tickets.clone(),
                 registry: self.inner.registry.clone(),
@@ -2792,7 +2742,7 @@ impl RemoteGateway {
         Ok(build_gateway_router(GatewayState {
             config: Arc::new(config),
             dispatcher: self.inner.dispatcher.clone(),
-            db_path: self.inner.db_path.clone(),
+            db_pool: self.inner.db_pool.clone(),
             identity,
             tickets: self.inner.tickets.clone(),
             registry: self.inner.registry.clone(),
@@ -2817,7 +2767,7 @@ impl RemoteGateway {
         Ok(build_zero_config_router(GatewayState {
             config: Arc::new(self.current_config()),
             dispatcher: self.inner.dispatcher.clone(),
-            db_path: self.inner.db_path.clone(),
+            db_pool: self.inner.db_pool.clone(),
             identity,
             tickets: self.inner.tickets.clone(),
             registry: self.inner.registry.clone(),
@@ -3240,7 +3190,7 @@ impl RelayAttachmentTasks {
     /// rather than being re-established over a grant that changed under it.
     fn connection_auth(
         &mut self,
-        db_path: &std::path::Path,
+        db_pool: &DbConnectionPool,
         proof: &RemoteAuthProof,
     ) -> VibexResult<ConnectionAuth> {
         if let Some(existing) = &self.connection_auth
@@ -3248,8 +3198,8 @@ impl RelayAttachmentTasks {
         {
             return Ok(existing.clone());
         }
-        let connection = open_migrated_database(db_path)?;
-        let established = ConnectionAuth::establish(&connection, db_path, proof)?;
+        let connection = db_pool.open_migrated()?;
+        let established = ConnectionAuth::establish_with_pool(&connection, db_pool.clone(), proof)?;
         if let Some(previous) = self.connection_auth.replace(established.clone()) {
             flush_connection_auth_in_background(previous);
         }
@@ -3356,7 +3306,7 @@ impl Drop for RemoteGatewayInner {
 struct GatewayState {
     config: Arc<RemoteGatewayConfig>,
     dispatcher: RemoteDispatcher,
-    db_path: PathBuf,
+    db_pool: DbConnectionPool,
     identity: RemoteIdentity,
     tickets: Arc<Mutex<HashMap<String, WsTicketRecord>>>,
     registry: ConnectionRegistry,
@@ -4508,7 +4458,7 @@ async fn zero_config_pairing_claim(
         Ok(request) => request,
         Err(error) => return protocol_error_response(status_for_error(&error), error),
     };
-    let connection = match open_migrated_database(&state.db_path) {
+    let connection = match state.db_pool.open_migrated() {
         Ok(connection) => connection,
         Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
@@ -4608,12 +4558,13 @@ async fn gateway_info(State(state): State<GatewayState>) -> Response {
     // A pairing client probes this before it holds a grant, so the published
     // name has to be readable without authentication. It is a display name and
     // never a secret.
-    let db_path = state.db_path.clone();
+    let db_pool = state.db_pool.clone();
     let fallback_name = state.config.service.service_name.clone();
     let server_display_name = run_blocking_gateway({
         let state = state.clone();
         move || {
-            open_migrated_database(&db_path)
+            db_pool
+                .open_migrated()
                 .map(|connection| gateway_server_display_name(&state, &connection))
         }
     })
@@ -4709,7 +4660,7 @@ async fn claim_pairing_offer(
     {
         return rate_limited_response(retry_after_ms);
     }
-    let connection = match open_migrated_database(&state.db_path) {
+    let connection = match state.db_pool.open_migrated() {
         Ok(connection) => connection,
         Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
@@ -4747,7 +4698,7 @@ async fn claim_pairing_code(
     {
         return rate_limited_response(retry_after_ms);
     }
-    let connection = match open_migrated_database(&state.db_path) {
+    let connection = match state.db_pool.open_migrated() {
         Ok(connection) => connection,
         Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
@@ -4782,7 +4733,7 @@ async fn claim_compute_worker_pairing_code(
     {
         return rate_limited_response(retry_after_ms);
     }
-    let connection = match open_migrated_database(&state.db_path) {
+    let connection = match state.db_pool.open_migrated() {
         Ok(connection) => connection,
         Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
@@ -4814,7 +4765,7 @@ async fn claim_peer_instance_pairing_code(
     {
         return rate_limited_response(retry_after_ms);
     }
-    let connection = match open_migrated_database(&state.db_path) {
+    let connection = match state.db_pool.open_migrated() {
         Ok(connection) => connection,
         Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
@@ -4843,10 +4794,10 @@ async fn issue_ws_ticket(
     {
         return rate_limited_response(retry_after_ms);
     }
-    let db_path = state.db_path.clone();
+    let db_pool = state.db_pool.clone();
     let auth_proof = request.auth.clone();
     let auth = match run_blocking_gateway(move || {
-        let connection = open_migrated_database(&db_path)?;
+        let connection = db_pool.open_migrated()?;
         Ok(RemoteTrustService::authenticate(&connection, auth_proof))
     })
     .await
@@ -4951,10 +4902,10 @@ async fn consume_ws_ticket(state: &GatewayState, ticket: &str) -> VibexResult<Ws
             "WebSocket ticket has expired",
         ));
     }
-    let db_path = state.db_path.clone();
+    let db_pool = state.db_pool.clone();
     let proof = record.proof.clone();
     let auth = run_blocking_gateway(move || {
-        let connection = open_migrated_database(&db_path)?;
+        let connection = db_pool.open_migrated()?;
         RemoteTrustService::authenticate(&connection, proof)
     })
     .await?;
@@ -5214,11 +5165,11 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     // The ticket and the hello have proved the device; from here the socket
     // answers for it through one context instead of authenticating per frame.
     let connection_auth = match run_blocking_gateway({
-        let db_path = state.db_path.clone();
+        let db_pool = state.db_pool.clone();
         let proof = ticket.proof.clone();
         move || {
-            let connection = open_migrated_database(&db_path)?;
-            ConnectionAuth::establish(&connection, &db_path, &proof)
+            let connection = db_pool.open_migrated()?;
+            ConnectionAuth::establish_with_pool(&connection, db_pool.clone(), &proof)
         }
     })
     .await
@@ -5293,7 +5244,9 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     let server_display_name = run_blocking_gateway({
         let state = state.clone();
         move || {
-            open_migrated_database(&state.db_path)
+            state
+                .db_pool
+                .open_migrated()
                 .map(|connection| gateway_server_display_name(&state, &connection))
         }
     })
@@ -5512,10 +5465,10 @@ fn inflate_direct_frame(bytes: &[u8]) -> Option<String> {
 /// Confirms a socket's grant against the store. A grant that no longer holds
 /// rejects the context, which the socket's loop sees on its rejection watch.
 async fn revalidate_connection_auth(state: &GatewayState, connection_auth: &ConnectionAuth) {
-    let db_path = state.db_path.clone();
+    let db_pool = state.db_pool.clone();
     let connection_auth = connection_auth.clone();
     let _ = run_blocking_gateway(move || {
-        let connection = open_migrated_database(&db_path)?;
+        let connection = db_pool.open_migrated()?;
         connection_auth.validate(&connection)
     })
     .await;
@@ -5531,7 +5484,7 @@ fn verify_hello_device_identity(
     hello: &RemoteHello,
     ticket: &WsTicketRecord,
 ) -> VibexResult<SessionCryptoConfirmation> {
-    let connection = open_migrated_database(&state.db_path)?;
+    let connection = state.db_pool.open_migrated()?;
     let device = vibex_db::RemoteDeviceRepository::get(&connection, &ticket.auth.device_id)?
         .ok_or_else(|| {
             VibexError::new(
@@ -6270,7 +6223,7 @@ fn authorize_live_action(
     action: RemoteActionClass,
 ) -> VibexResult<RemoteAuthContext> {
     let auth = authenticate_active_ticket(state, ticket)?;
-    let connection = open_migrated_database(&state.db_path)?;
+    let connection = state.db_pool.open_migrated()?;
     RemoteTrustService::authorize_action(&connection, &auth, action, None, None)?;
     Ok(auth)
 }
@@ -6279,7 +6232,7 @@ fn authenticate_active_ticket(
     state: &GatewayState,
     ticket: &WsTicketRecord,
 ) -> VibexResult<RemoteAuthContext> {
-    let connection = open_migrated_database(&state.db_path)?;
+    let connection = state.db_pool.open_migrated()?;
     if let Some(connection_auth) = &ticket.connection_auth {
         return connection_auth.authenticate(&connection);
     }
@@ -6701,18 +6654,18 @@ fn spawn_gateway_events(
     }
     let device_role = auth.device_role;
     let permission_level = auth.permission_level;
-    let db_path = state
+    let db_pool = state
         .dispatcher
         .state
         .agent_manager
         .as_ref()
-        .map(|mgr| mgr.database_path());
+        .map(|mgr| mgr.database_pool());
     let colleague_bot_event_origins =
-        if crate::peer_requires_colleague_event_isolation(db_path, auth) {
+        if crate::peer_requires_colleague_event_isolation_with_pool(db_pool, auth) {
             let fallback_device_origin = format!("peer:device:{}", auth.device_id.as_str());
             let mut origins = Vec::with_capacity(2);
-            if let Some(path) = db_path {
-                origins.push(crate::resolve_verified_peer_origin_from_db(path, auth));
+            if let Some(pool) = db_pool {
+                origins.push(crate::resolve_verified_peer_origin_from_pool(pool, auth));
             }
             if !origins.iter().any(|o| o == &fallback_device_origin) {
                 origins.push(fallback_device_origin);
@@ -7802,7 +7755,7 @@ async fn handle_active_binary(
                     "remote binary frame belongs to a stale connection generation",
                 ));
             }
-            let connection = open_migrated_database(&state.db_path)?;
+            let connection = state.db_pool.open_migrated()?;
             let auth = authenticate_active_ticket(state, ticket)?;
             RemoteTrustService::authorize_action(
                 &connection,
@@ -8302,7 +8255,7 @@ async fn process_device_management_rpc(
                 )
             })
         })?;
-    let connection = open_migrated_database(&state.db_path)?;
+    let connection = state.db_pool.open_migrated()?;
     let (proof, action) = match &request {
         RemoteDeviceRequest::CreatePairingOffer(request) => (
             request.auth.clone(),
@@ -9014,7 +8967,7 @@ fn cached_rpc_response(
     key: &IdempotencyCacheKey,
     proof: &RemoteAuthProof,
 ) -> VibexResult<Option<RemoteRpcResponseV2>> {
-    let connection = open_migrated_database(&state.db_path)?;
+    let connection = state.db_pool.open_migrated()?;
     let auth = RemoteTrustService::authenticate_request(&connection, proof.clone())?;
     if auth.device_id != key.device_id {
         return Err(VibexError::new(
@@ -9050,7 +9003,7 @@ fn store_cached_rpc_response(
     key: IdempotencyCacheKey,
     response: RemoteRpcResponseV2,
 ) -> VibexResult<()> {
-    let connection = open_migrated_database(&state.db_path)?;
+    let connection = state.db_pool.open_migrated()?;
     let grant_revision = vibex_db::RemoteDeviceRepository::get(&connection, &key.device_id)?
         .ok_or_else(|| {
             VibexError::new(
@@ -9230,7 +9183,7 @@ fn prepare_file_download(
             "file attachment path is empty or exceeds the bounded size",
         ));
     }
-    let (_connection, service) = file_service_for_workspace(&state.db_path, &workspace_id)?;
+    let (_connection, service) = file_service_for_workspace(&state.db_pool, &workspace_id)?;
     let bytes = service.read_bytes(&workspace_id, path, MAX_FILE_TRANSFER_BYTES)?;
     Ok((workspace_id, bytes))
 }
@@ -13077,7 +13030,7 @@ mod tests {
         GatewayState {
             config: Arc::new(gateway.current_config()),
             dispatcher: gateway.inner.dispatcher.clone(),
-            db_path: gateway.inner.db_path.clone(),
+            db_pool: gateway.inner.db_pool.clone(),
             identity: gateway.identity().unwrap(),
             tickets: gateway.inner.tickets.clone(),
             registry: gateway.inner.registry.clone(),

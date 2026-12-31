@@ -6,7 +6,7 @@ pub struct VibexUseBudgetRepository;
 impl VibexUseBudgetRepository {
     pub fn policy(conn: &Connection) -> VibexResult<VibexUseBudgetPolicy> {
         let value: Option<String> = conn
-            .query_row(
+            .query_row_cached(
                 "SELECT policy_json FROM vibex_use_policies WHERE policy_key = 'runtime'",
                 [],
                 |row| row.get(0),
@@ -26,7 +26,7 @@ impl VibexUseBudgetRepository {
 
     pub fn set_policy(conn: &Connection, policy: &VibexUseBudgetPolicy) -> VibexResult<()> {
         policy.validate()?;
-        conn.execute(
+        conn.execute_cached(
             "INSERT INTO vibex_use_policies(policy_key, policy_json, updated_at_ms)
             VALUES ('runtime', ?1, ?2) ON CONFLICT(policy_key) DO UPDATE
             SET policy_json = excluded.policy_json, updated_at_ms = excluded.updated_at_ms",
@@ -44,7 +44,7 @@ impl VibexUseBudgetRepository {
         let deadline = task
             .created_at_ms
             .saturating_add(policy.task_timeout_ms as i64);
-        conn.execute(
+        conn.execute_cached(
             "INSERT OR IGNORE INTO vibex_use_task_limits(task_id, deadline_at_ms)
             VALUES (?1, ?2)",
             params![task.id.as_str(), deadline],
@@ -60,7 +60,7 @@ impl VibexUseBudgetRepository {
         conn: &Connection,
         task_id: &AgentDelegationId,
     ) -> VibexResult<Option<i64>> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT deadline_at_ms FROM vibex_use_task_limits WHERE task_id = ?1",
             params![task_id.as_str()],
             |row| row.get(0),
@@ -109,7 +109,7 @@ impl VibexUseBudgetRepository {
                 break;
             }
             let active_parent: Option<Option<String>> = conn
-                .query_row(
+                .query_row_cached(
                     "SELECT parent_task_id FROM agent_delegations
                      WHERE delegation_id = ?1
                        AND cancellation_requested_at_ms IS NULL
@@ -126,7 +126,7 @@ impl VibexUseBudgetRepository {
                 break;
             };
             let changed = conn
-                .execute(
+                .execute_cached(
                     "UPDATE vibex_use_task_limits
                      SET deadline_at_ms = ?2
                      WHERE task_id = ?1
@@ -257,7 +257,7 @@ impl VibexUseBudgetRepository {
     }
 
     pub fn active_for_agent(conn: &Connection, agent_id: &AgentId) -> VibexResult<u32> {
-        let count: i64 = conn.query_row("SELECT COUNT(*) + (
+        let count: i64 = conn.query_row_cached("SELECT COUNT(*) + (
                 SELECT COUNT(*) FROM agent_delegations d
                 WHERE d.current_execution_id IS NULL AND d.task_phase IN ('starting', 'active')
                   AND COALESCE(json_extract(d.requested_runtime_json, '$.agentId'),
@@ -351,10 +351,13 @@ impl VibexUseBudgetRepository {
     }
 }
 
-pub(crate) fn migrate(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+pub(crate) fn migrate(
+    conn: &mut Connection,
+    migrations: &mut crate::AppliedMigrations,
+) -> VibexResult<()> {
     const VERSION: i64 = 63;
     const NAME: &str = "vibex_use_budget_policy";
-    if crate::migration_applied(conn, VERSION)? {
+    if migrations.contains(VERSION) {
         return Ok(());
     }
     let tx = conn.transaction().map_err(storage_err(
@@ -483,7 +486,7 @@ pub(crate) fn migrate(conn: &mut Connection, applied: &mut Vec<String>) -> Vibex
         "migration_commit_failed",
         "failed to commit team budget migration",
     ))?;
-    applied.push(format!("{VERSION}:{NAME}"));
+    migrations.record(VERSION, NAME);
     Ok(())
 }
 
