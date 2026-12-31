@@ -2941,6 +2941,7 @@ impl SessionCloneDialog {
                                     mirrored_ids: &mirrored_ids,
                                     now_ms,
                                 });
+                                wb.notify_forge_hub_workspaces_changed(cx);
                                 cx.notify();
                             });
 

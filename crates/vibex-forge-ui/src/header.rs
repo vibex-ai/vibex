@@ -704,9 +704,16 @@ pub fn render_header_popover_overlay(
 
     let card: AnyElement = match active {
         HeaderPopover::Scope => {
-            let (account_info, show_search, initial_ws_count, initial_all_projects) = snapshot
-                .with_untracked(|snap| {
-                    let account_info = snap.readiness.as_ref().and_then(|r| {
+            let all_projects_memo = computed(move || snapshot.with(|snap| snap.all_projects_scope));
+            let ws_count_memo =
+                computed(move || snapshot.with(|snap| snap.available_workspaces.len()));
+            let show_search_memo = computed(move || {
+                snapshot.with(|snap| snap.available_workspaces.len() >= 5)
+                    || !scope_search.with(|q| q.trim().is_empty())
+            });
+            let account_info_memo = computed(move || {
+                snapshot.with(|snap| {
+                    snap.readiness.as_ref().and_then(|r| {
                         r.active_login.as_ref().map(|login| {
                             if r.host.is_empty() {
                                 format!("@{login}")
@@ -714,43 +721,20 @@ pub fn render_header_popover_overlay(
                                 format!("@{login} · {}", r.host)
                             }
                         })
-                    });
-                    let show_search = snap.available_workspaces.len() >= 5
-                        || !scope_search.get_untracked().trim().is_empty();
-                    (
-                        account_info,
-                        show_search,
-                        snap.available_workspaces.len(),
-                        snap.all_projects_scope,
-                    )
-                });
+                    })
+                })
+            });
             let b_all = bridge.clone();
             let b_open_folder = bridge.clone();
             let b_list = bridge;
 
-            let mut menu = view()
-                .w(px(308.0))
-                .p(px(6.0))
-                .rounded(px(12.0))
-                .bg(theme.surface_elevated)
-                .border(px(1.0))
-                .border_color(theme.border)
-                .shadow_lg()
-                .flex_col()
-                .gap(px(2.0))
-                .on_press(|_ev: &PressEvent| {})
-                .child(
-                    view().px(px(10.0)).pt(px(4.0)).pb(px(4.0)).child(
-                        text(locale.tr("Scope", "仓库范围", "倉庫範圍"))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.fg_muted),
-                    ),
-                )
-                .child(menu_row(
+            let all_projects_slot = dynamic(move || {
+                let is_all_projects = all_projects_memo.get();
+                let b_all = b_all.clone();
+                menu_row(
                     locale.tr("All Projects", "全部项目", "全部專案"),
                     icons::layers(),
-                    initial_all_projects,
+                    is_all_projects,
                     false,
                     theme,
                     move || {
@@ -758,36 +742,21 @@ pub fn render_header_popover_overlay(
                         scope_search.set(String::new());
                         b_all.send(ForgeHubCommand::SetAllProjectsScope(true));
                     },
-                ))
-                .child(
-                    view()
-                        .my(px(4.0))
-                        .h(px(1.0))
-                        .w_full()
-                        .bg(theme.border_subtle),
                 )
-                .child(
-                    view()
-                        .px(px(10.0))
-                        .pt(px(2.0))
-                        .pb(px(4.0))
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text(locale.tr("Repositories", "项目与仓库", "專案與倉庫"))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg_muted),
-                        )
-                        .child(
-                            text(initial_ws_count.to_string())
-                                .text_size(px(10.5))
-                                .text_color(theme.fg_muted),
-                        ),
-                );
+                .into_element()
+            });
 
-            if show_search {
+            let ws_count_slot = dynamic(move || {
+                text(ws_count_memo.get().to_string())
+                    .text_size(px(10.5))
+                    .text_color(theme.fg_muted)
+                    .into_element()
+            });
+
+            let search_box_slot = dynamic(move || {
+                if !show_search_memo.get() {
+                    return view().size(px(0.0)).into_element();
+                }
                 let clear_btn_slot = dynamic(move || {
                     if scope_search.get().is_empty() {
                         view().size(px(0.0)).into_element()
@@ -805,7 +774,7 @@ pub fn render_header_popover_overlay(
                         .into_element()
                     }
                 });
-                let search_box = view()
+                view()
                     .w_full()
                     .h(px(30.0))
                     .mb(px(4.0))
@@ -842,9 +811,54 @@ pub fn render_header_popover_overlay(
                                 }),
                         ),
                     )
-                    .child(clear_btn_slot);
-                menu = menu.child(search_box);
-            }
+                    .child(clear_btn_slot)
+                    .into_element()
+            });
+
+            let mut menu = view()
+                .w(px(308.0))
+                .p(px(6.0))
+                .rounded(px(12.0))
+                .bg(theme.surface_elevated)
+                .border(px(1.0))
+                .border_color(theme.border)
+                .shadow_lg()
+                .flex_col()
+                .gap(px(2.0))
+                .on_press(|_ev: &PressEvent| {})
+                .child(
+                    view().px(px(10.0)).pt(px(4.0)).pb(px(4.0)).child(
+                        text(locale.tr("Scope", "仓库范围", "倉庫範圍"))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_muted),
+                    ),
+                )
+                .child(all_projects_slot)
+                .child(
+                    view()
+                        .my(px(4.0))
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(theme.border_subtle),
+                )
+                .child(
+                    view()
+                        .px(px(10.0))
+                        .pt(px(2.0))
+                        .pb(px(4.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(locale.tr("Repositories", "项目与仓库", "專案與倉庫"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(ws_count_slot),
+                )
+                .child(search_box_slot);
 
             let workspaces_slot = dynamic(move || {
                 let search_query = scope_search.get();
@@ -1049,8 +1063,13 @@ pub fn render_header_popover_overlay(
                     },
                 ));
 
-            if let Some(acct) = account_info {
-                menu = menu
+            let account_info_slot = dynamic(move || {
+                let Some(acct) = account_info_memo.get() else {
+                    return view().size(px(0.0)).into_element();
+                };
+                view()
+                    .w_full()
+                    .flex_col()
                     .child(
                         view()
                             .my(px(4.0))
@@ -1078,8 +1097,10 @@ pub fn render_header_popover_overlay(
                                     .text_color(theme.fg_secondary)
                                     .truncate(),
                             ),
-                    );
-            }
+                    )
+                    .into_element()
+            });
+            menu = menu.child(account_info_slot);
 
             view()
                 .absolute()

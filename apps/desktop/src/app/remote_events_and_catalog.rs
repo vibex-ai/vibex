@@ -1855,7 +1855,11 @@ impl VibexWorkbench {
                                     })
                                     .collect()
                             };
+                            let workspaces_changed = this.workspaces != workspaces;
                             this.workspaces = workspaces;
+                            if workspaces_changed {
+                                this.notify_forge_hub_workspaces_changed(cx);
+                            }
                             this.seed_workspace_contexts_from_overview_branches(
                                 &workspace_branches,
                             );
@@ -2675,6 +2679,7 @@ impl VibexWorkbench {
                                 this.reconcile_sidebar_state();
                                 if workspaces_changed {
                                     this.publish_sidebar_invalidation();
+                                    this.notify_forge_hub_workspaces_changed(cx);
                                 }
                                 if workspaces_changed || contexts_changed {
                                     this.sync_unified_right_workbench_snapshot(cx);

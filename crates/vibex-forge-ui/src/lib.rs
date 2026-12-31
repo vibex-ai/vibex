@@ -1417,4 +1417,249 @@ mod tests {
         assert!(core.component_event(tick_trigger, EventKind::Press, &EventPayload::None));
         assert_inputs_stable(&mut core, "background snapshot tick");
     }
+
+    #[test]
+    fn scope_popover_reactively_updates_count_list_and_search_without_remounting_input() {
+        use std::collections::HashMap;
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+        };
+
+        #[derive(Default)]
+        struct FixedTextEngine;
+
+        impl TextEngine for FixedTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 8.0),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        fn make_ws(slug: &str) -> ForgeHubWorkspaceOption {
+            ForgeHubWorkspaceOption {
+                workspace_id: vibex_core::WorkspaceId::parse(format!("workspace_{slug}"))
+                    .expect("workspace id"),
+                project_name: slug.to_string(),
+                display_path: format!("~/code/{slug}"),
+                repo_full_name: Some(format!("org/{slug}")),
+                git_branch: Some("main".to_string()),
+                is_worktree: false,
+            }
+        }
+
+        #[component]
+        fn ScopePopoverHarness() -> impl IntoElement {
+            let initial = Arc::new(ForgeHubSnapshot {
+                workspace_id: Some(
+                    vibex_core::WorkspaceId::parse("workspace_alpha").expect("workspace id"),
+                ),
+                available_workspaces: vec![make_ws("alpha"), make_ws("beta")].into(),
+                ..Default::default()
+            });
+            let (bridge, _rx) = ForgeHubBridge::new(Arc::clone(&initial));
+            let snapshot = signal(initial);
+            let header_popover = signal(HeaderPopover::Scope);
+            let scope_search = signal(String::new());
+            let step = signal(0usize);
+            let theme = ForgeTheme::from_snapshot(&ForgeHubSnapshot::default());
+
+            view()
+                .w_full()
+                .h_full()
+                .child(
+                    // Hidden trigger advancing available_workspaces: 2 -> 3 -> 5 -> 6.
+                    button().size(px(1.0)).on_press(move || {
+                        let next_step = step.get_untracked() + 1;
+                        step.set(next_step);
+                        let next_list = match next_step {
+                            1 => vec![make_ws("alpha"), make_ws("beta"), make_ws("gamma")],
+                            2 => vec![
+                                make_ws("alpha"),
+                                make_ws("beta"),
+                                make_ws("gamma"),
+                                make_ws("delta"),
+                                make_ws("epsilon"),
+                            ],
+                            _ => vec![
+                                make_ws("alpha"),
+                                make_ws("beta"),
+                                make_ws("gamma"),
+                                make_ws("delta"),
+                                make_ws("epsilon"),
+                                make_ws("zeta"),
+                            ],
+                        };
+                        snapshot.update(|snap| {
+                            let next = Arc::make_mut(snap);
+                            next.revision += 1;
+                            next.available_workspaces = next_list.into();
+                        });
+                    }),
+                )
+                .child(dynamic(move || {
+                    let active = header_popover.get();
+                    header::render_header_popover_overlay(
+                        active,
+                        snapshot,
+                        ForgeHubLocale::En,
+                        theme,
+                        bridge.clone(),
+                        header_popover,
+                        scope_search,
+                    )
+                }))
+        }
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(1024.0),
+                height: Points(768.0),
+            },
+        );
+        let root = Root::new::<ScopePopoverHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut mounted_texts: HashMap<NodeId, String> = HashMap::new();
+        let mut mounted_inputs: Vec<NodeId> = Vec::new();
+        let mut grow_trigger_id: Option<NodeId> = None;
+
+        let apply_batch = |batch: Option<nsh_core::MountBatch>,
+                           mounted_texts: &mut HashMap<NodeId, String>,
+                           mounted_inputs: &mut Vec<NodeId>,
+                           grow_trigger_id: &mut Option<NodeId>|
+         -> (Vec<NodeId>, Vec<NodeId>) {
+            let mut created_inputs = Vec::new();
+            let mut deleted_inputs = Vec::new();
+            if let Some(batch) = batch {
+                for item in &batch.items {
+                    match item {
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        } => {
+                            mounted_inputs.push(*id);
+                            created_inputs.push(*id);
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            mounted_texts.insert(*id, text.text.clone());
+                        }
+                        MountItem::Delete { id } => {
+                            mounted_texts.remove(id);
+                            if let Some(pos) = mounted_inputs.iter().position(|x| x == id) {
+                                mounted_inputs.remove(pos);
+                                deleted_inputs.push(*id);
+                            }
+                        }
+                        MountItem::Events { id, events }
+                            if grow_trigger_id.is_none() && events.contains(EventKind::Press) =>
+                        {
+                            *grow_trigger_id = Some(*id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (created_inputs, deleted_inputs)
+        };
+
+        let has_text = |texts: &HashMap<NodeId, String>, needle: &str| {
+            texts.values().any(|value| value == needle)
+        };
+
+        // Initial mount: 2 repositories, no search box yet.
+        let initial_batch = core.commit();
+        apply_batch(
+            initial_batch,
+            &mut mounted_texts,
+            &mut mounted_inputs,
+            &mut grow_trigger_id,
+        );
+        let grow_trigger = grow_trigger_id.expect("grow trigger mounted");
+        assert!(has_text(&mounted_texts, "2"));
+        assert!(has_text(&mounted_texts, "org/alpha"));
+        assert!(has_text(&mounted_texts, "org/beta"));
+        assert!(mounted_inputs.is_empty());
+
+        // Step 1: grow 2 -> 3 while popover is open; count badge & list update reactively.
+        assert!(core.component_event(grow_trigger, EventKind::Press, &EventPayload::None));
+        apply_batch(
+            core.commit(),
+            &mut mounted_texts,
+            &mut mounted_inputs,
+            &mut grow_trigger_id,
+        );
+        assert!(has_text(&mounted_texts, "3"));
+        assert!(!has_text(&mounted_texts, "2"));
+        assert!(has_text(&mounted_texts, "org/gamma"));
+        assert!(mounted_inputs.is_empty());
+
+        // Step 2: grow 3 -> 5; count badge updates to 5 and search input appears reactively.
+        assert!(core.component_event(grow_trigger, EventKind::Press, &EventPayload::None));
+        let (created_inputs, deleted_inputs) = apply_batch(
+            core.commit(),
+            &mut mounted_texts,
+            &mut mounted_inputs,
+            &mut grow_trigger_id,
+        );
+        assert!(has_text(&mounted_texts, "5"));
+        assert!(has_text(&mounted_texts, "org/delta"));
+        assert!(has_text(&mounted_texts, "org/epsilon"));
+        assert_eq!(created_inputs.len(), 1);
+        assert!(deleted_inputs.is_empty());
+        let search_input = created_inputs[0];
+
+        // Step 3: typing into the search input must not recreate or delete the input node.
+        for (idx, query) in ["a", "al", "alpha"].iter().enumerate() {
+            assert!(core.component_event(
+                search_input,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: (*query).into(),
+                    count: (idx + 1) as u32,
+                },
+            ));
+            let (created, deleted) = apply_batch(
+                core.commit(),
+                &mut mounted_texts,
+                &mut mounted_inputs,
+                &mut grow_trigger_id,
+            );
+            assert!(
+                created.is_empty() && deleted.is_empty(),
+                "typing `{query}` must not remount the search input"
+            );
+        }
+        assert!(has_text(&mounted_texts, "org/alpha"));
+        assert!(!has_text(&mounted_texts, "org/beta"));
+
+        // Step 4: background workspace growth (5 -> 6) updates the count badge to 6 while
+        // keeping the mounted search input intact (no focus loss).
+        assert!(core.component_event(grow_trigger, EventKind::Press, &EventPayload::None));
+        let (created, deleted) = apply_batch(
+            core.commit(),
+            &mut mounted_texts,
+            &mut mounted_inputs,
+            &mut grow_trigger_id,
+        );
+        assert!(has_text(&mounted_texts, "6"));
+        assert!(
+            created.is_empty() && deleted.is_empty(),
+            "background workspace refresh must not remount the search input"
+        );
+        assert_eq!(mounted_inputs, vec![search_input]);
+    }
 }

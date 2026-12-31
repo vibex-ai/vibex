@@ -1065,8 +1065,11 @@ impl VibexWorkbench {
                 .await;
         });
         cx.spawn(
-            async move |_entity: WeakEntity<Self>, _cx: &mut gpui::AsyncApp| {
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let _ = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.notify_forge_hub_workspaces_changed(cx);
+                });
             },
         )
         .detach();

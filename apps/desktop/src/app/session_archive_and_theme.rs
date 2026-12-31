@@ -4567,7 +4567,6 @@ impl VibexWorkbench {
                         this.forge_hub_view.update(cx, |hub, cx| {
                             hub.set_all_projects_scope_false();
                             hub.activate(Some(workspace_id), None, false, cx);
-                            hub.refresh_available_workspaces(false, cx);
                         });
                     }
                     Ok(Err(error)) => {
@@ -4590,6 +4589,12 @@ impl VibexWorkbench {
                 cx.notify();
             });
         }));
+    }
+
+    pub(crate) fn notify_forge_hub_workspaces_changed(&mut self, cx: &mut Context<Self>) {
+        self.forge_hub_view.update(cx, |hub, cx| {
+            hub.refresh_available_workspaces(false, cx);
+        });
     }
 
     pub(in crate::app) fn open_forge_hub(

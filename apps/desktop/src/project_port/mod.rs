@@ -93,12 +93,15 @@ pub(super) struct ProjectPortDialogInit {
     pub active: Option<(String, String, BackendFacade)>,
     /// Open straight on this machine and project.
     pub preselect: Option<(String, ProjectId)>,
+    /// Workbench handle notified when an import commits a workspace locally.
+    pub workbench: Option<WeakEntity<VibexWorkbench>>,
 }
 
 pub(super) struct ProjectPortDialog {
     pub(super) sources: Vec<CloneTargetInstance>,
     target: Option<PortTarget>,
     active: Option<(String, String, BackendFacade)>,
+    workbench: Option<WeakEntity<VibexWorkbench>>,
     connection: Option<SourceConnection>,
     pub(super) projects: Vec<SourceProject>,
     pub(super) selected_project: Option<usize>,
@@ -190,6 +193,7 @@ impl ProjectPortDialog {
             sources: init.sources,
             target: init.target,
             active: init.active,
+            workbench: init.workbench,
             connection: None,
             projects: Vec::new(),
             selected_project: None,
@@ -481,6 +485,11 @@ impl ProjectPortDialog {
                         Ok(Ok(outcome)) => {
                             this.outcome = Some(outcome);
                             this.phase = PortDialogPhase::Completed;
+                            if let Some(workbench) = this.workbench.as_ref() {
+                                let _ = workbench.update(cx, |wb, cx| {
+                                    wb.notify_forge_hub_workspaces_changed(cx);
+                                });
+                            }
                         }
                         Ok(Err(PortStop::Paused)) => this.phase = PortDialogPhase::Paused,
                         Ok(Err(PortStop::Cancelled)) => window.close_dialog(cx),
@@ -1395,6 +1404,7 @@ impl VibexWorkbench {
                 .filter(|_| active.is_some())
                 .map(|id| (active_id, id)),
             active,
+            workbench: Some(cx.weak_entity()),
         };
         let view = cx.new(|cx| ProjectPortDialog::new(init, window, cx));
         let title = locale::text(
