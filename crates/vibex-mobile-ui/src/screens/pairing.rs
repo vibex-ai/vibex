@@ -839,7 +839,10 @@ fn manual_sheet(
                                     .child(pairing_field_label(|| {
                                         copy::text("Server address", "服务器地址", "伺服器位址")
                                     }))
-                                    .child(bordered_field(server, "https://desktop.example:8443"))
+                                    .child(bordered_ascii_field(
+                                        server,
+                                        "https://desktop.example:8443",
+                                    ))
                             },
                         ))
                         .child(
@@ -873,6 +876,9 @@ fn manual_sheet(
                                                     "配對碼或連結",
                                                 ),
                                             )
+                                            .keyboard_type(KeyboardType::AsciiCapable)
+                                            .spell_check(false)
+                                            .auto_correct(false)
                                             .flex_1()
                                             .min_w(px(0.0)),
                                         )
@@ -2286,6 +2292,26 @@ fn bordered_field(
         .border_1()
         .border_color(theme::border_default)
         .child(field::text_field_flat(value, placeholder).w_full().h_full())
+}
+
+fn bordered_ascii_field(
+    value: Signal<String>,
+    placeholder: impl IntoReactive<String>,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .h(px(theme::TOUCH_TARGET))
+        .rounded(px(theme::RADIUS_CONTROL))
+        .border_1()
+        .border_color(theme::border_default)
+        .child(
+            field::text_field_flat(value, placeholder)
+                .keyboard_type(KeyboardType::AsciiCapable)
+                .spell_check(false)
+                .auto_correct(false)
+                .w_full()
+                .h_full(),
+        )
 }
 
 fn is_active(id: Signal<Option<SharedString>>, active: Signal<Option<SharedString>>) -> bool {

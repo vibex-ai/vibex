@@ -440,6 +440,8 @@ pub fn terminal(host: TerminalHost) -> impl IntoElement {
                                     copy::text("Find in terminal", "在终端中查找", "在終端中尋找"),
                                 )
                                 .auto_focus(true)
+                                .spell_check(false)
+                                .auto_correct(false)
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .h_full(),

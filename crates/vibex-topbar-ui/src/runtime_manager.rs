@@ -957,8 +957,15 @@ fn render_list_stage(
     if let Some(strip) = scope_strip {
         root = root.child(strip);
     }
-    root.child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
-        .child(footer)
+    root.child(
+        scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .smooth_wheel(true)
+            .child(body),
+    )
+    .child(footer)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1899,7 +1906,14 @@ fn render_detail_stage(
         .size_full()
         .min_h(px(0.0))
         .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .smooth_wheel(true)
+                .child(body),
+        )
         .child(view().w_full().h(px(1.0)).flex_shrink_0().bg(hairline))
         .child(footer)
 }

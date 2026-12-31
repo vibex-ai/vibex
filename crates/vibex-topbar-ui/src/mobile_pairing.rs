@@ -901,6 +901,7 @@ pub fn MobilePairingRoot() -> impl IntoElement {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
+                    .smooth_wheel(true)
                     .child(page_container),
             );
 

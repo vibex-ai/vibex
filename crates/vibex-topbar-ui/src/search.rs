@@ -937,6 +937,7 @@ pub fn GlobalSearchRoot() -> impl IntoElement {
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
+                .smooth_wheel(true)
                 .child(results_body),
         )
         .child(footer)

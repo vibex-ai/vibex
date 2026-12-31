@@ -20,6 +20,7 @@ use std::{
     },
 };
 
+use base64::Engine as _;
 use image::ImageEncoder as _;
 use serde::Serialize;
 use vibex_core::{BotAvatar, BotAvatarKind, BotExpressionState};
@@ -36,6 +37,13 @@ use vibex_ui::bot_avatar::{
     get_or_build_volume, hash_seed, loops_to_svg_path, project_bot_avatar_frame, project_frame,
     render_bot_avatar_svg, render_frame_svg, resolve_bot_silhouette,
 };
+
+/// Action identifier for one-tap "Allow once" buttons on native NSH notifications.
+pub const NSH_NOTIFICATION_ACTION_ALLOW: &str = "allow";
+/// Action identifier for "Deny" buttons on native NSH notifications.
+pub const NSH_NOTIFICATION_ACTION_DENY: &str = "deny";
+/// Pixel size of notification thumbnail icons built for `nsh_core::notifications::Notification::icon`.
+const NSH_NOTIFICATION_ICON_PX: u32 = 128;
 
 /// How long a completed turn card remains visible before auto-dismissing (2 minutes).
 pub const COMPLETED_WINDOW_MS: i64 = 2 * 60_000;
@@ -1240,7 +1248,6 @@ fn lookup_bot_avatar(bot_id: &str) -> BotAvatar {
 ///   gracefully instead of rendering a solid white box.
 /// - When `mono_white` is `false`, resolves `currentColor` against `dark_mode`
 ///   and outputs straight RGBA8 PNG bytes preserving brand colors.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn render_agent_icon_png(
     agent_id: &str,
     agent_name: &str,
@@ -1284,7 +1291,6 @@ pub fn render_agent_icon_png(
 ///   drive explicit multi-frame animation.
 /// - When `mono_white` is `true`, renders a pure-white 3D silhouette with
 ///   anti-aliased transparent eye cutouts for status-bar / capsule legibility.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn render_bot_avatar_png(
     bot_id: &str,
     expression: &str,
@@ -2172,6 +2178,107 @@ pub fn push_snapshot(snapshot: &LiveActivitySnapshot) {
     }
 }
 
+/// Builds a rich `nsh_core::notifications::Notification` from an
+/// [`AgentNotificationPayload`] for iOS and other platforms using NSH's native
+/// notification center.
+///
+/// Attaches quick Allow / Deny action buttons for unambiguous pending
+/// approvals and a rasterized Bot 3D avatar or Agent brand icon thumbnail when
+/// available.
+pub fn build_nsh_notification(
+    payload: &AgentNotificationPayload,
+    dark_mode: bool,
+) -> nsh_core::notifications::Notification {
+    let mut notification = nsh_core::notifications::Notification::new(
+        payload.notification_id.clone(),
+        payload.title.clone(),
+        payload.body.clone(),
+    );
+
+    if let Some(approval) = &payload.approval
+        && !approval.is_question
+    {
+        if approval.allow_once_available {
+            let label = approval
+                .allow_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    localized_notification_action_label(
+                        &payload.locale,
+                        "Allow once",
+                        "允许一次",
+                        "允許一次",
+                    )
+                });
+            notification = notification.action(NSH_NOTIFICATION_ACTION_ALLOW, label);
+        }
+        if approval.deny_available {
+            let label = approval
+                .deny_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    localized_notification_action_label(&payload.locale, "Deny", "拒绝", "拒絕")
+                });
+            notification = notification.action(NSH_NOTIFICATION_ACTION_DENY, label);
+        }
+    }
+
+    let icon_png = if payload.is_bot {
+        render_bot_avatar_png(
+            payload.bot_id.as_deref().unwrap_or(""),
+            &payload.bot_expression,
+            0,
+            NSH_NOTIFICATION_ICON_PX,
+            false,
+            dark_mode,
+        )
+    } else {
+        render_agent_icon_png(
+            &payload.agent_id,
+            &payload.agent_name,
+            NSH_NOTIFICATION_ICON_PX,
+            false,
+            dark_mode,
+        )
+    };
+    if let Some(png) = icon_png
+        && !png.is_empty()
+    {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        notification = notification.icon(format!("data:image/png;base64,{encoded}"));
+    }
+
+    notification
+}
+
+fn localized_notification_action_label<'a>(
+    locale: &str,
+    en: &'a str,
+    zh_cn: &'a str,
+    zh_tw: &'a str,
+) -> &'a str {
+    let lower = locale.trim().to_ascii_lowercase();
+    if !lower.starts_with("zh") {
+        return en;
+    }
+    if lower.contains("hant")
+        || lower.contains("-tw")
+        || lower.contains("_tw")
+        || lower.contains("-hk")
+        || lower.contains("_hk")
+        || lower.contains("-mo")
+        || lower.contains("_mo")
+    {
+        zh_tw
+    } else {
+        zh_cn
+    }
+}
+
 /// Dispatches a rich native Android Agent/Bot notification over JNI.
 ///
 /// Returns `true` when Android handled the notification directly; callers on
@@ -2946,5 +3053,98 @@ mod tests {
         assert_eq!(rgba[neighbor + 1], 255);
         assert_eq!(rgba[neighbor + 2], 255);
         assert!(rgba[neighbor + 3] > 0);
+    }
+
+    #[test]
+    fn build_nsh_notification_attaches_approval_actions_and_agent_icon() {
+        let payload = AgentNotificationPayload {
+            notification_id: "notif:approval:1".to_owned(),
+            session_id: "sess_1".to_owned(),
+            kind: "approval",
+            locale: "zh-CN".to_owned(),
+            lock_screen_details: true,
+            title: "需你批准 · Fix tests".to_owned(),
+            body: "Run cargo test".to_owned(),
+            expanded_body: "Run cargo test".to_owned(),
+            sub_text: None,
+            agent_id: "claude".to_owned(),
+            agent_name: "Claude Code".to_owned(),
+            is_bot: false,
+            bot_id: None,
+            bot_expression: String::new(),
+            bot_avatar_revision: 0,
+            approval: Some(LiveActivityApproval {
+                session_id: "sess_1".to_owned(),
+                request_id: "req_1".to_owned(),
+                title: "Run cargo test".to_owned(),
+                summary: String::new(),
+                allow_provider_id: Some("allow_once".to_owned()),
+                allow_label: None,
+                allow_once_available: true,
+                deny_provider_id: Some("deny".to_owned()),
+                deny_label: Some("Reject".to_owned()),
+                deny_available: true,
+                is_question: false,
+            }),
+        };
+
+        let notif = build_nsh_notification(&payload, true);
+        assert_eq!(notif.id, "notif:approval:1");
+        assert_eq!(notif.actions.len(), 2);
+        assert_eq!(notif.actions[0].id, NSH_NOTIFICATION_ACTION_ALLOW);
+        assert_eq!(notif.actions[0].label, "允许一次");
+        assert_eq!(notif.actions[1].id, NSH_NOTIFICATION_ACTION_DENY);
+        assert_eq!(notif.actions[1].label, "Reject");
+        let icon = notif.icon.as_ref().expect("agent icon attached");
+        assert!(icon.uri.starts_with("data:image/png;"));
+        assert!(
+            icon.data
+                .as_ref()
+                .is_some_and(|data| data.bytes().starts_with(b"\x89PNG\r\n\x1a\n"))
+        );
+    }
+
+    #[test]
+    fn build_nsh_notification_skips_actions_for_questions_and_renders_bot_icon() {
+        let payload = AgentNotificationPayload {
+            notification_id: "notif:bot:2".to_owned(),
+            session_id: "sess_bot".to_owned(),
+            kind: "input",
+            locale: "en".to_owned(),
+            lock_screen_details: true,
+            title: "Reply needed · Helper".to_owned(),
+            body: "Which branch?".to_owned(),
+            expanded_body: "Which branch?".to_owned(),
+            sub_text: None,
+            agent_id: String::new(),
+            agent_name: "Helper".to_owned(),
+            is_bot: true,
+            bot_id: Some("bot_helper".to_owned()),
+            bot_expression: "needs_you".to_owned(),
+            bot_avatar_revision: 1,
+            approval: Some(LiveActivityApproval {
+                session_id: "sess_bot".to_owned(),
+                request_id: "q_1".to_owned(),
+                title: "Which branch?".to_owned(),
+                summary: String::new(),
+                allow_provider_id: None,
+                allow_label: None,
+                allow_once_available: true,
+                deny_provider_id: None,
+                deny_label: None,
+                deny_available: true,
+                is_question: true,
+            }),
+        };
+
+        let notif = build_nsh_notification(&payload, false);
+        assert!(notif.actions.is_empty());
+        let icon = notif.icon.as_ref().expect("bot icon attached");
+        assert!(icon.uri.starts_with("data:image/png;"));
+        assert!(
+            icon.data
+                .as_ref()
+                .is_some_and(|data| data.bytes().starts_with(b"\x89PNG\r\n\x1a\n"))
+        );
     }
 }

@@ -421,6 +421,8 @@ fn git_overview(host: GitHost, pull_strategy_menu: Signal<bool>) -> impl IntoEle
                                             copy::text("Search commits", "搜索提交", "搜尋提交"),
                                             move |value| search(value),
                                         )
+                                        .spell_check(false)
+                                        .auto_correct(false)
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .h_full(),

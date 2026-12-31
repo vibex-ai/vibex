@@ -1454,6 +1454,7 @@ pub fn native_import_view(
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
+                .smooth_wheel(true)
                 .child(centered_stage(
                     DETAIL_STAGE_MAX_WIDTH,
                     STAGE_HORIZONTAL_PADDING,

@@ -1140,7 +1140,7 @@ pub fn SettingsRoot() -> impl IntoElement {
                     .pb(px(36.0))
                     .bind_motion(&pm_body)
                     .child(view().w_full().max_w(px(820.0)).child(make_page_content()));
-                let scroller = scroll().size_full().child(inner);
+                let scroller = scroll().size_full().smooth_wheel(true).child(inner);
                 scroller.element_ref(&ps_ref).into_element()
             }
         }));
@@ -1280,6 +1280,7 @@ fn render_wide_sidebar(
                 .w_full()
                 .flex_1()
                 .min_h(px(0.0))
+                .smooth_wheel(true)
                 .child(
                     view()
                         .w_full()
@@ -1420,6 +1421,7 @@ fn render_wide_sidebar(
             .w_full()
             .flex_1()
             .min_h(px(0.0))
+            .smooth_wheel(true)
             .child(nav_groups)
             .into_element()
     });
@@ -1460,6 +1462,7 @@ fn render_compact_nav(
             return scroll()
                 .w_full()
                 .max_h(px(220.0))
+                .smooth_wheel(true)
                 .child(render_inline_search_results(
                     active_section_sig,
                     loc,

@@ -220,6 +220,8 @@ fn file_browser(
                                     move |value| search(value, options.get_untracked())
                                 },
                             )
+                            .spell_check(false)
+                            .auto_correct(false)
                             .flex_1()
                             .min_w(px(0.0))
                             .h_full(),

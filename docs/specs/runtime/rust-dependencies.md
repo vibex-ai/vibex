@@ -31,12 +31,12 @@ gpui-base = { version = "1.2.0", default-features = false, features = ["gpui-fas
 
 ```toml
 # Cargo.toml (workspace dependencies)
-nsh-core = { version = "0.11.1", default-features = false, features = ["svg", "animation"] }
-nsh-base = { version = "0.11.1", default-features = false, features = ["term", "editor", "highlight"] }
-nsh-engine = { version = "0.11.1", default-features = false, features = ["js-core"] }
-nsh-js = { version = "0.11.1", default-features = false }
-nsh-extra = { version = "0.11.1", default-features = false, features = ["share"] }
-nsh-platform-gpui = { version = "0.11.1", default-features = false, features = ["svg", "highlight", "editor", "shader", "js"] }
+nsh-core = { version = "0.12.0", default-features = false, features = ["svg", "animation"] }
+nsh-base = { version = "0.12.0", default-features = false, features = ["term", "editor", "highlight"] }
+nsh-engine = { version = "0.12.0", default-features = false, features = ["js-core"] }
+nsh-js = { version = "0.12.0", default-features = false }
+nsh-extra = { version = "0.12.0", default-features = false, features = ["share"] }
+nsh-platform-gpui = { version = "0.12.0", default-features = false, features = ["svg", "highlight", "editor", "shader", "js"] }
 ```
 
 ```text
@@ -56,7 +56,7 @@ apps/mobile/scripts/check-upgrade.mjs
   reintroduce a `[patch.crates-io]` block that redirects it to a local fork, and do
   not rename a fork to satisfy the version constraint.
 - The mobile client's framework is the published `nsh` family on crates.io at
-  `0.11.1` (`nsh-core`, `nsh-base`, `nsh-engine`, `nsh-js`, `nsh-extra`,
+  `0.12.0` (`nsh-core`, `nsh-base`, `nsh-engine`, `nsh-js`, `nsh-extra`,
   `nsh-platform-gpui`). Every `nsh`
   crate in the graph must stay on one version. It is not a Git pin, a fork, or a
   vendored tree: a bump moves the workspace requirements and `Cargo.lock` together,

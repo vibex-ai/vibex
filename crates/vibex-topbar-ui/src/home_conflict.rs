@@ -567,7 +567,14 @@ fn render_conflict_dialog(
         .overflow_hidden()
         .bg(theme.shell_bg())
         .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .smooth_wheel(true)
+                .child(body),
+        )
         .child(footer)
 }
 

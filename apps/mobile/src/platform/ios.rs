@@ -44,6 +44,24 @@ pub extern "C" fn vibex_mobile_attach(host: *mut c_void) -> *mut c_void {
     // SAFETY: the caller passes a live UIView on the main thread.
     let container = unsafe { &*(host as *const UIView) };
     let app = AppView::new(mtm, container.bounds(), SurfaceOptions::default());
+    app.on_app_error(|err| {
+        if let Some(stack) = err.stack.as_deref() {
+            log::error!(
+                "nsh app error ({:?}, fatal={}): {}\n{}",
+                err.kind,
+                err.is_fatal(),
+                err.message,
+                stack
+            );
+        } else {
+            log::error!(
+                "nsh app error ({:?}, fatal={}): {}",
+                err.kind,
+                err.is_fatal(),
+                err.message
+            );
+        }
+    });
     // A standalone app runs without a sandbox's VM limits, as the Android host
     // asks NshView to do. Set before `run`, which loads the app.
     app.set_limits(nsh_core::js::Limits::standalone());

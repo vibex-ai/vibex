@@ -437,6 +437,16 @@ where
     let nsh_locale = env.last_nsh_locale;
     let nsh_view = cx.new(|cx| {
         let view = nsh_platform_gpui::AppView::new(options, window, cx);
+        view.on_app_error(move |err| {
+            tracing::error!(
+                app_id,
+                kind = ?err.kind,
+                fatal = err.is_fatal(),
+                message = %err.message,
+                stack = ?err.stack,
+                "embedded NSH surface reported runtime error"
+            );
+        });
         view.set_appearance(nsh_appearance, cx);
         let _ = view.set_theme_overrides(Some(&overrides_init), cx);
         view.set_ui_scale(ui_scale, cx);

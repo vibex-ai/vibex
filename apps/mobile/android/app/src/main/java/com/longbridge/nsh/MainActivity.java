@@ -164,6 +164,13 @@ public final class MainActivity extends Activity {
             // the system makes next: `NshView.canMove` is false for a view
             // built on the activity itself, and nothing would be kept.
             view = new NshView(new android.content.MutableContextWrapper(this));
+            view.setAppErrorListener(err -> {
+                String msg = "nsh app error (" + err.kind + ", fatal=" + err.isFatal() + "): " + err.message;
+                if (err.stack != null && !err.stack.isEmpty()) {
+                    msg = msg + "\n" + err.stack;
+                }
+                android.util.Log.e("Vibex", msg);
+            });
             view.useStandaloneLimits();
             setContentView(view);
             if (state == null) {

@@ -44,6 +44,9 @@ pub fn text_field(
     if masked {
         inp = inp.masked(true);
     }
+    if monospace || masked {
+        inp = inp.spell_check(false).auto_correct(false);
+    }
 
     let mut shell = view()
         .h(px(32.0))
@@ -97,6 +100,9 @@ pub fn text_field_interactive(
     if masked {
         inp = inp.masked(true);
     }
+    if monospace || masked {
+        inp = inp.spell_check(false).auto_correct(false);
+    }
     if auto_focus {
         inp = inp.auto_focus(true);
     }
@@ -149,6 +155,8 @@ pub fn secret_field(
         .text_size(px(12.5))
         .text_color(theme.fg)
         .masked(move || !revealed.get())
+        .spell_check(false)
+        .auto_correct(false)
         .w_full()
         .on_change(move |v: &str| on_change(v.to_string()));
 
@@ -238,7 +246,10 @@ pub fn multiline_field(
         .min_h(px(min_height_px))
         .on_change(move |v: &str| on_change(v.to_string()));
     if monospace {
-        inp = inp.font_family(SharedString::from("monospace"));
+        inp = inp
+            .font_family(SharedString::from("monospace"))
+            .spell_check(false)
+            .auto_correct(false);
     }
 
     view()

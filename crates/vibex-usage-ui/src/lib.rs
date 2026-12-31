@@ -374,7 +374,7 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
                 viewport_width.set(w);
             }
         })
-        .child(scroll().size_full().child(wrapper))
+        .child(scroll().size_full().smooth_wheel(true).child(wrapper))
 }
 
 #[cfg(test)]

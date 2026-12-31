@@ -441,6 +441,44 @@ struct CachedSessionState {
     token_usage: Option<TokenUsageView>,
 }
 
+/// Pending approval metadata retained alongside a posted native NSH
+/// notification so tapping an "Allow" or "Deny" action button resolves the
+/// matching permission request directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NotificationApprovalTarget {
+    request_id: String,
+    allow_provider_id: Option<String>,
+    deny_provider_id: Option<String>,
+}
+
+/// Target session and optional approval metadata remembered for a posted
+/// native NSH notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NotificationSessionTarget {
+    session_id: String,
+    approval: Option<NotificationApprovalTarget>,
+}
+
+fn resolve_notification_action_decision<'a>(
+    target: &'a NotificationSessionTarget,
+    action: Option<&str>,
+) -> Option<(&'a str, Option<&'a str>, bool)> {
+    let approval = target.approval.as_ref()?;
+    match action? {
+        crate::live_activity::NSH_NOTIFICATION_ACTION_ALLOW => Some((
+            approval.request_id.as_str(),
+            approval.allow_provider_id.as_deref(),
+            true,
+        )),
+        crate::live_activity::NSH_NOTIFICATION_ACTION_DENY => Some((
+            approval.request_id.as_str(),
+            approval.deny_provider_id.as_deref(),
+            false,
+        )),
+        _ => None,
+    }
+}
+
 /// Compact timeline-derived metadata cached for non-active background sessions
 /// so Live Updates / Fluid Cloud cards show rich approval commands, quick
 /// actions, plan progress, and error summaries even when another session is open.
@@ -1369,8 +1407,9 @@ pub struct SessionService {
     editable_sequence: Signal<i64>,
     editing: Signal<bool>,
     edit_state: Rc<RefCell<Option<EditState>>>,
-    /// Notification id -> session id, for a press that arrives later.
-    notification_sessions: Rc<RefCell<BTreeMap<String, String>>>,
+    /// Notification id -> target session & optional approval metadata, for a
+    /// press or quick action button that arrives later.
+    notification_sessions: Rc<RefCell<BTreeMap<String, NotificationSessionTarget>>>,
     /// Pending approval/question notice by session id `(request_id, is_question)` for Live Updates.
     pending_notice_by_session: Rc<RefCell<BTreeMap<String, (String, bool)>>>,
     /// Lightweight timeline-derived metadata prefetched for non-active background sessions.
@@ -5161,19 +5200,31 @@ impl SessionService {
         };
 
         let id = intent.notification_id.clone();
-        self.notification_sessions
-            .borrow_mut()
-            .insert(id.clone(), session_id.clone());
+        let approval_target = approval
+            .as_ref()
+            .filter(|app| !app.is_question && !app.request_id.trim().is_empty())
+            .map(|app| NotificationApprovalTarget {
+                request_id: app.request_id.clone(),
+                allow_provider_id: app.allow_provider_id.clone(),
+                deny_provider_id: app.deny_provider_id.clone(),
+            });
+        self.notification_sessions.borrow_mut().insert(
+            id.clone(),
+            NotificationSessionTarget {
+                session_id: session_id.clone(),
+                approval: approval_target,
+            },
+        );
 
         let payload = crate::live_activity::AgentNotificationPayload {
-            notification_id: id.clone(),
+            notification_id: id,
             session_id,
             kind: kind_wire,
             locale: copy::language().locale().tag().to_owned(),
             lock_screen_details: crate::settings::lock_screen_details_enabled(),
-            title: title.clone(),
+            title,
             body: body.clone(),
-            expanded_body: body.clone(),
+            expanded_body: body,
             sub_text,
             agent_id,
             agent_name: actor_name,
@@ -5187,10 +5238,10 @@ impl SessionService {
             return;
         }
 
+        let notification = crate::live_activity::build_nsh_notification(&payload, dark());
         spawn(async move {
             let _ = request_notification_permission().await;
-            let _ = show_notification(nsh_core::notifications::Notification::new(id, title, body))
-                .await;
+            let _ = show_notification(notification).await;
         });
     }
 
@@ -5238,14 +5289,14 @@ impl SessionService {
             (true, None) => None,
         };
         let payload = crate::live_activity::AgentNotificationPayload {
-            notification_id: id.clone(),
+            notification_id: id,
             session_id: String::new(),
             kind: "quota",
             locale: locale.tag().to_owned(),
             lock_screen_details: crate::settings::lock_screen_details_enabled(),
-            title: title.clone(),
+            title,
             body: body.clone(),
-            expanded_body: body.clone(),
+            expanded_body: body,
             sub_text,
             agent_id,
             agent_name,
@@ -5258,14 +5309,15 @@ impl SessionService {
         if crate::live_activity::push_agent_notification(&payload) {
             return;
         }
+        let notification = crate::live_activity::build_nsh_notification(&payload, dark());
         spawn(async move {
             let _ = request_notification_permission().await;
-            let _ = show_notification(nsh_core::notifications::Notification::new(id, title, body))
-                .await;
+            let _ = show_notification(notification).await;
         });
     }
 
-    /// Opens the session a notification tap names.
+    /// Opens the session a notification tap names, and executes quick approval
+    /// actions (Allow / Deny) pressed directly from an NSH notification.
     fn start_notification_presses(&self) {
         self.notification_generation
             .set(self.notification_generation.get().wrapping_add(1));
@@ -5273,19 +5325,29 @@ impl SessionService {
         let service = self.clone();
         spawn(async move {
             loop {
-                let id = next_notification_press().await;
+                let press = next_notification_press().await;
                 if !service.alive.get() || service.notification_generation.get() != generation {
                     break;
                 }
                 // A platform without notifications answers at once with no
                 // id; do not spin on it.
-                if id.is_empty() {
+                if press.id.is_empty() {
                     timer(Duration::from_secs(1)).await;
                     continue;
                 }
-                let session = service.notification_sessions.borrow_mut().remove(&id);
-                if let Some(session) = session {
-                    service.open(&session);
+                let target = service.notification_sessions.borrow_mut().remove(&press.id);
+                if let Some(target) = target {
+                    if let Some((request_id, provider_option_id, approve)) =
+                        resolve_notification_action_decision(&target, press.action.as_deref())
+                    {
+                        service.resolve_permission_from_notification(
+                            &target.session_id,
+                            request_id,
+                            provider_option_id,
+                            approve,
+                        );
+                    }
+                    service.open(&target.session_id);
                 }
             }
         });
@@ -36985,6 +37047,41 @@ mod background_send_reconciliation_tests {
             )
             .as_deref(),
             Some("已看完 PR #42 有一处 clippy 警告我已修复")
+        );
+    }
+
+    #[test]
+    fn notification_action_decision_maps_allow_deny_and_body_taps() {
+        let target = super::NotificationSessionTarget {
+            session_id: "sess_1".to_owned(),
+            approval: Some(super::NotificationApprovalTarget {
+                request_id: "req_42".to_owned(),
+                allow_provider_id: Some("allow_once".to_owned()),
+                deny_provider_id: Some("deny".to_owned()),
+            }),
+        };
+
+        assert_eq!(
+            super::resolve_notification_action_decision(&target, None),
+            None
+        );
+        assert_eq!(
+            super::resolve_notification_action_decision(
+                &target,
+                Some(crate::live_activity::NSH_NOTIFICATION_ACTION_ALLOW),
+            ),
+            Some(("req_42", Some("allow_once"), true))
+        );
+        assert_eq!(
+            super::resolve_notification_action_decision(
+                &target,
+                Some(crate::live_activity::NSH_NOTIFICATION_ACTION_DENY),
+            ),
+            Some(("req_42", Some("deny"), false))
+        );
+        assert_eq!(
+            super::resolve_notification_action_decision(&target, Some("unknown")),
+            None
         );
     }
 }

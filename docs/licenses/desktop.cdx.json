@@ -19133,15 +19133,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
       "name": "nsh-base",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-base@0.11.1",
+      "purl": "pkg:cargo/nsh-base@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19169,15 +19169,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
       "name": "nsh-core",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-core@0.11.1",
+      "purl": "pkg:cargo/nsh-core@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19205,15 +19205,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-engine@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-engine@0.12.0:c19b7c6f923b580a",
       "name": "nsh-engine",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-engine@0.11.1",
+      "purl": "pkg:cargo/nsh-engine@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19241,15 +19241,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-gpu@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-gpu@0.12.0:c19b7c6f923b580a",
       "name": "nsh-gpu",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-gpu@0.11.1",
+      "purl": "pkg:cargo/nsh-gpu@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19277,15 +19277,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-i18n@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-i18n@0.12.0:c19b7c6f923b580a",
       "name": "nsh-i18n",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-i18n@0.11.1",
+      "purl": "pkg:cargo/nsh-i18n@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19313,15 +19313,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-js@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-js@0.12.0:c19b7c6f923b580a",
       "name": "nsh-js",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-js@0.11.1",
+      "purl": "pkg:cargo/nsh-js@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19349,15 +19349,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-macros@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-macros@0.12.0:c19b7c6f923b580a",
       "name": "nsh-macros",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-macros@0.11.1",
+      "purl": "pkg:cargo/nsh-macros@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19385,15 +19385,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-package@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-package@0.12.0:c19b7c6f923b580a",
       "name": "nsh-package",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-package@0.11.1",
+      "purl": "pkg:cargo/nsh-package@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19421,15 +19421,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-platform-apple@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-platform-apple@0.12.0:c19b7c6f923b580a",
       "name": "nsh-platform-apple",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-platform-apple@0.11.1",
+      "purl": "pkg:cargo/nsh-platform-apple@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19457,15 +19457,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-platform-gpui@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-platform-gpui@0.12.0:c19b7c6f923b580a",
       "name": "nsh-platform-gpui",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-platform-gpui@0.11.1",
+      "purl": "pkg:cargo/nsh-platform-gpui@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -19493,15 +19493,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:nsh-updater@0.11.1:c19b7c6f923b580a",
+      "bom-ref": "cargo:nsh-updater@0.12.0:c19b7c6f923b580a",
       "name": "nsh-updater",
-      "version": "0.11.1",
+      "version": "0.12.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/nsh-updater@0.11.1",
+      "purl": "pkg:cargo/nsh-updater@0.12.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -24389,15 +24389,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:quickjs-jit@0.15.3:c19b7c6f923b580a",
+      "bom-ref": "cargo:quickjs-jit@0.15.5:c19b7c6f923b580a",
       "name": "quickjs-jit",
-      "version": "0.15.3",
+      "version": "0.15.5",
       "licenses": [
         {
           "expression": "MIT"
         }
       ],
-      "purl": "pkg:cargo/quickjs-jit@0.15.3",
+      "purl": "pkg:cargo/quickjs-jit@0.15.5",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -24425,15 +24425,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:quickjs-jit-core@0.15.3:c19b7c6f923b580a",
+      "bom-ref": "cargo:quickjs-jit-core@0.15.5:c19b7c6f923b580a",
       "name": "quickjs-jit-core",
-      "version": "0.15.3",
+      "version": "0.15.5",
       "licenses": [
         {
           "expression": "MIT"
         }
       ],
-      "purl": "pkg:cargo/quickjs-jit-core@0.15.3",
+      "purl": "pkg:cargo/quickjs-jit-core@0.15.5",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -24461,15 +24461,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:quickjs-jit-macro@0.15.3:c19b7c6f923b580a",
+      "bom-ref": "cargo:quickjs-jit-macro@0.15.5:c19b7c6f923b580a",
       "name": "quickjs-jit-macro",
-      "version": "0.15.3",
+      "version": "0.15.5",
       "licenses": [
         {
           "expression": "MIT"
         }
       ],
-      "purl": "pkg:cargo/quickjs-jit-macro@0.15.3",
+      "purl": "pkg:cargo/quickjs-jit-macro@0.15.5",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -24497,15 +24497,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:quickjs-jit-stdlib@0.15.3:c19b7c6f923b580a",
+      "bom-ref": "cargo:quickjs-jit-stdlib@0.15.5:c19b7c6f923b580a",
       "name": "quickjs-jit-stdlib",
-      "version": "0.15.3",
+      "version": "0.15.5",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/quickjs-jit-stdlib@0.15.3",
+      "purl": "pkg:cargo/quickjs-jit-stdlib@0.15.5",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -24533,15 +24533,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:quickjs-jit-sys@0.15.3:c19b7c6f923b580a",
+      "bom-ref": "cargo:quickjs-jit-sys@0.15.5:c19b7c6f923b580a",
       "name": "quickjs-jit-sys",
-      "version": "0.15.3",
+      "version": "0.15.5",
       "licenses": [
         {
           "expression": "MIT"
         }
       ],
-      "purl": "pkg:cargo/quickjs-jit-sys@0.15.3",
+      "purl": "pkg:cargo/quickjs-jit-sys@0.15.5",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -48463,7 +48463,7 @@
       ]
     },
     {
-      "ref": "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:chrono@0.4.45:c19b7c6f923b580a",
         "cargo:html5ever@0.27.0:c19b7c6f923b580a",
@@ -48471,7 +48471,7 @@
         "cargo:log@0.4.33:c19b7c6f923b580a",
         "cargo:markdown@1.0.0:c19b7c6f923b580a",
         "cargo:markup5ever_rcdom@0.3.0:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:regex-cursor@0.1.5:c19b7c6f923b580a",
         "cargo:regex-syntax@0.8.11:c19b7c6f923b580a",
         "cargo:regex@1.12.4:c19b7c6f923b580a",
@@ -48488,7 +48488,7 @@
       ]
     },
     {
-      "ref": "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cap-std@4.0.3:c19b7c6f923b580a",
         "cargo:crc32fast@1.5.0:c19b7c6f923b580a",
@@ -48502,7 +48502,7 @@
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
         "cargo:naga@30.0.1:c19b7c6f923b580a",
-        "cargo:nsh-macros@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-macros@0.12.0:c19b7c6f923b580a",
         "cargo:ordered-float@5.3.0:c19b7c6f923b580a",
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
         "cargo:resvg@0.51.0:c19b7c6f923b580a",
@@ -48521,6 +48521,7 @@
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:unicode-linebreak@0.1.5:c19b7c6f923b580a",
         "cargo:unicode-properties@0.1.3:c19b7c6f923b580a",
+        "cargo:unicode-segmentation@1.13.3:c19b7c6f923b580a",
         "cargo:ureq@3.5.2:c19b7c6f923b580a",
         "cargo:url@2.5.8:c19b7c6f923b580a",
         "cargo:windows-sys@0.61.2:c19b7c6f923b580a",
@@ -48528,18 +48529,18 @@
       ]
     },
     {
-      "ref": "cargo:nsh-engine@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-engine@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:block2@0.6.2:c19b7c6f923b580a",
         "cargo:crossbeam-channel@0.5.15:c19b7c6f923b580a",
         "cargo:env_filter@2.0.0:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-gpu@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-js@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-package@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-updater@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-gpu@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-js@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-package@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-updater@0.12.0:c19b7c6f923b580a",
         "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-io-surface@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-metal@0.3.2:c19b7c6f923b580a",
@@ -48556,11 +48557,11 @@
       ]
     },
     {
-      "ref": "cargo:nsh-gpu@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-gpu@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:js-sys@0.3.106:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:wasm-bindgen-futures@0.4.79:c19b7c6f923b580a",
         "cargo:wasm-bindgen@0.2.129:c19b7c6f923b580a",
@@ -48569,21 +48570,20 @@
       ]
     },
     {
-      "ref": "cargo:nsh-i18n@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-i18n@0.12.0:c19b7c6f923b580a",
       "dependsOn": []
     },
     {
-      "ref": "cargo:nsh-js@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-js@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
-        "cargo:getrandom@0.4.4:c19b7c6f923b580a",
         "cargo:icu_normalizer@2.4.0:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-i18n@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-i18n@0.12.0:c19b7c6f923b580a",
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
-        "cargo:quickjs-jit-stdlib@0.15.3:c19b7c6f923b580a",
-        "cargo:quickjs-jit@0.15.3:c19b7c6f923b580a",
+        "cargo:quickjs-jit-stdlib@0.15.5:c19b7c6f923b580a",
+        "cargo:quickjs-jit@0.15.5:c19b7c6f923b580a",
         "cargo:rustc-hash@2.1.2:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
@@ -48593,7 +48593,7 @@
       ]
     },
     {
-      "ref": "cargo:nsh-macros@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-macros@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:imagesize@0.15.0:c19b7c6f923b580a",
         "cargo:proc-macro2@1.0.106:c19b7c6f923b580a",
@@ -48604,7 +48604,7 @@
       ]
     },
     {
-      "ref": "cargo:nsh-package@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-package@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:base64@0.22.1:c19b7c6f923b580a",
         "cargo:ed25519-dalek@3.0.0:c19b7c6f923b580a",
@@ -48617,15 +48617,15 @@
       ]
     },
     {
-      "ref": "cargo:nsh-platform-apple@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-platform-apple@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:block2@0.6.2:c19b7c6f923b580a",
         "cargo:cc@1.11.2:c19b7c6f923b580a",
         "cargo:dispatch2@0.3.1:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-engine@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-engine@0.12.0:c19b7c6f923b580a",
         "cargo:objc2-app-kit@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-core-graphics@0.3.2:c19b7c6f923b580a",
@@ -48641,7 +48641,7 @@
       ]
     },
     {
-      "ref": "cargo:nsh-platform-gpui@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-platform-gpui@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:base64@0.22.1:c19b7c6f923b580a",
@@ -48654,10 +48654,10 @@
         "cargo:gpui-fast@0.1.25:c19b7c6f923b580a",
         "cargo:image@0.25.10:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
-        "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-engine@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-platform-apple@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-engine@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-platform-apple@0.12.0:c19b7c6f923b580a",
         "cargo:objc2-app-kit@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-foundation@0.3.2:c19b7c6f923b580a",
         "cargo:objc2@0.6.5:c19b7c6f923b580a",
@@ -48674,13 +48674,13 @@
       ]
     },
     {
-      "ref": "cargo:nsh-updater@0.11.1:c19b7c6f923b580a",
+      "ref": "cargo:nsh-updater@0.12.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:base64@0.22.1:c19b7c6f923b580a",
         "cargo:ed25519-dalek@3.0.0:c19b7c6f923b580a",
         "cargo:flate2@1.1.9:c19b7c6f923b580a",
         "cargo:log@0.4.33:c19b7c6f923b580a",
-        "cargo:nsh-package@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-package@0.12.0:c19b7c6f923b580a",
         "cargo:semver@1.0.28:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
@@ -49706,29 +49706,29 @@
       ]
     },
     {
-      "ref": "cargo:quickjs-jit-core@0.15.3:c19b7c6f923b580a",
+      "ref": "cargo:quickjs-jit-core@0.15.5:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:async-lock@3.4.2:c19b7c6f923b580a",
         "cargo:half@2.7.1:c19b7c6f923b580a",
         "cargo:hashbrown@0.17.1:c19b7c6f923b580a",
-        "cargo:quickjs-jit-sys@0.15.3:c19b7c6f923b580a",
+        "cargo:quickjs-jit-sys@0.15.5:c19b7c6f923b580a",
         "cargo:relative-path@2.1.0:c19b7c6f923b580a"
       ]
     },
     {
-      "ref": "cargo:quickjs-jit-macro@0.15.3:c19b7c6f923b580a",
+      "ref": "cargo:quickjs-jit-macro@0.15.5:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:convert_case@0.12.0:c19b7c6f923b580a",
         "cargo:indexmap@2.14.0:c19b7c6f923b580a",
         "cargo:proc-macro-crate@3.5.0:c19b7c6f923b580a",
         "cargo:proc-macro2@1.0.106:c19b7c6f923b580a",
-        "cargo:quickjs-jit-core@0.15.3:c19b7c6f923b580a",
+        "cargo:quickjs-jit-core@0.15.5:c19b7c6f923b580a",
         "cargo:quote@1.0.46:c19b7c6f923b580a",
         "cargo:syn@3.0.6:c19b7c6f923b580a"
       ]
     },
     {
-      "ref": "cargo:quickjs-jit-stdlib@0.15.3:c19b7c6f923b580a",
+      "ref": "cargo:quickjs-jit-stdlib@0.15.5:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:base64-simd@0.8.0:c19b7c6f923b580a",
         "cargo:half@2.7.1:c19b7c6f923b580a",
@@ -49738,7 +49738,7 @@
         "cargo:memchr@2.8.2:c19b7c6f923b580a",
         "cargo:once_cell@1.21.4:c19b7c6f923b580a",
         "cargo:phf@0.14.0:c19b7c6f923b580a",
-        "cargo:quickjs-jit@0.15.3:c19b7c6f923b580a",
+        "cargo:quickjs-jit@0.15.5:c19b7c6f923b580a",
         "cargo:ryu@1.0.23:c19b7c6f923b580a",
         "cargo:simdutf8@0.1.5:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
@@ -49748,17 +49748,17 @@
       ]
     },
     {
-      "ref": "cargo:quickjs-jit-sys@0.15.3:c19b7c6f923b580a",
+      "ref": "cargo:quickjs-jit-sys@0.15.5:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:bindgen@0.72.1:c19b7c6f923b580a",
         "cargo:cc@1.11.2:c19b7c6f923b580a"
       ]
     },
     {
-      "ref": "cargo:quickjs-jit@0.15.3:c19b7c6f923b580a",
+      "ref": "cargo:quickjs-jit@0.15.5:c19b7c6f923b580a",
       "dependsOn": [
-        "cargo:quickjs-jit-core@0.15.3:c19b7c6f923b580a",
-        "cargo:quickjs-jit-macro@0.15.3:c19b7c6f923b580a"
+        "cargo:quickjs-jit-core@0.15.5:c19b7c6f923b580a",
+        "cargo:quickjs-jit-macro@0.15.5:c19b7c6f923b580a"
       ]
     },
     {
@@ -52243,8 +52243,8 @@
         "cargo:chrono@0.4.45:c19b7c6f923b580a",
         "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
-        "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-bot@0.2.2:6cd939161a1bb9ec",
@@ -52504,11 +52504,11 @@
         "cargo:markdown@1.0.0:c19b7c6f923b580a",
         "cargo:mimalloc@3.7.3:c19b7c6f923b580a",
         "cargo:notify@9.0.0:c19b7c6f923b580a",
-        "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-engine@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-js@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-platform-gpui@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-engine@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-js@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-platform-gpui@0.12.0:c19b7c6f923b580a",
         "cargo:pdfium-render@0.9.3:c19b7c6f923b580a",
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
         "cargo:qrcode@0.14.1:c19b7c6f923b580a",
@@ -52593,8 +52593,8 @@
       "dependsOn": [
         "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
-        "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-core@0.2.2:a1f32ad3e304847a",
@@ -52670,8 +52670,8 @@
     {
       "ref": "cargo:vibex-management-ui@0.2.2:8724af42ff3ea205",
       "dependsOn": [
-        "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-brands@0.2.2:ce284250f9f249a9",
         "cargo:vibex-core@0.2.2:a1f32ad3e304847a",
@@ -52716,8 +52716,8 @@
       "dependsOn": [
         "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
-        "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-brands@0.2.2:ce284250f9f249a9",
@@ -52862,8 +52862,8 @@
     {
       "ref": "cargo:vibex-settings-ui@0.2.2:d2e39f08f9c13975",
       "dependsOn": [
-        "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-core@0.2.2:a1f32ad3e304847a",
@@ -52922,8 +52922,8 @@
       "dependsOn": [
         "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
-        "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-brands@0.2.2:ce284250f9f249a9",
@@ -52988,8 +52988,8 @@
       "ref": "cargo:vibex-usage-ui@0.2.2:34cce9d969297145",
       "dependsOn": [
         "cargo:chrono@0.4.45:c19b7c6f923b580a",
-        "cargo:nsh-base@0.11.1:c19b7c6f923b580a",
-        "cargo:nsh-core@0.11.1:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
         "cargo:vibex-core@0.2.2:a1f32ad3e304847a",

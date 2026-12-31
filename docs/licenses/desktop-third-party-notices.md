@@ -544,17 +544,17 @@ This inventory records source and license provenance. The corresponding license 
 | notify | 9.0.0 | registry+https://github.com/rust-lang/crates.io-index | CC0-1.0 | CC0-1.0 | cargo-manifest |
 | notify-rust | 4.18.0 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | notify-types | 2.3.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
-| nsh-base | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-core | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-engine | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-gpu | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-i18n | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-js | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-macros | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-package | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-platform-apple | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-platform-gpui | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| nsh-updater | 0.11.1 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-base | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-core | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-engine | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-gpu | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-i18n | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-js | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-macros | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-package | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-platform-apple | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-platform-gpui | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| nsh-updater | 0.12.0 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
 | ntapi | 0.4.3 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 OR MIT | Apache-2.0 | cargo-manifest |
 | num | 0.4.3 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | num-bigint | 0.4.8 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
@@ -690,11 +690,11 @@ This inventory records source and license provenance. The corresponding license 
 | quick-error | 2.0.1 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | quick-xml | 0.39.4 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | quick-xml | 0.41.0 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
-| quickjs-jit | 0.15.3 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
-| quickjs-jit-core | 0.15.3 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
-| quickjs-jit-macro | 0.15.3 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
-| quickjs-jit-stdlib | 0.15.3 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
-| quickjs-jit-sys | 0.15.3 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
+| quickjs-jit | 0.15.5 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
+| quickjs-jit-core | 0.15.5 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
+| quickjs-jit-macro | 0.15.5 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
+| quickjs-jit-stdlib | 0.15.5 | registry+https://github.com/rust-lang/crates.io-index | Apache-2.0 | Apache-2.0 | cargo-manifest |
+| quickjs-jit-sys | 0.15.5 | registry+https://github.com/rust-lang/crates.io-index | MIT | MIT | cargo-manifest |
 | quinn | 0.11.11 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | quinn-proto | 0.11.15 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |
 | quinn-udp | 0.5.14 | registry+https://github.com/rust-lang/crates.io-index | MIT OR Apache-2.0 | MIT | cargo-manifest |

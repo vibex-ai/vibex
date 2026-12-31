@@ -395,14 +395,10 @@ impl NotificationSetupController {
         let locale = copy::language().locale().tag().to_owned();
         let payload = build_test_notification_payload(now_ms, lock_details, locale);
         if !live_activity::push_agent_notification(&payload) {
-            let id = payload.notification_id;
-            let title = payload.title;
-            let body = payload.body;
+            let notification = live_activity::build_nsh_notification(&payload, dark());
             spawn(async move {
                 let _ = request_notification_permission().await;
-                let _ =
-                    show_notification(nsh_core::notifications::Notification::new(id, title, body))
-                        .await;
+                let _ = show_notification(notification).await;
             });
         }
 
