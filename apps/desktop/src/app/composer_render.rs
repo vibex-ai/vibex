@@ -403,7 +403,7 @@ impl VibexWorkbench {
             .overflow_hidden()
             .rounded(px(COMPOSER_RUNTIME_CARD_RADIUS))
             .border_1()
-            .border_color(cx.theme().border.opacity(0.70))
+            .border_color(theme::popover_border_color(cx.theme()))
             .bg(cx.theme().popover)
             .shadow_lg()
             .child(

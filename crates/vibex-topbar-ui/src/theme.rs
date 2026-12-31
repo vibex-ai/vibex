@@ -337,9 +337,12 @@ mod tests {
             let solid = TopbarTheme::for_mode(dark);
             assert!(!solid.is_frosted_shell());
 
+            // Mirror 8-bit `ThemeRgba` quantization at the high-coverage
+            // desktop frosted popover opacities (0.97 dark / 0.98 light).
+            let alpha_u8: u8 = if dark { 0xF7 } else { 0xFA };
             let mut frosted = solid;
             frosted.surface_elevated =
-                with_alpha(solid.surface_elevated, if dark { 0.78 } else { 0.82 });
+                with_alpha(solid.surface_elevated, f32::from(alpha_u8) / 255.0);
             assert!(frosted.is_frosted_shell());
             assert!(frosted.card_bg().a < 0.25);
             assert!(frosted.tile_bg().a < 0.85);

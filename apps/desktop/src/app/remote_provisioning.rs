@@ -6721,12 +6721,7 @@ impl VibexWorkbench {
             }
         };
 
-        let is_dark = cx.theme().is_dark();
-        let border_color = if self.ui_state.appearance.sidebar_frosted_glass {
-            theme::sidebar_frosted_control_border(is_dark)
-        } else {
-            cx.theme().border
-        };
+        let border_color = theme::popover_border_color(cx.theme());
         // `RuntimeManagerRoot` paints `theme.shell_bg()` full-bleed inside the
         // embedded NSH view; keep the outer GPUI frame transparent so frosted
         // glass does not double-composite two translucent popover layers.

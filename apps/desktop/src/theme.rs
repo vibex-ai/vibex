@@ -106,24 +106,27 @@ static SIDEBAR_FROSTED_GLASS: AtomicBool = AtomicBool::new(false);
 /// their elevated contrast floor without needing an `AppearanceUiState` handle.
 static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 
-/// Fixed frosted-glass tint opacity for secondary floating surfaces
-/// (dropdowns, context menus, popovers, tooltips, and command panels) when
-/// frosted glass is enabled.
+/// Fixed high-coverage frosted-glass tint opacity for secondary floating
+/// surfaces (dropdowns, context menus, popovers, tooltips, and command panels)
+/// when frosted glass is enabled.
 ///
-/// Deliberately decoupled from `sidebar_frosted_glass_opacity_percent` so
-/// lowering the sidebar translucency slider never reduces contrast on menus
-/// and overlays painted over underlying text or bright wallpapers.
-pub const FROSTED_POPOVER_OPACITY_DARK: f32 = 0.78;
-pub const FROSTED_POPOVER_OPACITY_LIGHT: f32 = 0.82;
-pub const FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_DARK: f32 = 0.90;
-pub const FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_LIGHT: f32 = 0.92;
+/// In-window popups sit directly over sharp text and icons inside the same
+/// window without per-element backdrop blur, so the tint stays near-opaque
+/// (`0.97` dark / `0.98` light) to prevent underlying text ghosting while
+/// keeping frosted specular rims, elevation shadows, and translucent inner
+/// overlay chrome active. Decoupled from `sidebar_frosted_glass_opacity_percent`
+/// so lowering the sidebar slider never degrades overlay legibility.
+pub const FROSTED_POPOVER_OPACITY_DARK: f32 = 0.97;
+pub const FROSTED_POPOVER_OPACITY_LIGHT: f32 = 0.98;
+pub const FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_DARK: f32 = 1.0;
+pub const FROSTED_POPOVER_OPACITY_HIGH_CONTRAST_LIGHT: f32 = 1.0;
 
-/// Fixed frosted-glass tint opacity for floating sidebar overlays (hover-peek
-/// and narrow-window drawer) when frosted glass is enabled.
-pub const FROSTED_FLOATING_SIDEBAR_OPACITY_DARK: f32 = 0.84;
-pub const FROSTED_FLOATING_SIDEBAR_OPACITY_LIGHT: f32 = 0.86;
-pub const FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_DARK: f32 = 0.92;
-pub const FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_LIGHT: f32 = 0.94;
+/// Fixed high-coverage frosted-glass tint opacity for floating sidebar overlays
+/// (hover-peek and narrow-window drawer) when frosted glass is enabled.
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_DARK: f32 = 0.96;
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_LIGHT: f32 = 0.97;
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_DARK: f32 = 1.0;
+pub const FROSTED_FLOATING_SIDEBAR_OPACITY_HIGH_CONTRAST_LIGHT: f32 = 1.0;
 
 /// Whether the docked left sidebar currently renders on a frosted-glass surface.
 pub fn sidebar_frosted_glass_enabled() -> bool {
@@ -196,6 +199,21 @@ pub fn floating_sidebar_surface(appearance: &AppearanceUiState, is_dark: bool) -
         (false, false) => FROSTED_FLOATING_SIDEBAR_OPACITY_LIGHT,
     };
     authored.alpha(alpha)
+}
+
+/// Outer 1 px border color for secondary floating surfaces (dropdowns, custom
+/// popovers, and command panels).
+///
+/// When frosted glass is enabled (outside high-contrast mode, which raises
+/// `theme.border` directly), paints a subtle specular glass rim aligned with
+/// the frosted sidebar chrome.
+pub fn popover_border_color(theme: &Theme) -> Hsla {
+    if sidebar_frosted_glass_enabled() && !high_contrast_enabled() {
+        return theme
+            .foreground
+            .alpha(if theme.is_dark() { 0.14 } else { 0.11 });
+    }
+    theme.border
 }
 
 /// Active unscaled window zoom (`window_scale_percent`, 75–200) and unscaled
@@ -2826,6 +2844,11 @@ mod tests {
                     );
                     // Foreground text on popovers always stays full opacity.
                     assert_eq!(theme.popover_foreground.a, 1.0);
+                    // High-coverage glass blocks underlying text ghosting while
+                    // staying below 0.99 so frosted inner chrome stays active.
+                    assert!(theme.popover.a >= 0.96 && theme.popover.a < 0.99);
+                    let border = popover_border_color(theme);
+                    assert!(border.a > 0.10 && border.a < 0.16);
                 });
             }
 
