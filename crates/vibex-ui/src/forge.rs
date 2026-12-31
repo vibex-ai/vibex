@@ -235,16 +235,16 @@ pub fn repo_hub_title(locale: Locale) -> &'static str {
 /// GitHub vs `Merge Requests` + `Pipelines` on GitLab).
 pub fn visible_repo_hub_tabs(caps: &ForgeCapabilities) -> Vec<RepoHubTabDescriptor> {
     let mut tabs = Vec::new();
-    if caps.pull_requests {
-        tabs.push(RepoHubTabDescriptor {
-            tab: RepoHubTab::ChangeRequests,
-            label: caps.change_request_plural.clone(),
-        });
-    }
     if caps.issues {
         tabs.push(RepoHubTabDescriptor {
             tab: RepoHubTab::Issues,
             label: "Issues".to_string(),
+        });
+    }
+    if caps.pull_requests {
+        tabs.push(RepoHubTabDescriptor {
+            tab: RepoHubTab::ChangeRequests,
+            label: caps.change_request_plural.clone(),
         });
     }
     if caps.ci_runs {
@@ -253,16 +253,16 @@ pub fn visible_repo_hub_tabs(caps: &ForgeCapabilities) -> Vec<RepoHubTabDescript
             label: caps.ci_label.clone(),
         });
     }
-    if caps.releases {
-        tabs.push(RepoHubTabDescriptor {
-            tab: RepoHubTab::Releases,
-            label: "Releases".to_string(),
-        });
-    }
     if caps.project_boards {
         tabs.push(RepoHubTabDescriptor {
             tab: RepoHubTab::Projects,
             label: "Projects".to_string(),
+        });
+    }
+    if caps.releases {
+        tabs.push(RepoHubTabDescriptor {
+            tab: RepoHubTab::Releases,
+            label: "Releases".to_string(),
         });
     }
     if caps.pull_requests || caps.issues {
@@ -297,7 +297,7 @@ pub fn visible_repo_hub_tabs_for_workspace(
     if is_git_repo && !all_projects_scope {
         let insert_pos = tabs
             .iter()
-            .position(|d| d.tab == RepoHubTab::Automation)
+            .position(|d| d.tab == RepoHubTab::Releases || d.tab == RepoHubTab::Automation)
             .unwrap_or(tabs.len());
         tabs.insert(
             insert_pos,
@@ -2291,13 +2291,50 @@ mod tests {
     #[test]
     fn visible_tabs_respect_platform_capabilities() {
         let gh = visible_repo_hub_tabs(&ForgeCapabilities::github());
-        assert_eq!(gh[0].label, "Pull Requests");
+        assert_eq!(
+            gh.iter().map(|t| t.tab).collect::<Vec<_>>(),
+            vec![
+                RepoHubTab::Issues,
+                RepoHubTab::ChangeRequests,
+                RepoHubTab::CiRuns,
+                RepoHubTab::Projects,
+                RepoHubTab::Releases,
+                RepoHubTab::Automation,
+            ]
+        );
+        assert_eq!(gh[0].label, "Issues");
+        assert_eq!(gh[1].label, "Pull Requests");
         assert_eq!(gh[2].label, "Actions");
         assert!(gh.iter().any(|t| t.tab == RepoHubTab::Projects));
         assert!(gh.iter().any(|t| t.tab == RepoHubTab::Automation));
 
+        let gh_ws =
+            visible_repo_hub_tabs_for_workspace(&ForgeCapabilities::github(), true, true, false);
+        assert_eq!(
+            gh_ws.iter().map(|t| t.tab).collect::<Vec<_>>(),
+            vec![
+                RepoHubTab::Issues,
+                RepoHubTab::ChangeRequests,
+                RepoHubTab::CiRuns,
+                RepoHubTab::Projects,
+                RepoHubTab::Branches,
+                RepoHubTab::Releases,
+                RepoHubTab::Automation,
+            ]
+        );
+
         let gl = visible_repo_hub_tabs(&ForgeCapabilities::gitlab());
-        assert_eq!(gl[0].label, "Merge Requests");
+        assert_eq!(
+            gl.iter().map(|t| t.tab).collect::<Vec<_>>(),
+            vec![
+                RepoHubTab::Issues,
+                RepoHubTab::ChangeRequests,
+                RepoHubTab::CiRuns,
+                RepoHubTab::Releases,
+                RepoHubTab::Automation,
+            ]
+        );
+        assert_eq!(gl[1].label, "Merge Requests");
         assert_eq!(gl[2].label, "Pipelines");
         assert!(!gl.iter().any(|t| t.tab == RepoHubTab::Projects));
         assert!(gl.iter().any(|t| t.tab == RepoHubTab::Automation));
