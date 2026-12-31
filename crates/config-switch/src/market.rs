@@ -70,7 +70,7 @@
 //! the resolved address into the socket, which the blocking client used here
 //! does not expose.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -93,9 +93,6 @@ use vibex_core::{
 use vibex_db::{McpServerRepository, SkillRepository};
 
 use crate::mcp_delivery::{AgentMcpDelivery, agent_has_native_mcp_file, agent_mcp_delivery};
-#[cfg(test)]
-use crate::mcp_query::{MCP_REGISTRY_MAX_QUERY_CHARS, MCP_REGISTRY_MIN_QUERY_CHARS};
-use crate::mcp_query::{McpQueryPlan, expanded_entry_boost, plan_mcp_market_query};
 use crate::native_export::AgentNativeMcpWrite;
 use crate::native_surface::native_mcp_surface_supports_transport;
 use crate::skill_bundle::{market_skill_dir, market_skill_store_root, write_skill_bundle};
@@ -103,6 +100,9 @@ use crate::{
     ProviderConfigService, diagnostic, find_existing_mcp_server, normalize_mcp_create_request,
     normalize_skill_create_request, validate_mcp_create_request, validate_skill_create_request,
 };
+#[cfg(test)]
+use vibex_core::{MCP_REGISTRY_MAX_QUERY_CHARS, MCP_REGISTRY_MIN_QUERY_CHARS};
+use vibex_core::{expanded_entry_boost, merge_expanded_mcp_entries, plan_mcp_market_query};
 
 /// The official MCP registry. Its `v0.1` API is the only MCP catalog.
 const MCP_REGISTRY_BASE: &str = "https://registry.modelcontextprotocol.io";
@@ -1324,32 +1324,6 @@ fn registry_record_is_active(record: &RegistryServerRecord) -> bool {
         .map(str::trim)
         .unwrap_or("active");
     status.eq_ignore_ascii_case("active")
-}
-
-/// Merge pages from multiple expanded ASCII queries into one deduplicated,
-/// relevance-ranked list.
-fn merge_expanded_mcp_entries(
-    batches: Vec<Vec<McpMarketEntry>>,
-    plan: &McpQueryPlan,
-    transport: Option<vibex_core::McpMarketTransportFilter>,
-) -> Vec<McpMarketEntry> {
-    let mut seen = HashSet::new();
-    let mut ranked: Vec<(usize, usize, McpMarketEntry)> = Vec::new();
-    for (source_rank, batch) in batches.into_iter().enumerate() {
-        for entry in batch {
-            if !transport.is_none_or(|filter| filter.matches(entry.transport)) {
-                continue;
-            }
-            if seen.insert(entry.id.clone()) {
-                let boost = expanded_entry_boost(&entry, plan);
-                ranked.push((boost, source_rank, entry));
-            }
-        }
-    }
-    // Stable sort: higher relevance boost first, then earlier expanded keyword
-    // priority, preserving upstream registry order on ties.
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    ranked.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
 /// Answer one market request against the registry's own search.

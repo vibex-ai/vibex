@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -220,6 +221,10 @@ pub struct WebRemoteBackend {
     /// Offers dismissed via the legacy `MarkInboxState` fallback against older
     /// remote runtimes that do not yet recognize `RemoteBotAction::DismissOffer`.
     fallback_dismissed_offers: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+    /// Set once a remote runtime omits `search_notice` for a non-ASCII or
+    /// short MCP market query, enabling client-side ASCII keyword expansion
+    /// against older `vibex-server` / local-attached runtimes.
+    legacy_mcp_market_search: Arc<AtomicBool>,
     /// Monotonic per-(terminal, generation) sequence counter for low-latency
     /// binary `TerminalInput` frames.
     terminal_input_sequences: Arc<Mutex<BTreeMap<(String, u64), u64>>>,
@@ -416,6 +421,7 @@ impl Clone for WebRemoteBackend {
             rpc_gate: self.rpc_gate.clone(),
             session_catalog: self.session_catalog.clone(),
             fallback_dismissed_offers: self.fallback_dismissed_offers.clone(),
+            legacy_mcp_market_search: self.legacy_mcp_market_search.clone(),
             terminal_input_sequences: self.terminal_input_sequences.clone(),
             auth: self.auth.clone(),
         }
@@ -433,9 +439,108 @@ impl WebRemoteBackend {
             unknown_mutation_queries: Arc::new(Mutex::new(BTreeMap::new())),
             disconnect_drain: Arc::new(Mutex::new(DisconnectDrainState::default())),
             fallback_dismissed_offers: Arc::new(Mutex::new(BTreeMap::new())),
+            legacy_mcp_market_search: Arc::new(AtomicBool::new(false)),
             terminal_input_sequences: Arc::new(Mutex::new(BTreeMap::new())),
             auth,
         }
+    }
+
+    async fn search_mcp_market_rpc(
+        &self,
+        request: vibex_core::McpMarketSearchRequest,
+    ) -> BackendResult<vibex_core::McpMarketSearchResponse> {
+        let payload = RemoteProviderRequest::McpMarketSearch(
+            vibex_core::RemoteProviderMcpMarketSearchRequest {
+                auth: self.auth(),
+                request,
+            },
+        );
+        // A catalog search reaches several remote sources, so it gets the
+        // long-running class rather than the standard round-trip budget.
+        let value = self
+            .rpc(
+                RemoteOperationKind::ProviderSettings,
+                payload,
+                None,
+                None,
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await?;
+        Ok(decode::<vibex_core::RemoteProviderMcpMarketSearchResponse>(value)?.result)
+    }
+
+    async fn search_mcp_market_expanded_legacy(
+        &self,
+        request: &vibex_core::McpMarketSearchRequest,
+        plan: &vibex_core::McpQueryPlan,
+    ) -> BackendResult<vibex_core::McpMarketSearchResponse> {
+        if plan.upstream_queries.len() == 1 {
+            let mut rewritten = request.clone();
+            rewritten.query = Some(plan.upstream_queries[0].clone());
+            let mut response = self.search_mcp_market_rpc(rewritten).await?;
+            response.entries.sort_by(|a, b| {
+                vibex_core::expanded_entry_boost(b, plan)
+                    .cmp(&vibex_core::expanded_entry_boost(a, plan))
+            });
+            response.effective_queries = plan.effective_queries();
+            response.search_notice = plan.notice;
+            return Ok(response);
+        }
+
+        let limit = request.limit.unwrap_or(20).clamp(1, 500) as usize;
+        let offset = request.offset.unwrap_or(0) as usize;
+        let futures = plan.upstream_queries.iter().map(|term| {
+            let sub_request = vibex_core::McpMarketSearchRequest {
+                query: Some(term.clone()),
+                limit: Some(100),
+                offset: Some(0),
+                cursor: None,
+                transport: request.transport,
+            };
+            self.search_mcp_market_rpc(sub_request)
+        });
+        let results = futures_util::future::join_all(futures).await;
+
+        let mut batches = Vec::with_capacity(results.len());
+        let mut first_error = None;
+        let mut succeeded = 0usize;
+        for result in results {
+            match result {
+                Ok(page) => {
+                    succeeded += 1;
+                    batches.push(page.entries);
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    batches.push(Vec::new());
+                }
+            }
+        }
+        if succeeded == 0
+            && let Some(error) = first_error
+        {
+            return Err(error);
+        }
+
+        let merged = vibex_core::merge_expanded_mcp_entries(batches, plan, request.transport);
+        let total_matches = merged.len();
+        let window = merged
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        let has_more = total_matches > offset + window.len();
+        Ok(vibex_core::McpMarketSearchResponse {
+            entries: window,
+            has_more,
+            next_cursor: None,
+            total_matches,
+            total_is_exact: true,
+            effective_queries: plan.effective_queries(),
+            search_notice: plan.notice,
+        })
     }
 
     fn record_fallback_dismissed_offer(&self, bot_id: &vibex_core::BotId, offer_key: &str) {
@@ -9697,24 +9802,41 @@ impl ManagementBackend for WebRemoteBackend {
     ) -> BackendFuture<'_, vibex_core::McpMarketSearchResponse> {
         let this = self.clone();
         Box::pin(async move {
-            let payload = RemoteProviderRequest::McpMarketSearch(
-                vibex_core::RemoteProviderMcpMarketSearchRequest {
-                    auth: this.auth(),
-                    request,
-                },
-            );
-            // A catalog search reaches several remote sources, so it gets the
-            // long-running class rather than the standard round-trip budget.
-            let value = this
-                .rpc(
-                    RemoteOperationKind::ProviderSettings,
-                    payload,
-                    None,
-                    None,
-                    vibex_core::RemoteTimeoutClass::LongRunning,
-                )
-                .await?;
-            Ok(decode::<vibex_core::RemoteProviderMcpMarketSearchResponse>(value)?.result)
+            let plan = vibex_core::plan_mcp_market_query(request.query.as_deref());
+            // Even an older remote runtime cannot match an unmappable
+            // non-ASCII query against the ASCII-only official registry.
+            if plan.is_search && plan.upstream_queries.is_empty() {
+                return Ok(vibex_core::McpMarketSearchResponse {
+                    entries: Vec::new(),
+                    has_more: false,
+                    next_cursor: None,
+                    total_matches: 0,
+                    total_is_exact: true,
+                    effective_queries: Vec::new(),
+                    search_notice: plan.notice,
+                });
+            }
+
+            let legacy_known = this.legacy_mcp_market_search.load(Ordering::Relaxed);
+            if !legacy_known || !plan.rewritten {
+                let mut response = this.search_mcp_market_rpc(request.clone()).await?;
+                if plan.notice.is_none()
+                    || response.search_notice.is_some()
+                    || !response.effective_queries.is_empty()
+                {
+                    return Ok(response);
+                }
+                // Remote runtime omitted `search_notice` for a short or
+                // non-ASCII query, indicating a legacy server build.
+                this.legacy_mcp_market_search.store(true, Ordering::Relaxed);
+                if !plan.rewritten {
+                    response.search_notice = plan.notice;
+                    return Ok(response);
+                }
+            }
+
+            this.search_mcp_market_expanded_legacy(&request, &plan)
+                .await
         })
     }
 
@@ -19191,5 +19313,162 @@ mod tests {
             "failed binary send must roll back its sequence so subsequent frames remain contiguous"
         );
         assert_eq!(frames[2].payload, b"id\n");
+    }
+
+    #[tokio::test]
+    async fn search_mcp_market_expands_chinese_queries_against_legacy_remote_server() {
+        let sample_entry = |id: &str, name: &str| vibex_core::McpMarketEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: Some(format!("{name} description")),
+            homepage: None,
+            transport: vibex_core::McpServerTransportKind::Stdio,
+            command: Some("npx".to_string()),
+            args: Vec::new(),
+            url: None,
+            env: Vec::new(),
+            version: None,
+            author: None,
+            repository: None,
+            package_kind: Some("npm".to_string()),
+            status: Some("active".to_string()),
+            updated_at: None,
+            icon_url: None,
+        };
+        let rpc_ok = |resp: vibex_core::McpMarketSearchResponse| vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: Some(
+                serde_json::to_value(vibex_core::RemoteProviderMcpMarketSearchResponse {
+                    result: resp,
+                })
+                .expect("serialize response"),
+            ),
+            error: None,
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+
+        // 1. Legacy server silently ignores 2-char Chinese query `飞书`
+        //    (returns default browse page with `search_notice: None`).
+        // 2 & 3. Client detects legacy server and re-queries `feishu` & `lark`.
+        let transport = Arc::new(MockTransport::with_responses(vec![
+            rpc_ok(vibex_core::McpMarketSearchResponse {
+                entries: vec![sample_entry("ac.anticheat/ocean", "Ocean Anti-Cheat")],
+                has_more: true,
+                next_cursor: None,
+                total_matches: 100,
+                total_is_exact: false,
+                effective_queries: Vec::new(),
+                search_notice: None,
+            }),
+            rpc_ok(vibex_core::McpMarketSearchResponse {
+                entries: vec![sample_entry("io.github.a/feishu-mcp", "Feishu MCP")],
+                has_more: false,
+                next_cursor: None,
+                total_matches: 1,
+                total_is_exact: true,
+                effective_queries: Vec::new(),
+                search_notice: None,
+            }),
+            rpc_ok(vibex_core::McpMarketSearchResponse {
+                entries: vec![
+                    sample_entry("io.github.a/feishu-mcp", "Feishu MCP"),
+                    sample_entry("io.github.b/lark-mcp", "Lark MCP"),
+                ],
+                has_more: false,
+                next_cursor: None,
+                total_matches: 2,
+                total_is_exact: true,
+                effective_queries: Vec::new(),
+                search_notice: None,
+            }),
+        ]));
+
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        let response = backend
+            .search_mcp_market(vibex_core::McpMarketSearchRequest {
+                query: Some("飞书".to_string()),
+                limit: Some(20),
+                offset: Some(0),
+                cursor: None,
+                transport: None,
+            })
+            .await
+            .expect("legacy fallback should succeed");
+
+        let ids: Vec<&str> = response.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["io.github.a/feishu-mcp", "io.github.b/lark-mcp"]);
+        assert_eq!(response.effective_queries, vec!["feishu", "lark"]);
+        assert_eq!(
+            response.search_notice,
+            Some(vibex_core::McpMarketSearchNotice::TranslatedKeywords)
+        );
+        assert_eq!(transport.requests.lock().unwrap().len(), 3);
+
+        // Unmappable non-ASCII query returns explicit empty notice without RPC.
+        let unmappable = backend
+            .search_mcp_market(vibex_core::McpMarketSearchRequest {
+                query: Some("天気".to_string()),
+                limit: Some(20),
+                offset: Some(0),
+                cursor: None,
+                transport: None,
+            })
+            .await
+            .expect("unmappable non-ASCII should return empty notice");
+        assert!(unmappable.entries.is_empty());
+        assert_eq!(
+            unmappable.search_notice,
+            Some(vibex_core::McpMarketSearchNotice::NonAsciiUnsupported)
+        );
+        assert_eq!(transport.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn search_mcp_market_trusts_modern_remote_server_in_one_rpc() {
+        let rpc_ok = |resp: vibex_core::McpMarketSearchResponse| vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: Some(
+                serde_json::to_value(vibex_core::RemoteProviderMcpMarketSearchResponse {
+                    result: resp,
+                })
+                .expect("serialize response"),
+            ),
+            error: None,
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+        let transport = Arc::new(MockTransport::with_responses(vec![rpc_ok(
+            vibex_core::McpMarketSearchResponse {
+                entries: Vec::new(),
+                has_more: false,
+                next_cursor: None,
+                total_matches: 0,
+                total_is_exact: true,
+                effective_queries: vec!["feishu".to_string(), "lark".to_string()],
+                search_notice: Some(vibex_core::McpMarketSearchNotice::TranslatedKeywords),
+            },
+        )]));
+
+        let backend = WebRemoteBackend::new(transport.clone(), test_auth());
+        let response = backend
+            .search_mcp_market(vibex_core::McpMarketSearchRequest {
+                query: Some("飞书".to_string()),
+                limit: Some(20),
+                offset: Some(0),
+                cursor: None,
+                transport: None,
+            })
+            .await
+            .expect("modern server response should pass through");
+
+        assert_eq!(response.effective_queries, vec!["feishu", "lark"]);
+        assert_eq!(
+            response.search_notice,
+            Some(vibex_core::McpMarketSearchNotice::TranslatedKeywords)
+        );
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
     }
 }

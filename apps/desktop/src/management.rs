@@ -6536,6 +6536,7 @@ impl ManagementCenter {
             self.mcp_market_next_cursor = None;
             self.mcp_market_effective_queries.clear();
             self.mcp_market_search_notice = None;
+            cx.notify();
         }
         self.mcp_market_error = None;
         self.mcp_market_generation = self.mcp_market_generation.wrapping_add(1);

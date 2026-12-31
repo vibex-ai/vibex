@@ -14,21 +14,21 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use vibex_core::{McpMarketEntry, McpMarketSearchNotice};
+use crate::market::{McpMarketEntry, McpMarketSearchNotice, McpMarketTransportFilter};
 
 /// Shortest query the official MCP registry's `search` parameter accepts.
-pub(crate) const MCP_REGISTRY_MIN_QUERY_CHARS: usize = 3;
+pub const MCP_REGISTRY_MIN_QUERY_CHARS: usize = 3;
 
 /// Longest query forwarded or expanded before trimming.
-pub(crate) const MCP_REGISTRY_MAX_QUERY_CHARS: usize = 120;
+pub const MCP_REGISTRY_MAX_QUERY_CHARS: usize = 120;
 
 /// Maximum number of expanded ASCII terms queried upstream for a single
 /// non-ASCII user search.
-pub(crate) const MCP_REGISTRY_MAX_EXPANDED_QUERIES: usize = 3;
+pub const MCP_REGISTRY_MAX_EXPANDED_QUERIES: usize = 3;
 
 /// Execution plan derived from one user MCP market query.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct McpQueryPlan {
+pub struct McpQueryPlan {
     /// Original trimmed query (bounded to `MCP_REGISTRY_MAX_QUERY_CHARS`).
     pub original: String,
     /// Upstream ASCII `search=` terms to query. Empty means either browse mode
@@ -1415,7 +1415,7 @@ fn push_unique_term(target: &mut Vec<String>, seen: &mut HashSet<String>, term: 
 }
 
 /// Build an execution plan for one MCP catalog query.
-pub(crate) fn plan_mcp_market_query(raw_query: Option<&str>) -> McpQueryPlan {
+pub fn plan_mcp_market_query(raw_query: Option<&str>) -> McpQueryPlan {
     let original = raw_query
         .map(str::trim)
         .unwrap_or_default()
@@ -1693,7 +1693,7 @@ fn push_han_run_pinyin(run: &str, target: &mut Vec<String>, seen: &mut HashSet<S
 
 /// Convert a Hanzi string into concatenated lowercase Mandarin pinyin without
 /// tone marks. Returns `None` if any character is not in the lookup table.
-pub(crate) fn hanzi_to_pinyin(text: &str) -> Option<String> {
+pub fn hanzi_to_pinyin(text: &str) -> Option<String> {
     if text.is_empty() {
         return None;
     }
@@ -1709,7 +1709,7 @@ pub(crate) fn hanzi_to_pinyin(text: &str) -> Option<String> {
 /// Compute a relevance boost for a merged entry returned by an expanded query.
 ///
 /// Higher scores rank first while keeping stable registry order on ties.
-pub(crate) fn expanded_entry_boost(entry: &McpMarketEntry, plan: &McpQueryPlan) -> usize {
+pub fn expanded_entry_boost(entry: &McpMarketEntry, plan: &McpQueryPlan) -> usize {
     let mut score = 0usize;
     let id_lower = entry.id.to_lowercase();
     let name_lower = entry.name.to_lowercase();
@@ -1731,6 +1731,32 @@ pub(crate) fn expanded_entry_boost(entry: &McpMarketEntry, plan: &McpQueryPlan) 
         }
     }
     score
+}
+
+/// Merge pages from multiple expanded ASCII queries into one deduplicated,
+/// relevance-ranked list.
+pub fn merge_expanded_mcp_entries(
+    batches: Vec<Vec<McpMarketEntry>>,
+    plan: &McpQueryPlan,
+    transport: Option<McpMarketTransportFilter>,
+) -> Vec<McpMarketEntry> {
+    let mut seen = HashSet::new();
+    let mut ranked: Vec<(usize, usize, McpMarketEntry)> = Vec::new();
+    for (source_rank, batch) in batches.into_iter().enumerate() {
+        for entry in batch {
+            if !transport.is_none_or(|filter| filter.matches(entry.transport)) {
+                continue;
+            }
+            if seen.insert(entry.id.clone()) {
+                let boost = expanded_entry_boost(&entry, plan);
+                ranked.push((boost, source_rank, entry));
+            }
+        }
+    }
+    // Stable sort: higher relevance boost first, then earlier expanded keyword
+    // priority, preserving upstream registry order on ties.
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
 fn pinyin_map() -> &'static HashMap<char, &'static str> {
@@ -2205,7 +2231,7 @@ const PINYIN_GROUPS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vibex_core::McpServerTransportKind;
+    use crate::provider::McpServerTransportKind;
 
     fn sample_entry(id: &str, name: &str, description: Option<&str>) -> McpMarketEntry {
         McpMarketEntry {
