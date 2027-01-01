@@ -1,21 +1,1160 @@
-//! `26 px` footer status bar displaying current page/sheet/slide coordinates,
-//! XLSX numeric selection quick stats (`Sum` / `Average` / `Count`),
-//! transparent font-substitution indicator, and zoom level.
+//! Bottom Concentric Floating Capsules (`status_bar.rs`):
+//! - Bottom-Left (XLSX / ODS): Worksheet Switcher & Selection Quick-Sum Capsule
+//! - Bottom-Center: Concentric Mode-Adaptive Tool Pod (`阅读` / `审阅` / `编辑`)
+//!   with trailing tonal-accent AI Co-Authoring action
+//! - Bottom-Right: Font-Substitution Trigger + Zoom Stepper Capsule (`[ − 100% + ]`)
 
 use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::prelude::*;
-use vibex_core::{OfficeDocumentSnapshot, OfficeFormatSummary};
+use vibex_core::{
+    OfficeDocumentSnapshot, OfficeDocxFlowBlock, OfficeEditOperation, OfficeEngineFamily,
+    OfficeFormatSummary,
+};
 use vibex_nsh_ui::icons;
 
 use crate::{
-    bridge::{OfficeBridge, OfficeUiCommand, OfficeUiSnapshot},
-    theme::{OfficeTheme, STATUS_BAR_HEIGHT_PX},
+    bridge::{
+        OfficeBridge, OfficeDocxViewLayout, OfficeInteractionMode, OfficeMetafileBackdrop,
+        OfficePptxViewLayout, OfficeReviewFilter, OfficeUiCommand, OfficeUiSnapshot,
+    },
+    theme::{FLOATING_EDGE_INSET_PX, OfficeTheme},
 };
 
-pub fn render_status_bar(
+/// Floating tool-pod sub-popover mounted above the bottom-center capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficeDockPopover {
+    #[default]
+    None,
+    DocxParagraphStyle,
+    XlsxFillColor,
+    XlsxNumberFormat,
+    XlsxDataOps,
+    PptxInsertShape,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_bottom_floating_dock(
     snap: &OfficeUiSnapshot,
+    doc: &OfficeDocumentSnapshot,
+    theme: OfficeTheme,
+    dock_popover: Signal<OfficeDockPopover>,
+    ai_popover_open: Signal<bool>,
+    note_popover_open: Signal<bool>,
+    font_anchor: &ElementRef,
+    font_popover_open: Signal<bool>,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let is_spreadsheet = matches!(
+        doc.engine,
+        OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly
+    );
+
+    let left_slot: AnyElement = if is_spreadsheet && !snap.compact_mode {
+        render_left_sheet_capsule(snap, doc, theme, Arc::clone(&bridge))
+    } else {
+        view().w(px(1.0)).into_element()
+    };
+
+    let center_pod = render_center_tool_pod(
+        snap,
+        doc,
+        theme,
+        dock_popover,
+        ai_popover_open,
+        note_popover_open,
+        Arc::clone(&bridge),
+    );
+
+    let right_capsule =
+        render_right_scale_capsule(snap, doc, theme, font_anchor, font_popover_open, bridge);
+
+    view()
+        .absolute()
+        .left(px(FLOATING_EDGE_INSET_PX + 2.0))
+        .right(px(FLOATING_EDGE_INSET_PX + 2.0))
+        .bottom(px(FLOATING_EDGE_INSET_PX))
+        .pointer_events(PointerEvents::BoxNone)
+        .flex_row()
+        .items_end()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .pointer_events(PointerEvents::BoxNone)
+                .flex_row()
+                .justify_start()
+                .child(left_slot),
+        )
+        .child(center_pod)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .pointer_events(PointerEvents::BoxNone)
+                .flex_row()
+                .justify_end()
+                .child(right_capsule),
+        )
+        .into_element()
+}
+
+fn render_left_sheet_capsule(
+    snap: &OfficeUiSnapshot,
+    doc: &OfficeDocumentSnapshot,
+    theme: OfficeTheme,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let base = theme.base;
+    let is_editing = snap.effective_interaction_mode() == OfficeInteractionMode::Edit;
+
+    let sheet_names: Vec<(usize, String)> = match &doc.summary {
+        OfficeFormatSummary::Xlsx(x) => {
+            x.sheets.iter().map(|s| (s.index, s.name.clone())).collect()
+        }
+        OfficeFormatSummary::Ods(o) => o.sheet_names.iter().cloned().enumerate().collect(),
+        _ => Vec::new(),
+    };
+    let sheet_count = sheet_names.len();
+
+    let mut tabs_well = view()
+        .h(px(28.0))
+        .p(px(2.0))
+        .rounded(px(9.0))
+        .bg(theme.sub_well_bg)
+        .flex_row()
+        .items_center()
+        .gap(px(2.0));
+
+    for (idx, name) in sheet_names.into_iter().take(6) {
+        let active = idx == snap.active_sheet_index;
+        let b_tab = Arc::clone(&bridge);
+        tabs_well = tabs_well.child(
+            button()
+                .on_press(move || b_tab.send(OfficeUiCommand::SelectSheet(idx)))
+                .h(px(24.0))
+                .px(px(9.0))
+                .rounded(px(7.0))
+                .bg(if active {
+                    theme.island_bg
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .hover(move |s| if active { s } else { s.bg(base.surface_hover) })
+                .flex_row()
+                .items_center()
+                .max_w(px(110.0))
+                .child(
+                    text(name)
+                        .text_size(px(11.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active { base.fg } else { base.fg_secondary })
+                        .truncate(),
+                ),
+        );
+    }
+
+    if is_editing && doc.engine == OfficeEngineFamily::Xlsx {
+        let b_add = Arc::clone(&bridge);
+        tabs_well = tabs_well.child(pod_icon_btn(
+            icons::plus(),
+            false,
+            snap.busy,
+            theme,
+            move || {
+                b_add.send(OfficeUiCommand::ApplyEdits(vec![
+                    OfficeEditOperation::XlsxAddSheet { name: None },
+                ]));
+            },
+        ));
+        if sheet_count > 1 {
+            let b_del = Arc::clone(&bridge);
+            let cur_sheet = snap.active_sheet_index;
+            tabs_well = tabs_well.child(pod_icon_btn(
+                icons::trash(),
+                false,
+                snap.busy,
+                theme,
+                move || {
+                    b_del.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxDeleteSheet {
+                            sheet_index: cur_sheet,
+                        },
+                    ]));
+                },
+            ));
+        }
+    }
+
+    let mut outer = floating_pod_shell(theme).child(tabs_well);
+
+    if let Some(vp) = snap.xlsx_viewport.as_ref()
+        && let Some(stats) = vp.selection_stats.as_ref()
+        && stats.non_empty_count > 1
+    {
+        let summary = if let Some(sum) = stats.sum {
+            format!(
+                "Σ {:.2} · {} {}",
+                sum,
+                locale.tr("Cnt", "计数", "計數"),
+                stats.non_empty_count
+            )
+        } else {
+            format!(
+                "{} {}",
+                locale.tr("Count", "计数", "計數"),
+                stats.non_empty_count
+            )
+        };
+        outer = outer.child(
+            view().px(px(7.0)).flex_row().items_center().child(
+                text(summary)
+                    .text_size(px(11.0))
+                    .tabular_nums()
+                    .font_family(SharedString::from("monospace"))
+                    .text_color(base.fg_secondary),
+            ),
+        );
+    }
+
+    outer.into_element()
+}
+
+fn render_center_tool_pod(
+    snap: &OfficeUiSnapshot,
+    doc: &OfficeDocumentSnapshot,
+    theme: OfficeTheme,
+    dock_popover: Signal<OfficeDockPopover>,
+    ai_popover_open: Signal<bool>,
+    note_popover_open: Signal<bool>,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let mode = snap.effective_interaction_mode();
+
+    if doc.engine == OfficeEngineFamily::Metafile {
+        let mut well = sub_well(theme);
+        for (bg_mode, label) in [
+            (
+                OfficeMetafileBackdrop::Checkerboard,
+                locale.tr("Grid", "棋盘底", "棋盤底"),
+            ),
+            (
+                OfficeMetafileBackdrop::Light,
+                locale.tr("Light", "浅色底", "淺色底"),
+            ),
+            (
+                OfficeMetafileBackdrop::Dark,
+                locale.tr("Dark", "深色底", "深色底"),
+            ),
+        ] {
+            let b_bg = Arc::clone(&bridge);
+            well = well.child(pod_text_btn(
+                label,
+                None,
+                snap.metafile_backdrop == bg_mode,
+                false,
+                theme,
+                move || b_bg.send(OfficeUiCommand::SetMetafileBackdrop(bg_mode)),
+            ));
+        }
+        return floating_pod_shell(theme).child(well).into_element();
+    }
+
+    match mode {
+        OfficeInteractionMode::Read => render_read_mode_pod(
+            snap,
+            doc,
+            theme,
+            ai_popover_open,
+            note_popover_open,
+            dock_popover,
+            bridge,
+        ),
+        OfficeInteractionMode::Review => render_review_mode_pod(
+            snap,
+            theme,
+            ai_popover_open,
+            note_popover_open,
+            dock_popover,
+            bridge,
+        ),
+        OfficeInteractionMode::Edit => render_edit_mode_pod(
+            snap,
+            doc,
+            theme,
+            dock_popover,
+            ai_popover_open,
+            note_popover_open,
+            bridge,
+        ),
+    }
+}
+
+fn render_read_mode_pod(
+    snap: &OfficeUiSnapshot,
+    doc: &OfficeDocumentSnapshot,
+    theme: OfficeTheme,
+    ai_popover_open: Signal<bool>,
+    note_popover_open: Signal<bool>,
+    dock_popover: Signal<OfficeDockPopover>,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let base = theme.base;
+    let mut pod = floating_pod_shell(theme);
+
+    match doc.engine {
+        OfficeEngineFamily::Pptx => {
+            let slide_total = match &doc.summary {
+                OfficeFormatSummary::Pptx(p) => p.slide_count.max(1),
+                _ => snap.rendered_pages.len().max(1),
+            };
+            let cur = snap.active_page_or_slide;
+            let b_prev = Arc::clone(&bridge);
+            let b_next = Arc::clone(&bridge);
+            let nav_well = sub_well(theme)
+                .child(pod_icon_btn(
+                    icons::chevron_left(),
+                    false,
+                    cur == 0,
+                    theme,
+                    move || b_prev.send(OfficeUiCommand::SelectPageOrSlide(cur.saturating_sub(1))),
+                ))
+                .child(
+                    view().px(px(6.0)).child(
+                        text(format!(
+                            "{:02} / {:02}",
+                            (cur + 1).min(slide_total),
+                            slide_total
+                        ))
+                        .text_size(px(11.5))
+                        .tabular_nums()
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(base.fg),
+                    ),
+                )
+                .child(pod_icon_btn(
+                    icons::chevron_right(),
+                    false,
+                    cur + 1 >= slide_total,
+                    theme,
+                    move || b_next.send(OfficeUiCommand::SelectPageOrSlide(cur + 1)),
+                ));
+
+            let b_notes = Arc::clone(&bridge);
+            let b_wall = Arc::clone(&bridge);
+            let in_wall = snap.pptx_layout == OfficePptxViewLayout::SlideWall;
+            let view_well = sub_well(theme)
+                .child(pod_text_btn(
+                    locale.tr("Notes", "备注", "備忘稿"),
+                    Some(icons::message_square()),
+                    snap.speaker_notes_open,
+                    false,
+                    theme,
+                    move || b_notes.send(OfficeUiCommand::ToggleSpeakerNotes),
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Slide wall", "分镜墙", "分鏡牆"),
+                    Some(icons::calendar_grid()),
+                    in_wall,
+                    false,
+                    theme,
+                    move || {
+                        b_wall.send(OfficeUiCommand::SetPptxLayout(if in_wall {
+                            OfficePptxViewLayout::SingleSlide
+                        } else {
+                            OfficePptxViewLayout::SlideWall
+                        }));
+                    },
+                ));
+
+            pod = pod.child(nav_well).child(view_well);
+        }
+        OfficeEngineFamily::Docx => {
+            let b_flow = Arc::clone(&bridge);
+            let b_paper = Arc::clone(&bridge);
+            let is_flow = snap.docx_layout == OfficeDocxViewLayout::AdaptiveFlow;
+            let layout_well = sub_well(theme)
+                .child(pod_text_btn(
+                    locale.tr("Reading flow", "阅读流", "閱讀流"),
+                    Some(icons::book_open()),
+                    is_flow,
+                    false,
+                    theme,
+                    move || {
+                        b_flow.send(OfficeUiCommand::SetDocxLayout(
+                            OfficeDocxViewLayout::AdaptiveFlow,
+                        ));
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("A4 pages", "A4 纸张", "A4 紙張"),
+                    Some(icons::file_text()),
+                    !is_flow,
+                    false,
+                    theme,
+                    move || {
+                        b_paper.send(OfficeUiCommand::SetDocxLayout(
+                            OfficeDocxViewLayout::PrintPages,
+                        ));
+                    },
+                ));
+
+            let b_find = Arc::clone(&bridge);
+            let next_find = !snap.find_open;
+            let mut tools_well = sub_well(theme).child(pod_text_btn(
+                locale.tr("Find", "查找", "尋找"),
+                Some(icons::search()),
+                snap.find_open,
+                false,
+                theme,
+                move || b_find.send(OfficeUiCommand::SetFindOpen(next_find)),
+            ));
+            if let OfficeFormatSummary::Docx(d) = &doc.summary
+                && d.content_controls > 0
+            {
+                let b_form = Arc::clone(&bridge);
+                tools_well = tools_well.child(pod_text_btn(
+                    locale.tr("Fields", "表单域", "表單欄位"),
+                    Some(icons::check_circle()),
+                    snap.form_fill_highlight,
+                    false,
+                    theme,
+                    move || b_form.send(OfficeUiCommand::ToggleFormFillHighlight),
+                ));
+            }
+            pod = pod.child(layout_well).child(tools_well);
+        }
+        _ => {
+            let b_find = Arc::clone(&bridge);
+            let next_find = !snap.find_open;
+            let mut tools_well = sub_well(theme).child(pod_text_btn(
+                locale.tr("Find", "查找单元格", "尋找儲存格"),
+                Some(icons::search()),
+                snap.find_open,
+                false,
+                theme,
+                move || b_find.send(OfficeUiCommand::SetFindOpen(next_find)),
+            ));
+            if let Some(sel) = snap.selection.as_ref() {
+                let anchor = sel.anchor.clone();
+                let b_quote = Arc::clone(&bridge);
+                tools_well = tools_well.child(pod_text_btn(
+                    locale.tr("Quote range", "引用选区", "引用選取區"),
+                    Some(icons::message_circle()),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        b_quote.send(OfficeUiCommand::QuoteSelectionToChat {
+                            anchor: anchor.clone(),
+                        })
+                    },
+                ));
+            }
+            pod = pod.child(tools_well);
+        }
+    }
+
+    pod.child(render_ai_pod_trigger(
+        locale.tr("AI assistant", "AI 助手", "AI 助手"),
+        ai_popover_open,
+        note_popover_open,
+        dock_popover,
+        theme,
+    ))
+    .into_element()
+}
+
+fn render_review_mode_pod(
+    snap: &OfficeUiSnapshot,
+    theme: OfficeTheme,
+    ai_popover_open: Signal<bool>,
+    note_popover_open: Signal<bool>,
+    dock_popover: Signal<OfficeDockPopover>,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let total = snap.total_review_item_count();
+    let pending = snap.pending_proposal_count();
+    let notes = snap.review_notes.len();
+
+    let mut filter_well = sub_well(theme);
+    for (flt, label) in [
+        (
+            OfficeReviewFilter::All,
+            format!("{} ({total})", locale.tr("All", "全部", "全部")),
+        ),
+        (
+            OfficeReviewFilter::Proposals,
+            format!(
+                "{} ({pending})",
+                locale.tr("Proposals", "待审提案", "待審提案")
+            ),
+        ),
+        (
+            OfficeReviewFilter::Notes,
+            format!("{} ({notes})", locale.tr("Notes", "批注", "註解")),
+        ),
+    ] {
+        let b_flt = Arc::clone(&bridge);
+        let drawer_closed = !snap.review_drawer_open;
+        filter_well = filter_well.child(pod_text_btn(
+            label,
+            None,
+            snap.review_filter == flt,
+            false,
+            theme,
+            move || {
+                b_flt.send(OfficeUiCommand::SetReviewFilter(flt));
+                if drawer_closed {
+                    b_flt.send(OfficeUiCommand::ToggleReviewDrawer);
+                }
+            },
+        ));
+    }
+
+    let b_drawer = Arc::clone(&bridge);
+    let actions_well = sub_well(theme)
+        .child(pod_text_btn(
+            locale.tr("Pin note", "添加批注", "新增註解"),
+            Some(icons::plus()),
+            note_popover_open.get(),
+            false,
+            theme,
+            move || {
+                dock_popover.set(OfficeDockPopover::None);
+                ai_popover_open.set(false);
+                note_popover_open.set(!note_popover_open.get_untracked());
+            },
+        ))
+        .child(pod_icon_btn(
+            icons::panel_right(),
+            snap.review_drawer_open,
+            false,
+            theme,
+            move || b_drawer.send(OfficeUiCommand::ToggleReviewDrawer),
+        ));
+
+    let trailing: AnyElement = if notes > 0 {
+        let b_send = bridge;
+        let label = locale.tr_fmt(
+            "Send notes ({n})",
+            "派发批注至会话 ({n})",
+            "派發註解至對話 ({n})",
+            &[("n", notes.to_string())],
+        );
+        button()
+            .on_press(move || {
+                b_send.send(OfficeUiCommand::DispatchReviewNotesToChat {
+                    summary_instruction: None,
+                });
+            })
+            .h(px(28.0))
+            .px(px(11.0))
+            .rounded(px(9.0))
+            .bg(theme.ai_pill_bg)
+            .border_1()
+            .border_color(theme.ai_pill_border)
+            .hover(move |s| s.bg(theme.selection_wash))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                svg(icons::sparkles())
+                    .size(px(12.5))
+                    .flex_shrink_0()
+                    .text_color(theme.base.primary),
+            )
+            .child(
+                text(label)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tabular_nums()
+                    .text_color(theme.base.primary),
+            )
+            .into_element()
+    } else {
+        render_ai_pod_trigger(
+            locale.tr("AI review", "AI 审阅", "AI 審閱"),
+            ai_popover_open,
+            note_popover_open,
+            dock_popover,
+            theme,
+        )
+    };
+
+    floating_pod_shell(theme)
+        .child(filter_well)
+        .child(actions_well)
+        .child(trailing)
+        .into_element()
+}
+
+fn render_edit_mode_pod(
+    snap: &OfficeUiSnapshot,
+    doc: &OfficeDocumentSnapshot,
+    theme: OfficeTheme,
+    dock_popover: Signal<OfficeDockPopover>,
+    ai_popover_open: Signal<bool>,
+    note_popover_open: Signal<bool>,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let b_undo = Arc::clone(&bridge);
+    let b_redo = Arc::clone(&bridge);
+
+    let history_well = sub_well(theme)
+        .child(pod_icon_btn(
+            icons::rotate_ccw(),
+            false,
+            !doc.can_undo || snap.busy,
+            theme,
+            move || b_undo.send(OfficeUiCommand::Undo),
+        ))
+        .child(pod_icon_btn(
+            icons::refresh(),
+            false,
+            !doc.can_redo || snap.busy,
+            theme,
+            move || b_redo.send(OfficeUiCommand::Redo),
+        ));
+
+    let mut pod = floating_pod_shell(theme).child(history_well);
+
+    match doc.engine {
+        OfficeEngineFamily::Pptx => {
+            let slide_idx = snap.active_page_or_slide;
+            let slide_total = match &doc.summary {
+                OfficeFormatSummary::Pptx(p) => p.slide_count,
+                _ => snap.rendered_pages.len(),
+            };
+            let b_add_slide = Arc::clone(&bridge);
+            let b_tb = Arc::clone(&bridge);
+            let b_dup = Arc::clone(&bridge);
+
+            let mut author_well = sub_well(theme)
+                .child(pod_text_btn(
+                    locale.tr("New slide", "新幻灯片", "新投影片"),
+                    Some(icons::plus()),
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_add_slide.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxInsertSlide {
+                                index: slide_idx + 1,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Text box", "文本框", "文字方塊"),
+                    Some(icons::pencil()),
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_tb.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxAddTextBox {
+                                slide_index: slide_idx,
+                                text: "输入标题或要点".to_owned(),
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Shapes", "插入形状", "插入圖案"),
+                    Some(icons::layers()),
+                    dock_popover.get() == OfficeDockPopover::PptxInsertShape,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::PptxInsertShape,
+                            ai_popover_open,
+                            note_popover_open,
+                        )
+                    },
+                ))
+                .child(pod_icon_btn(
+                    icons::copy(),
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_dup.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxDuplicateSlide {
+                                slide_index: slide_idx,
+                            },
+                        ]));
+                    },
+                ));
+
+            if slide_total > 1 {
+                let b_del = Arc::clone(&bridge);
+                author_well = author_well.child(pod_icon_btn(
+                    icons::trash(),
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_del.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxDeleteSlide {
+                                slide_index: slide_idx,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            let b_notes = Arc::clone(&bridge);
+            let b_wall = Arc::clone(&bridge);
+            let in_wall = snap.pptx_layout == OfficePptxViewLayout::SlideWall;
+            let view_well = sub_well(theme)
+                .child(pod_icon_btn(
+                    icons::message_square(),
+                    snap.speaker_notes_open,
+                    false,
+                    theme,
+                    move || b_notes.send(OfficeUiCommand::ToggleSpeakerNotes),
+                ))
+                .child(pod_icon_btn(
+                    icons::calendar_grid(),
+                    in_wall,
+                    false,
+                    theme,
+                    move || {
+                        b_wall.send(OfficeUiCommand::SetPptxLayout(if in_wall {
+                            OfficePptxViewLayout::SingleSlide
+                        } else {
+                            OfficePptxViewLayout::SlideWall
+                        }));
+                    },
+                ));
+
+            pod = pod
+                .child(author_well)
+                .child(view_well)
+                .child(render_ai_pod_trigger(
+                    locale.tr("AI rewrite", "AI 改写", "AI 改寫"),
+                    ai_popover_open,
+                    note_popover_open,
+                    dock_popover,
+                    theme,
+                ));
+        }
+        OfficeEngineFamily::Docx => {
+            let active_para = active_docx_paragraph_state(snap);
+            let para_anchor = active_para
+                .as_ref()
+                .map(|p| p.anchor.clone())
+                .unwrap_or_else(|| "p0".to_owned());
+            let cur_bold = active_para.as_ref().is_some_and(|p| p.bold);
+            let cur_italic = active_para.as_ref().is_some_and(|p| p.italic);
+            let cur_underline = active_para.as_ref().is_some_and(|p| p.underline);
+            let cur_strike = active_para.as_ref().is_some_and(|p| p.strike);
+            let style_badge = active_para
+                .as_ref()
+                .and_then(|p| p.heading_level)
+                .map(|lvl| format!("H{lvl}"))
+                .unwrap_or_else(|| locale.tr("Body", "正文", "內文").to_owned());
+
+            let style_well = sub_well(theme).child(pod_text_btn(
+                format!("{style_badge} ▾"),
+                None,
+                dock_popover.get() == OfficeDockPopover::DocxParagraphStyle,
+                snap.busy,
+                theme,
+                move || {
+                    toggle_dock_popover(
+                        dock_popover,
+                        OfficeDockPopover::DocxParagraphStyle,
+                        ai_popover_open,
+                        note_popover_open,
+                    );
+                },
+            ));
+
+            let b_bold = Arc::clone(&bridge);
+            let a_bold = para_anchor.clone();
+            let b_italic = Arc::clone(&bridge);
+            let a_italic = para_anchor.clone();
+            let b_under = Arc::clone(&bridge);
+            let a_under = para_anchor.clone();
+            let b_strike = Arc::clone(&bridge);
+            let a_strike = para_anchor.clone();
+
+            let typo_well = sub_well(theme)
+                .child(pod_monogram_btn(
+                    "B",
+                    true,
+                    false,
+                    false,
+                    cur_bold,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_bold.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxFormatParagraph {
+                                anchor: a_bold.clone(),
+                                bold: Some(!cur_bold),
+                                italic: None,
+                                underline: None,
+                                strike: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_monogram_btn(
+                    "I",
+                    false,
+                    true,
+                    false,
+                    cur_italic,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_italic.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxFormatParagraph {
+                                anchor: a_italic.clone(),
+                                bold: None,
+                                italic: Some(!cur_italic),
+                                underline: None,
+                                strike: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_monogram_btn(
+                    "U",
+                    false,
+                    false,
+                    true,
+                    cur_underline,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_under.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxFormatParagraph {
+                                anchor: a_under.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: Some(!cur_underline),
+                                strike: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_monogram_btn(
+                    "S",
+                    false,
+                    false,
+                    false,
+                    cur_strike,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_strike.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxFormatParagraph {
+                                anchor: a_strike.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strike: Some(!cur_strike),
+                            },
+                        ]));
+                    },
+                ));
+
+            let b_ins = Arc::clone(&bridge);
+            let a_ins = para_anchor.clone();
+            let b_del_p = Arc::clone(&bridge);
+            let a_del_p = para_anchor;
+            let struct_well = sub_well(theme)
+                .child(pod_text_btn(
+                    locale.tr("Paragraph", "插段落", "插段落"),
+                    Some(icons::plus()),
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_ins.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxInsertParagraph {
+                                after_anchor: a_ins.clone(),
+                                text: "新段落内容".to_owned(),
+                                style_id: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_icon_btn(
+                    icons::trash(),
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_del_p.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxDeleteParagraph {
+                                anchor: a_del_p.clone(),
+                            },
+                        ]));
+                    },
+                ));
+
+            pod = pod
+                .child(style_well)
+                .child(typo_well)
+                .child(struct_well)
+                .child(render_ai_pod_trigger(
+                    locale.tr("AI polish", "AI 润色", "AI 潤飾"),
+                    ai_popover_open,
+                    note_popover_open,
+                    dock_popover,
+                    theme,
+                ));
+        }
+        _ => {
+            // XLSX authoring pod
+            let sheet_idx = snap.active_sheet_index;
+            let range_a1 = active_xlsx_range_a1(snap);
+            let cell_state = active_xlsx_cell_state(snap);
+            let cur_bold = cell_state.map(|c| c.bold).unwrap_or(false);
+            let cur_italic = cell_state.map(|c| c.italic).unwrap_or(false);
+            let cur_wrap = cell_state.map(|c| c.wrap_text).unwrap_or(false);
+            let cur_border = cell_state.map(|c| c.has_border).unwrap_or(false);
+
+            let b_bold = Arc::clone(&bridge);
+            let r_bold = range_a1.clone();
+            let b_italic = Arc::clone(&bridge);
+            let r_italic = range_a1.clone();
+            let b_border = Arc::clone(&bridge);
+            let r_border = range_a1.clone();
+            let b_wrap = Arc::clone(&bridge);
+            let r_wrap = range_a1.clone();
+
+            let style_well = sub_well(theme)
+                .child(pod_monogram_btn(
+                    "B",
+                    true,
+                    false,
+                    false,
+                    cur_bold,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_bold.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r_bold.clone(),
+                                bold: Some(!cur_bold),
+                                italic: None,
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: None,
+                                wrap_text: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_monogram_btn(
+                    "I",
+                    false,
+                    true,
+                    false,
+                    cur_italic,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_italic.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r_italic.clone(),
+                                bold: None,
+                                italic: Some(!cur_italic),
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: None,
+                                wrap_text: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Fill ▾", "底色 ▾", "底色 ▾"),
+                    Some(icons::palette()),
+                    dock_popover.get() == OfficeDockPopover::XlsxFillColor,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::XlsxFillColor,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Border", "边框", "框線"),
+                    None,
+                    cur_border,
+                    snap.busy,
+                    theme,
+                    move || {
+                        let preset = if cur_border { "none" } else { "all" };
+                        b_border.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r_border.clone(),
+                                bold: None,
+                                italic: None,
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: Some(preset.to_owned()),
+                                horizontal_align: None,
+                                wrap_text: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Wrap", "换行", "換行"),
+                    None,
+                    cur_wrap,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_wrap.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r_wrap.clone(),
+                                bold: None,
+                                italic: None,
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: None,
+                                wrap_text: Some(!cur_wrap),
+                            },
+                        ]));
+                    },
+                ));
+
+            let mut num_well = sub_well(theme).child(pod_text_btn(
+                locale.tr("Format ▾", "数值格式 ▾", "數值格式 ▾"),
+                None,
+                dock_popover.get() == OfficeDockPopover::XlsxNumberFormat,
+                snap.busy,
+                theme,
+                move || {
+                    toggle_dock_popover(
+                        dock_popover,
+                        OfficeDockPopover::XlsxNumberFormat,
+                        ai_popover_open,
+                        note_popover_open,
+                    );
+                },
+            ));
+
+            if range_a1.contains(':') {
+                let b_merge = Arc::clone(&bridge);
+                let r_merge = range_a1.clone();
+                num_well = num_well.child(pod_text_btn(
+                    locale.tr("Merge", "合并", "合併"),
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_merge.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxMergeCells {
+                                sheet_index: sheet_idx,
+                                range_a1: r_merge.clone(),
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            let frozen_rows = snap
+                .xlsx_viewport
+                .as_ref()
+                .map(|v| v.frozen_rows)
+                .unwrap_or(0);
+            let frozen_cols = snap
+                .xlsx_viewport
+                .as_ref()
+                .map(|v| v.frozen_cols)
+                .unwrap_or(0);
+            let b_freeze = Arc::clone(&bridge);
+            let next_frozen = if frozen_rows > 0 { 0 } else { 1 };
+
+            let data_well = sub_well(theme)
+                .child(pod_text_btn(
+                    locale.tr("Rows & Sort ▾", "行列与排序 ▾", "行列與排序 ▾"),
+                    Some(icons::arrow_up_down()),
+                    dock_popover.get() == OfficeDockPopover::XlsxDataOps,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::XlsxDataOps,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Freeze", "冻结首行", "凍結首列"),
+                    None,
+                    frozen_rows > 0,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_freeze.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetFreezePanes {
+                                sheet_index: sheet_idx,
+                                frozen_rows: next_frozen,
+                                frozen_cols,
+                            },
+                        ]));
+                    },
+                ));
+
+            pod = pod
+                .child(style_well)
+                .child(num_well)
+                .child(data_well)
+                .child(render_ai_pod_trigger(
+                    locale.tr("AI formula", "AI 公式", "AI 公式"),
+                    ai_popover_open,
+                    note_popover_open,
+                    dock_popover,
+                    theme,
+                ));
+        }
+    }
+
+    pod.into_element()
+}
+
+fn render_right_scale_capsule(
+    snap: &OfficeUiSnapshot,
+    doc: &OfficeDocumentSnapshot,
     theme: OfficeTheme,
     font_anchor: &ElementRef,
     font_popover_open: Signal<bool>,
@@ -23,201 +1162,826 @@ pub fn render_status_bar(
 ) -> AnyElement {
     let locale = snap.locale;
     let base = theme.base;
+    let mut capsule = floating_pod_shell(theme);
 
-    let mut left = view()
-        .flex_row()
-        .items_center()
-        .gap(px(12.0))
-        .min_w(px(0.0))
-        .flex_1();
-
-    if let Some(doc) = snap.document.as_ref() {
-        left = left.child(
-            text(summary_location_label(snap, doc))
-                .text_size(px(11.0))
-                .tabular_nums()
-                .text_color(base.fg_secondary)
-                .truncate(),
-        );
-
-        if let Some(selection) = snap.selection.as_ref() {
-            left = left.child(
-                text(format!("#{}", selection.anchor))
-                    .text_size(px(11.0))
-                    .font_family(SharedString::from("monospace"))
-                    .text_color(base.primary)
-                    .truncate(),
-            );
-        }
-
-        if let Some(notice) = snap.status_notice.as_ref() {
-            let b_dismiss = Arc::clone(&bridge);
-            left = left.child(
-                button()
-                    .on_press(move || b_dismiss.send(OfficeUiCommand::DismissNotice))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        text(notice.clone())
-                            .text_size(px(11.0))
-                            .text_color(base.fg_muted)
-                            .truncate(),
-                    ),
-            );
-        }
-    }
-
-    let mut right = view()
-        .flex_row()
-        .items_center()
-        .gap(px(12.0))
-        .flex_shrink_0();
-
-    // XLSX multi-cell quick stats (`Sum` / `Avg` / `Count`).
-    if let Some(vp) = snap.xlsx_viewport.as_ref()
-        && let Some(stats) = vp.selection_stats.as_ref()
-        && stats.non_empty_count > 0
-    {
-        let mut parts = vec![format!(
-            "{}: {}",
-            locale.tr("Count", "计数", "計數"),
-            stats.non_empty_count
-        )];
-        if let Some(avg) = stats.average {
-            parts.push(format!("{}: {:.2}", locale.tr("Avg", "均值", "平均"), avg));
-        }
-        if let Some(sum) = stats.sum {
-            parts.push(format!("{}: {:.2}", locale.tr("Sum", "求和", "總和"), sum));
-        }
-        right = right.child(
-            text(parts.join("  ·  "))
-                .text_size(px(11.0))
-                .tabular_nums()
-                .font_family(SharedString::from("monospace"))
-                .text_color(base.fg_secondary),
+    if let Some(notice) = snap.status_notice.as_ref() {
+        let b_dismiss = Arc::clone(&bridge);
+        capsule = capsule.child(
+            button()
+                .on_press(move || b_dismiss.send(OfficeUiCommand::DismissNotice))
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.sub_well_bg)
+                .hover(move |s| s.bg(base.surface_hover))
+                .max_w(px(196.0))
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    text(notice.clone())
+                        .text_size(px(11.0))
+                        .text_color(base.fg_secondary)
+                        .truncate(),
+                )
+                .child(
+                    svg(icons::x_mark())
+                        .size(px(10.0))
+                        .flex_shrink_0()
+                        .text_color(base.fg_muted),
+                ),
         );
     }
 
-    // Transparent Font Substitution button (`Font substituted (N)`).
-    if let Some(doc) = snap.document.as_ref()
-        && !doc.font_substitutions.is_empty()
-    {
+    if !doc.font_substitutions.is_empty() && !snap.compact_mode {
         let count = doc.font_substitutions.len();
         let label = locale.tr_fmt(
-            "Font substituted ({n})",
-            "字体已度量替换 ({n})",
-            "字型已度量替換 ({n})",
+            "Fonts ({n})",
+            "字体映射 ({n})",
+            "字型映射 ({n})",
             &[("n", count.to_string())],
         );
-        right = right.child(
-            view().element_ref(font_anchor).child(
-                button()
-                    .on_press(move || font_popover_open.set(!font_popover_open.get_untracked()))
-                    .h(px(20.0))
-                    .px(px(6.0))
-                    .rounded(px(5.0))
-                    .hover(move |s| s.bg(base.surface_hover))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        svg(icons::info())
-                            .size(px(11.5))
-                            .flex_shrink_0()
-                            .text_color(base.fg_muted),
-                    )
-                    .child(
-                        text(label)
-                            .text_size(px(11.0))
-                            .tabular_nums()
-                            .text_color(base.fg_secondary),
-                    ),
-            ),
-        );
+        capsule = capsule.child(view().element_ref(font_anchor).child(pod_text_btn(
+            label,
+            Some(icons::info()),
+            font_popover_open.get(),
+            false,
+            theme,
+            move || font_popover_open.set(!font_popover_open.get_untracked()),
+        )));
     }
 
-    right = right.child(
-        text(format!("{}%", snap.zoom_percent))
-            .text_size(px(11.0))
-            .tabular_nums()
-            .text_color(base.fg_muted),
-    );
+    let cur_zoom = snap.zoom_percent;
+    let b_out = Arc::clone(&bridge);
+    let b_reset = Arc::clone(&bridge);
+    let b_in = bridge;
+
+    let zoom_well = sub_well(theme)
+        .child(pod_icon_btn(
+            icons::minus(),
+            false,
+            cur_zoom <= 50,
+            theme,
+            move || {
+                b_out.send(OfficeUiCommand::SetZoomPercent(
+                    cur_zoom.saturating_sub(15).max(50),
+                ))
+            },
+        ))
+        .child(
+            button()
+                .on_press(move || b_reset.send(OfficeUiCommand::FitZoomWidth))
+                .h(px(24.0))
+                .px(px(6.0))
+                .rounded(px(6.0))
+                .hover(move |s| s.bg(base.surface_hover))
+                .flex_row()
+                .items_center()
+                .child(
+                    text(format!("{cur_zoom}%"))
+                        .text_size(px(11.0))
+                        .tabular_nums()
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(base.fg_secondary),
+                ),
+        )
+        .child(pod_icon_btn(
+            icons::plus(),
+            false,
+            cur_zoom >= 300,
+            theme,
+            move || b_in.send(OfficeUiCommand::SetZoomPercent((cur_zoom + 15).min(300))),
+        ));
+
+    capsule.child(zoom_well).into_element()
+}
+
+/// Renders the active dock sub-popover floating directly above the center tool pod.
+pub fn render_dock_popover_overlay(
+    snap: &OfficeUiSnapshot,
+    kind: OfficeDockPopover,
+    dock_popover: Signal<OfficeDockPopover>,
+    theme: OfficeTheme,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let base = theme.base;
+    let sheet_idx = snap.active_sheet_index;
+    let range_a1 = active_xlsx_range_a1(snap);
+
+    let card: AnyElement = match kind {
+        OfficeDockPopover::None => return view().into_element(),
+        OfficeDockPopover::DocxParagraphStyle => {
+            let anchor = active_docx_paragraph_state(snap)
+                .map(|p| p.anchor)
+                .unwrap_or_else(|| "p0".to_owned());
+            let mut col = popover_card_shell(200.0, theme);
+            for (style_id, label) in [
+                ("Normal", locale.tr("Body text", "正文段落", "內文段落")),
+                (
+                    "Title",
+                    locale.tr("Document title", "文档主标题", "文件主標題"),
+                ),
+                (
+                    "Heading1",
+                    locale.tr("Heading 1", "一级章节 (H1)", "一級章節 (H1)"),
+                ),
+                (
+                    "Heading2",
+                    locale.tr("Heading 2", "二级章节 (H2)", "二級章節 (H2)"),
+                ),
+                (
+                    "Heading3",
+                    locale.tr("Heading 3", "三级章节 (H3)", "三級章節 (H3)"),
+                ),
+                ("Quote", locale.tr("Callout quote", "引用块", "引言區塊")),
+            ] {
+                let b = Arc::clone(&bridge);
+                let a = anchor.clone();
+                let sid = style_id.to_owned();
+                col = col.child(popover_item_btn(label, theme, move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::DocxSetParagraphStyle {
+                            anchor: a.clone(),
+                            style_id: sid.clone(),
+                        },
+                    ]));
+                }));
+            }
+            col.into_element()
+        }
+        OfficeDockPopover::XlsxFillColor => {
+            let mut row = view()
+                .p(px(8.0))
+                .rounded(px(12.0))
+                .bg(theme.island_bg)
+                .border_1()
+                .border_color(theme.island_rim)
+                .shadow_lg()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0));
+
+            for (hex_opt, swatch_rgb, label) in [
+                (None, 0x000000u32, locale.tr("Clear", "无底色", "無底色")),
+                (Some("#FEF3C7"), 0xFEF3C7, "Amber"),
+                (Some("#DBEAFE"), 0xDBEAFE, "Blue"),
+                (Some("#DCFCE7"), 0xDCFCE7, "Green"),
+                (Some("#FFE4E6"), 0xFFE4E6, "Rose"),
+                (Some("#F3E8FF"), 0xF3E8FF, "Violet"),
+                (Some("#E2E8F0"), 0xE2E8F0, "Slate"),
+            ] {
+                let b = Arc::clone(&bridge);
+                let r = range_a1.clone();
+                let clear = hex_opt.is_none();
+                let fill = Some(hex_opt.unwrap_or("none").to_owned());
+                let swatch: AnyElement = if clear {
+                    text(label)
+                        .text_size(px(11.0))
+                        .text_color(base.fg_secondary)
+                        .into_element()
+                } else {
+                    view()
+                        .size(px(18.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(swatch_rgb))
+                        .border_1()
+                        .border_color(theme.paper_border)
+                        .into_element()
+                };
+                row = row.child(
+                    button()
+                        .on_press(move || {
+                            dock_popover.set(OfficeDockPopover::None);
+                            b.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::XlsxPatchRangeStyle {
+                                    sheet_index: sheet_idx,
+                                    range_a1: r.clone(),
+                                    bold: None,
+                                    italic: None,
+                                    text_color: None,
+                                    fill_color: fill.clone(),
+                                    border_preset: None,
+                                    horizontal_align: None,
+                                    wrap_text: None,
+                                },
+                            ]));
+                        })
+                        .h(px(26.0))
+                        .px(px(if clear { 8.0 } else { 4.0 }))
+                        .rounded(px(7.0))
+                        .hover(move |s| s.bg(base.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(swatch),
+                );
+            }
+            row.into_element()
+        }
+        OfficeDockPopover::XlsxNumberFormat => {
+            let mut col = popover_card_shell(210.0, theme);
+            for (pattern, label) in [
+                ("General", locale.tr("General", "常规", "通用")),
+                (
+                    "#,##0.00",
+                    locale.tr("Decimal (1,234.56)", "千分位小数 (1,234.56)", "千分位小數"),
+                ),
+                (
+                    "#,##0",
+                    locale.tr("Integer (1,234)", "整数千分位 (1,234)", "整數千分位"),
+                ),
+                (
+                    "¥#,##0.00",
+                    locale.tr("Currency (¥)", "人民币货币 (¥)", "人民幣貨幣"),
+                ),
+                (
+                    "$#,##0.00",
+                    locale.tr("Currency ($)", "美元货币 ($)", "美元貨幣"),
+                ),
+                (
+                    "0.00%",
+                    locale.tr("Percentage (%)", "百分比 (0.00%)", "百分比"),
+                ),
+                (
+                    "yyyy-mm-dd",
+                    locale.tr("ISO Date", "日期 (yyyy-mm-dd)", "日期"),
+                ),
+            ] {
+                let b = Arc::clone(&bridge);
+                let r = range_a1.clone();
+                let pat = pattern.to_owned();
+                col = col.child(popover_item_btn(label, theme, move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxSetRangeNumberFormat {
+                            sheet_index: sheet_idx,
+                            range_a1: r.clone(),
+                            format_pattern: pat.clone(),
+                        },
+                    ]));
+                }));
+            }
+            col.into_element()
+        }
+        OfficeDockPopover::XlsxDataOps => {
+            let sort_range = if range_a1.contains(':') {
+                range_a1.clone()
+            } else if let Some(vp) = snap.xlsx_viewport.as_ref() {
+                let last_col =
+                    crate::xlsx_grid::col_index_to_letters(vp.total_cols.saturating_sub(1));
+                let last_row = vp.total_rows.max(2);
+                format!("A2:{last_col}{last_row}")
+            } else {
+                range_a1.clone()
+            };
+
+            let b_asc = Arc::clone(&bridge);
+            let r_asc = sort_range.clone();
+            let b_desc = Arc::clone(&bridge);
+            let r_desc = sort_range.clone();
+            let b_filter = Arc::clone(&bridge);
+            let r_filter = sort_range;
+            let next_filter = !snap.auto_filter_enabled;
+            let b_row = Arc::clone(&bridge);
+            let r_row = range_a1.clone();
+            let b_col = bridge;
+            let r_col = range_a1;
+
+            popover_card_shell(216.0, theme)
+                .child(popover_item_btn(
+                    locale.tr("Sort ascending (A → Z)", "按首列升序排列", "按首欄遞增排序"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_asc.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSortRange {
+                                sheet_index: sheet_idx,
+                                range_a1: r_asc.clone(),
+                                ascending: true,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr(
+                        "Sort descending (Z → A)",
+                        "按首列降序排列",
+                        "按首欄遞減排序",
+                    ),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_desc.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSortRange {
+                                sheet_index: sheet_idx,
+                                range_a1: r_desc.clone(),
+                                ascending: false,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Toggle auto-filter", "切换表头自动筛选", "切換表頭自動篩選"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_filter.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetAutoFilter {
+                                sheet_index: sheet_idx,
+                                range_a1: r_filter.clone(),
+                                enabled: next_filter,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Insert row above", "在上方插入一行", "在上方插入一列"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_row.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxInsertRows {
+                                sheet_index: sheet_idx,
+                                range_a1: r_row.clone(),
+                                before: true,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Insert column left", "在左侧插入一列", "在左側插入一欄"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_col.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxInsertColumns {
+                                sheet_index: sheet_idx,
+                                range_a1: r_col.clone(),
+                                before: true,
+                            },
+                        ]));
+                    },
+                ))
+                .into_element()
+        }
+        OfficeDockPopover::PptxInsertShape => {
+            let slide_idx = snap.active_page_or_slide;
+            let mut col = popover_card_shell(196.0, theme);
+            for (preset, text_seed, label) in [
+                (
+                    "roundRect",
+                    "核心结论",
+                    locale.tr("Rounded card", "圆角卡片矩形", "圓角卡片矩形"),
+                ),
+                (
+                    "rect",
+                    "模块标题",
+                    locale.tr("Rectangle", "标准矩形", "標準矩形"),
+                ),
+                (
+                    "ellipse",
+                    "重点",
+                    locale.tr("Ellipse badge", "椭圆节点", "橢圓節點"),
+                ),
+                (
+                    "rightArrow",
+                    "演进方向",
+                    locale.tr("Right arrow", "流向箭头", "流向箭頭"),
+                ),
+            ] {
+                let b = Arc::clone(&bridge);
+                let p = preset.to_owned();
+                let seed = text_seed.to_owned();
+                col = col.child(popover_item_btn(label, theme, move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::PptxAddPresetShape {
+                            slide_index: slide_idx,
+                            geometry: p.clone(),
+                            text: Some(seed.clone()),
+                            fill_color: Some("#EEF2FF".to_owned()),
+                        },
+                    ]));
+                }));
+            }
+            col.into_element()
+        }
+    };
 
     view()
-        .w_full()
-        .h(px(STATUS_BAR_HEIGHT_PX))
-        .px(px(12.0))
-        .flex_shrink_0()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(56.0))
+        .pointer_events(PointerEvents::BoxNone)
         .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .bg(base.card_surface)
-        .border_t_1()
-        .border_color(base.divider_border)
-        .child(left)
-        .child(right)
+        .justify_center()
+        .child(card)
         .into_element()
 }
 
-fn summary_location_label(snap: &OfficeUiSnapshot, doc: &OfficeDocumentSnapshot) -> String {
-    let locale = snap.locale;
-    match &doc.summary {
-        OfficeFormatSummary::Docx(d) => {
-            let page_total = snap.rendered_pages.len().max(1);
-            let cur = (snap.active_page_or_slide + 1).min(page_total);
-            locale.tr_fmt(
-                "Page {cur} / {total} · {paras} paragraphs · {tables} tables",
-                "第 {cur} / {total} 页 · {paras} 段落 · {tables} 表格",
-                "第 {cur} / {total} 頁 · {paras} 段落 · {tables} 表格",
-                &[
-                    ("cur", cur.to_string()),
-                    ("total", page_total.to_string()),
-                    ("paras", d.body_paragraphs.to_string()),
-                    ("tables", d.body_tables.to_string()),
-                ],
-            )
-        }
-        OfficeFormatSummary::Xlsx(x) => {
-            let sheet_label = x
-                .sheets
-                .get(snap.active_sheet_index)
-                .map(|s| format!("{} ({}×{})", s.name, s.total_rows, s.total_cols))
-                .unwrap_or_else(|| "Sheet".to_owned());
-            locale.tr_fmt(
-                "{sheet} · {count} sheets",
-                "{sheet} · 共 {count} 张工作表",
-                "{sheet} · 共 {count} 張工作表",
-                &[
-                    ("sheet", sheet_label),
-                    ("count", x.sheets.len().to_string()),
-                ],
-            )
-        }
-        OfficeFormatSummary::Pptx(p) => {
-            let total = p.slide_count.max(1);
-            let cur = (snap.active_page_or_slide + 1).min(total);
-            locale.tr_fmt(
-                "Slide {cur} / {total}",
-                "幻灯片 {cur} / {total}",
-                "投影片 {cur} / {total}",
-                &[("cur", cur.to_string()), ("total", total.to_string())],
-            )
-        }
-        OfficeFormatSummary::Metafile(m) => {
-            format!("{:?} · {}×{} px", m.kind, m.width_px, m.height_px)
-        }
-        OfficeFormatSummary::Ods(o) => locale.tr_fmt(
-            "ODS · {rows}×{cols} · {sheets} sheets",
-            "ODS · {rows}×{cols} · {sheets} 张工作表",
-            "ODS · {rows}×{cols} · {sheets} 張工作表",
-            &[
-                ("rows", o.active_sheet_rows.to_string()),
-                ("cols", o.active_sheet_cols.to_string()),
-                ("sheets", o.sheet_names.len().to_string()),
-            ],
-        ),
-        OfficeFormatSummary::Unsupported(u) => u.reason_code.clone(),
+// ---------------------------------------------------------------------------
+// Concentric Pod Building Blocks & State Helpers
+// ---------------------------------------------------------------------------
+
+fn toggle_dock_popover(
+    dock_popover: Signal<OfficeDockPopover>,
+    target: OfficeDockPopover,
+    ai_popover_open: Signal<bool>,
+    note_popover_open: Signal<bool>,
+) {
+    ai_popover_open.set(false);
+    note_popover_open.set(false);
+    if dock_popover.get_untracked() == target {
+        dock_popover.set(OfficeDockPopover::None);
+    } else {
+        dock_popover.set(target);
     }
+}
+
+fn floating_pod_shell(theme: OfficeTheme) -> nsh_core::element::View {
+    view()
+        .h(px(36.0))
+        .p(px(4.0))
+        .rounded(px(13.0))
+        .bg(theme.island_bg)
+        .border_1()
+        .border_color(theme.island_rim)
+        .shadow_lg()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+}
+
+fn sub_well(theme: OfficeTheme) -> nsh_core::element::View {
+    view()
+        .h(px(28.0))
+        .p(px(2.0))
+        .rounded(px(9.0))
+        .bg(theme.sub_well_bg)
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+}
+
+fn pod_icon_btn(
+    icon: nsh_core::element::ImageSrc,
+    active: bool,
+    disabled: bool,
+    theme: OfficeTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let base = theme.base;
+    let bg = if active {
+        theme.island_bg
+    } else {
+        rgba(0x00000000).into()
+    };
+    let fg = if disabled {
+        vibex_nsh_ui::with_alpha(base.fg_muted, 0.42)
+    } else if active {
+        base.primary
+    } else {
+        base.fg_secondary
+    };
+    button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .size(px(24.0))
+        .rounded(px(7.0))
+        .bg(bg)
+        .hover(move |s| {
+            if disabled || active {
+                s
+            } else {
+                s.bg(base.surface_hover)
+            }
+        })
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .child(svg(icon).size(px(13.0)).flex_shrink_0().text_color(fg))
+        .into_element()
+}
+
+fn pod_text_btn(
+    label: impl Into<String>,
+    icon: Option<nsh_core::element::ImageSrc>,
+    active: bool,
+    disabled: bool,
+    theme: OfficeTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let base = theme.base;
+    let bg = if active {
+        theme.island_bg
+    } else {
+        rgba(0x00000000).into()
+    };
+    let fg = if disabled {
+        vibex_nsh_ui::with_alpha(base.fg_muted, 0.42)
+    } else if active {
+        base.fg
+    } else {
+        base.fg_secondary
+    };
+    let mut btn = button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .bg(bg)
+        .hover(move |s| {
+            if disabled || active {
+                s
+            } else {
+                s.bg(base.surface_hover)
+            }
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(4.5));
+
+    if let Some(ic) = icon {
+        btn = btn.child(
+            svg(ic)
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(if active { base.primary } else { fg }),
+        );
+    }
+
+    btn.child(
+        text(label.into())
+            .text_size(px(11.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(fg),
+    )
+    .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pod_monogram_btn(
+    glyph: &'static str,
+    bold_glyph: bool,
+    italic_glyph: bool,
+    underline_glyph: bool,
+    active: bool,
+    disabled: bool,
+    theme: OfficeTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let base = theme.base;
+    let bg = if active {
+        theme.selection_wash
+    } else {
+        rgba(0x00000000).into()
+    };
+    let fg = if disabled {
+        vibex_nsh_ui::with_alpha(base.fg_muted, 0.42)
+    } else if active {
+        base.primary
+    } else {
+        base.fg_secondary
+    };
+    let mut label = text(glyph).text_size(px(12.0)).text_color(fg);
+    if bold_glyph || active {
+        label = label.font_weight(FontWeight::BOLD);
+    }
+    if italic_glyph {
+        label = label.italic();
+    }
+    if underline_glyph {
+        label = label.underline();
+    }
+    button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .size(px(24.0))
+        .rounded(px(7.0))
+        .bg(bg)
+        .hover(move |s| {
+            if disabled || active {
+                s
+            } else {
+                s.bg(base.surface_hover)
+            }
+        })
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .child(label)
+        .into_element()
+}
+
+fn render_ai_pod_trigger(
+    label: &str,
+    ai_popover_open: Signal<bool>,
+    note_popover_open: Signal<bool>,
+    dock_popover: Signal<OfficeDockPopover>,
+    theme: OfficeTheme,
+) -> AnyElement {
+    let base = theme.base;
+    let is_open = ai_popover_open.get();
+    button()
+        .on_press(move || {
+            dock_popover.set(OfficeDockPopover::None);
+            note_popover_open.set(false);
+            ai_popover_open.set(!ai_popover_open.get_untracked());
+        })
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(9.0))
+        .bg(if is_open {
+            base.primary
+        } else {
+            theme.ai_pill_bg
+        })
+        .border_1()
+        .border_color(if is_open {
+            base.primary
+        } else {
+            theme.ai_pill_border
+        })
+        .hover(move |s| {
+            if is_open {
+                s
+            } else {
+                s.bg(theme.selection_wash)
+            }
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            svg(icons::sparkles())
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(if is_open {
+                    base.primary_fg
+                } else {
+                    base.primary
+                }),
+        )
+        .child(
+            text(label.to_owned())
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if is_open {
+                    base.primary_fg
+                } else {
+                    base.primary
+                }),
+        )
+        .into_element()
+}
+
+fn popover_card_shell(width: f32, theme: OfficeTheme) -> nsh_core::element::View {
+    view()
+        .w(px(width))
+        .p(px(6.0))
+        .rounded(px(12.0))
+        .bg(theme.island_bg)
+        .border_1()
+        .border_color(theme.island_rim)
+        .shadow_lg()
+        .flex_col()
+        .gap(px(2.0))
+}
+
+fn popover_item_btn(label: &str, theme: OfficeTheme, on_press: impl Fn() + 'static) -> AnyElement {
+    let base = theme.base;
+    button()
+        .on_press(on_press)
+        .w_full()
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded(px(7.0))
+        .hover(move |s| s.bg(base.surface_hover))
+        .flex_row()
+        .items_center()
+        .child(
+            text(label.to_owned())
+                .text_size(px(12.0))
+                .text_color(base.fg)
+                .truncate(),
+        )
+        .into_element()
+}
+
+struct ActiveDocxParaMeta {
+    anchor: String,
+    heading_level: Option<u8>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+fn active_docx_paragraph_state(snap: &OfficeUiSnapshot) -> Option<ActiveDocxParaMeta> {
+    let blocks = &snap.outline.as_ref()?.docx_blocks;
+    let selected_anchor = snap.selection.as_ref().map(|s| s.anchor.as_str());
+    selected_anchor
+        .and_then(|target| {
+            blocks.iter().find_map(|b| match b {
+                OfficeDocxFlowBlock::Paragraph {
+                    anchor,
+                    heading_level,
+                    bold,
+                    italic,
+                    underline,
+                    strike,
+                    ..
+                } if anchor == target => Some(ActiveDocxParaMeta {
+                    anchor: anchor.clone(),
+                    heading_level: *heading_level,
+                    bold: *bold,
+                    italic: *italic,
+                    underline: *underline,
+                    strike: *strike,
+                }),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            blocks.iter().find_map(|b| match b {
+                OfficeDocxFlowBlock::Paragraph {
+                    anchor,
+                    heading_level,
+                    bold,
+                    italic,
+                    underline,
+                    strike,
+                    ..
+                } => Some(ActiveDocxParaMeta {
+                    anchor: anchor.clone(),
+                    heading_level: *heading_level,
+                    bold: *bold,
+                    italic: *italic,
+                    underline: *underline,
+                    strike: *strike,
+                }),
+                _ => None,
+            })
+        })
+}
+
+pub(crate) fn active_xlsx_range_a1(snap: &OfficeUiSnapshot) -> String {
+    snap.selection
+        .as_ref()
+        .map(|s| {
+            s.anchor
+                .rsplit_once('!')
+                .map(|(_, coord)| coord.to_owned())
+                .unwrap_or_else(|| s.anchor.clone())
+        })
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "A1".to_owned())
+}
+
+fn active_xlsx_row_col_zero_based(snap: &OfficeUiSnapshot) -> (u32, u32) {
+    let range = active_xlsx_range_a1(snap);
+    let head = range
+        .split(':')
+        .next()
+        .unwrap_or("A1")
+        .trim_start_matches('$');
+    let mut col: u32 = 0;
+    let mut seen_letter = false;
+    let mut digits = String::new();
+    for ch in head.chars() {
+        if ch.is_ascii_alphabetic() && digits.is_empty() {
+            seen_letter = true;
+            col = col * 26 + u32::from(ch.to_ascii_uppercase() as u8 - b'A' + 1);
+        } else if ch.is_ascii_digit() {
+            digits.push(ch);
+        }
+    }
+    let col_idx = if seen_letter {
+        col.saturating_sub(1)
+    } else {
+        0
+    };
+    let row_idx = digits
+        .parse::<u32>()
+        .ok()
+        .and_then(|r| r.checked_sub(1))
+        .unwrap_or(0);
+    (row_idx, col_idx)
+}
+
+fn active_xlsx_cell_state(snap: &OfficeUiSnapshot) -> Option<&vibex_core::OfficeViewportCell> {
+    let (row, col) = active_xlsx_row_col_zero_based(snap);
+    snap.xlsx_viewport
+        .as_ref()?
+        .cells
+        .iter()
+        .find(|c| c.row == row && c.col == col)
 }

@@ -11,7 +11,7 @@ use vibex_nsh_ui::{empty_state, ghost_btn, icons, secondary_btn};
 
 use crate::{
     bridge::{OfficeBridge, OfficeMetafileBackdrop, OfficeUiCommand, OfficeUiSnapshot},
-    theme::OfficeTheme,
+    theme::{FLOATING_BOTTOM_CLEARANCE_PX, OfficeTheme},
 };
 
 pub fn render_metafile_stage(
@@ -148,7 +148,9 @@ pub fn render_metafile_stage(
             scroll().flex_1().w_full().child(
                 view()
                     .w_full()
-                    .p(px(24.0))
+                    .pt(px(24.0))
+                    .pb(px(FLOATING_BOTTOM_CLEARANCE_PX + 20.0))
+                    .px(px(24.0))
                     .flex_col()
                     .items_center()
                     .child(vector_card),

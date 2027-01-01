@@ -181,6 +181,7 @@ impl XlsxEngineSession {
             items,
             next_cursor,
             total_items: total,
+            docx_blocks: Vec::new(),
         })
     }
 
@@ -292,6 +293,14 @@ impl XlsxEngineSession {
                         .as_ref()
                         .and_then(|f| f.horizontal_alignment)
                         .map(|align| format!("{align:?}").to_ascii_lowercase());
+                    let wrap_text = fmt
+                        .as_ref()
+                        .and_then(|f| f.text_wrapping)
+                        .is_some_and(|w| matches!(w, betteroffice_xlsx::TextWrapping::Wrap));
+                    let has_border = fmt
+                        .as_ref()
+                        .and_then(|f| f.border_preset)
+                        .is_some_and(|b| !matches!(b, betteroffice_xlsx::BorderPreset::None));
 
                     let merge_span = merges.iter().find_map(|m| {
                         (m.start == cell_ref).then(|| {
@@ -316,6 +325,8 @@ impl XlsxEngineSession {
                         fill_color,
                         horizontal_align,
                         merge_span,
+                        wrap_text,
+                        has_border,
                     });
                 }
             }
@@ -570,6 +581,149 @@ impl XlsxEngineSession {
                         Err(e) => Err(e),
                     }
                 }
+                OfficeEditOperation::XlsxPatchRangeStyle {
+                    sheet_index,
+                    range_a1,
+                    bold,
+                    italic,
+                    text_color,
+                    fill_color,
+                    border_preset,
+                    horizontal_align,
+                    wrap_text,
+                } => {
+                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => {
+                            let mut patch = serde_json::Map::new();
+                            let mut clear = Vec::<&str>::new();
+                            if let Some(b) = bold {
+                                patch.insert("bold".to_owned(), json!(b));
+                            }
+                            if let Some(it) = italic {
+                                patch.insert("italic".to_owned(), json!(it));
+                            }
+                            if let Some(tc) = text_color {
+                                if tc.trim().is_empty() || tc.eq_ignore_ascii_case("none") {
+                                    clear.push("textColor");
+                                } else {
+                                    patch.insert("textColor".to_owned(), json!(tc));
+                                }
+                            }
+                            if let Some(fc) = fill_color {
+                                if fc.trim().is_empty() || fc.eq_ignore_ascii_case("none") {
+                                    clear.push("fillColor");
+                                } else {
+                                    patch.insert("fillColor".to_owned(), json!(fc));
+                                }
+                            }
+                            if let Some(bp) = border_preset {
+                                patch.insert(
+                                    "border".to_owned(),
+                                    json!({
+                                        "preset": bp,
+                                        "style": "solid",
+                                    }),
+                                );
+                            }
+                            if let Some(ha) = horizontal_align {
+                                patch.insert("horizontalAlignment".to_owned(), json!(ha));
+                            }
+                            if let Some(wrap) = wrap_text {
+                                patch.insert(
+                                    "textWrapping".to_owned(),
+                                    json!(if *wrap { "wrap" } else { "overflow" }),
+                                );
+                            }
+                            if !clear.is_empty() {
+                                patch.insert("clear".to_owned(), json!(clear));
+                            }
+                            self.run_xlsx_batch_step(
+                                anchor,
+                                json!({
+                                    "op": "patchStyle",
+                                    "target": {
+                                        "sheetId": sheet_id_str,
+                                        "range": { "kind": "a1", "a1": range_a1 },
+                                    },
+                                    "patch": patch,
+                                }),
+                            )
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                OfficeEditOperation::XlsxSetAutoFilter {
+                    sheet_index,
+                    range_a1,
+                    enabled,
+                } => {
+                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "setAutoFilter",
+                                "target": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": range_a1 },
+                                },
+                                "enabled": *enabled,
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                OfficeEditOperation::XlsxInsertRows {
+                    sheet_index,
+                    range_a1,
+                    before,
+                } => {
+                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "insertRows",
+                                "target": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": range_a1 },
+                                },
+                                "position": if *before { "before" } else { "after" },
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                OfficeEditOperation::XlsxInsertColumns {
+                    sheet_index,
+                    range_a1,
+                    before,
+                } => {
+                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "insertColumns",
+                                "target": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": range_a1 },
+                                },
+                                "position": if *before { "before" } else { "after" },
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                OfficeEditOperation::XlsxSortRange {
+                    sheet_index,
+                    range_a1,
+                    ascending,
+                } => {
+                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    self.sort_xlsx_range(*sheet_index, range_a1, *ascending, anchor)
+                }
                 _ => Err(Box::new((
                     String::new(),
                     VibexError::validation(
@@ -666,6 +820,91 @@ impl XlsxEngineSession {
                 VibexError::capability(office_codes::EDIT_REFUSED, refusal.failure.message),
             ))),
         }
+    }
+
+    fn sort_xlsx_range(
+        &mut self,
+        sheet_index: usize,
+        range_a1: &str,
+        ascending: bool,
+        anchor: String,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let sheet_id_str = self.resolve_sheet_batch_id(sheet_index, &anchor)?;
+        let sheet_id = SheetId(sheet_index as u32);
+        let range = CellRange::parse_a1(range_a1).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 range for sorting",
+                ),
+            ))
+        })?;
+        let r_start = range.start.row;
+        let r_end = range.end.row;
+        let c_start = range.start.col;
+        let c_end = range.end.col;
+        if r_end <= r_start {
+            return Ok((0, 0));
+        }
+
+        let mut rows_with_keys: Vec<(Option<f64>, String, Vec<String>)> =
+            Vec::with_capacity((r_end - r_start + 1) as usize);
+        let sheet = self
+            .workbook
+            .sheet(sheet_id)
+            .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+
+        for r in r_start..=r_end {
+            let mut row_inputs = Vec::with_capacity((c_end - c_start + 1) as usize);
+            let mut key_num = None;
+            let mut key_txt = String::new();
+            for c in c_start..=c_end {
+                let cell_ref = CellRef::new(r, c);
+                let input_str = self
+                    .workbook
+                    .cell(sheet_id, cell_ref)
+                    .map(|edit| edit.input)
+                    .unwrap_or_default();
+                if c == c_start {
+                    if let Some(mc) = sheet.cell(cell_ref) {
+                        match &mc.value {
+                            CellValue::Number { value } => key_num = Some(*value),
+                            CellValue::Text { value } => key_txt = value.to_lowercase(),
+                            _ => key_txt = input_str.to_lowercase(),
+                        }
+                    } else {
+                        key_txt = input_str.to_lowercase();
+                    }
+                }
+                row_inputs.push(input_str);
+            }
+            rows_with_keys.push((key_num, key_txt, row_inputs));
+        }
+
+        rows_with_keys.sort_by(|a, b| {
+            let ord = match (a.0, b.0) {
+                (Some(na), Some(nb)) => na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.1.cmp(&b.1),
+            };
+            if ascending { ord } else { ord.reverse() }
+        });
+
+        let sorted_matrix: Vec<Vec<String>> =
+            rows_with_keys.into_iter().map(|(_, _, row)| row).collect();
+        self.run_xlsx_batch_step(
+            anchor,
+            json!({
+                "op": "setCellInputs",
+                "target": {
+                    "sheetId": sheet_id_str,
+                    "range": { "kind": "a1", "a1": range_a1 },
+                },
+                "inputs": sorted_matrix,
+            }),
+        )
     }
 
     pub fn step_history(&mut self, redo: bool) -> VibexResult<bool> {

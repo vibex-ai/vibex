@@ -91,6 +91,7 @@ impl OdsReadOnlyWorkbook {
             items,
             next_cursor,
             total_items: total,
+            docx_blocks: Vec::new(),
         }
     }
 
@@ -151,6 +152,8 @@ impl OdsReadOnlyWorkbook {
                     fill_color: None,
                     horizontal_align: None,
                     merge_span: None,
+                    wrap_text: false,
+                    has_border: false,
                 });
             }
         }

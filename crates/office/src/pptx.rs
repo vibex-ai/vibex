@@ -1,6 +1,7 @@
 use betteroffice_pptx::{
-    EditCtx, OpenOptions, PngTarget, PptxExportOptions, Presentation, RenderOptions, ShapeDraft,
-    ShapeRect, TextParagraphDraft, TextRunDraft, TextStyle, font_substitutions,
+    EditCtx, OpenOptions, PngTarget, PptxExportOptions, Presentation, PresetShapeDraft,
+    RenderOptions, ShapeDraft, ShapeRect, TextParagraphDraft, TextRunDraft, TextStyle,
+    TextStylePatch, font_substitutions,
 };
 use vibex_core::{
     OFFICE_MAX_EDIT_BATCH_STEPS, OfficeEditOperation, OfficeEditOutcome, OfficeEditRefusal,
@@ -162,6 +163,7 @@ impl PptxEngineSession {
             items,
             next_cursor,
             total_items: total,
+            docx_blocks: Vec::new(),
         })
     }
 
@@ -374,24 +376,31 @@ impl PptxEngineSession {
                         ),
                     )
                 })?;
+                let inherited_para = story.paragraphs.first();
+                let inherited_align = inherited_para.and_then(|p| p.alignment.clone());
+                let inherited_style = inherited_para
+                    .and_then(|p| p.runs.first())
+                    .map(|r| r.style.clone())
+                    .unwrap_or_default();
+
                 let drafts: Vec<TextParagraphDraft> = if paragraphs.is_empty() {
                     vec![TextParagraphDraft {
-                        alignment: None,
+                        alignment: inherited_align,
                         bullet: None,
                         runs: vec![TextRunDraft {
                             text: String::new(),
-                            style: TextStyle::default(),
+                            style: inherited_style,
                         }],
                     }]
                 } else {
                     paragraphs
                         .iter()
                         .map(|line| TextParagraphDraft {
-                            alignment: None,
+                            alignment: inherited_align.clone(),
                             bullet: None,
                             runs: vec![TextRunDraft {
                                 text: line.clone(),
-                                style: TextStyle::default(),
+                                style: inherited_style.clone(),
                             }],
                         })
                         .collect()
@@ -526,6 +535,236 @@ impl PptxEngineSession {
                     .map(|_| ())
                     .map_err(|e| step_err(anchor, map_pptx_error(&e)))
             }
+            OfficeEditOperation::PptxPatchShapeStyle {
+                slide_index,
+                shape_id,
+                font_size_pt,
+                bold,
+                italic,
+                underline,
+                text_color,
+                fill_color,
+                alignment,
+            } => {
+                let anchor = format!("slide-{}/shape-{shape_id}", slide_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*slide_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let normalized_shape_id = shape_id.strip_prefix("shape-").unwrap_or(shape_id);
+                let shape = slide
+                    .shapes
+                    .iter()
+                    .find(|s| s.id == normalized_shape_id || s.name == normalized_shape_id)
+                    .ok_or_else(|| {
+                        step_err(
+                            anchor.clone(),
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Shape identifier was not found on the target slide",
+                            ),
+                        )
+                    })?;
+
+                if let Some(fill) = fill_color {
+                    let fill_opt = (!fill.trim().is_empty() && !fill.eq_ignore_ascii_case("none"))
+                        .then_some(fill.as_str());
+                    self.presentation
+                        .set_shape_fill(ctx, &slide.id, &shape.id, fill_opt)
+                        .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                }
+
+                if let Some(story) = shape.text_stories.first() {
+                    let total_chars: u32 = story
+                        .paragraphs
+                        .iter()
+                        .enumerate()
+                        .map(|(pi, p)| {
+                            let run_chars: u32 = p
+                                .runs
+                                .iter()
+                                .map(|r| r.text.encode_utf16().count() as u32)
+                                .sum();
+                            run_chars + u32::from(pi > 0)
+                        })
+                        .sum();
+                    if total_chars > 0
+                        && (font_size_pt.is_some()
+                            || bold.is_some()
+                            || italic.is_some()
+                            || underline.is_some()
+                            || text_color.is_some())
+                    {
+                        let patch = TextStylePatch {
+                            bold: *bold,
+                            italic: *italic,
+                            font_size_pt: font_size_pt.map(f64::from),
+                            color: text_color.clone(),
+                            font_family: None,
+                            underline: underline.map(|u| {
+                                if u {
+                                    "sng".to_owned()
+                                } else {
+                                    "none".to_owned()
+                                }
+                            }),
+                            strike: None,
+                            spacing_pt: None,
+                            baseline_pct: None,
+                        };
+                        self.presentation
+                            .format_text(ctx, &story.id, 0, total_chars, &patch)
+                            .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                    }
+                    if let Some(align) = alignment {
+                        self.presentation
+                            .set_paragraph_alignment(
+                                ctx,
+                                &story.id,
+                                0,
+                                total_chars,
+                                Some(align.as_str()),
+                            )
+                            .map_err(|e| step_err(anchor, map_pptx_error(&e)))?;
+                    }
+                }
+                Ok(())
+            }
+            OfficeEditOperation::PptxAddPresetShape {
+                slide_index,
+                geometry,
+                text,
+                fill_color,
+            } => {
+                let anchor = format!("slide-{}", slide_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*slide_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let model = self.presentation.model();
+                let w = model.width_emu.max(1_000_000);
+                let h = model.height_emu.max(1_000_000);
+                let draft = PresetShapeDraft {
+                    name: format!("Shape {}", slide.shapes.len() + 1),
+                    geometry: geometry.clone(),
+                    rect: ShapeRect {
+                        x: w / 4,
+                        y: h / 4,
+                        width: w / 3,
+                        height: h / 4,
+                    },
+                    fill: fill_color.clone().or_else(|| Some("#3B82F6".to_owned())),
+                    text: text.clone(),
+                    style: None,
+                    text_anchor: None,
+                };
+                self.presentation
+                    .add_shape(ctx, &slide.id, &draft)
+                    .map(|_| ())
+                    .map_err(|e| step_err(anchor, map_pptx_error(&e)))
+            }
+            OfficeEditOperation::PptxTransformShape {
+                slide_index,
+                shape_id,
+                x_pt,
+                y_pt,
+                width_pt,
+                height_pt,
+            } => {
+                let anchor = format!("slide-{}/shape-{shape_id}", slide_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*slide_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let normalized_shape_id = shape_id.strip_prefix("shape-").unwrap_or(shape_id);
+                let shape = slide
+                    .shapes
+                    .iter()
+                    .find(|s| s.id == normalized_shape_id || s.name == normalized_shape_id)
+                    .ok_or_else(|| {
+                        step_err(
+                            anchor.clone(),
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Shape identifier was not found on the target slide",
+                            ),
+                        )
+                    })?;
+                let rect = ShapeRect {
+                    x: (*x_pt as f64 * EMU_PER_POINT).round() as i64,
+                    y: (*y_pt as f64 * EMU_PER_POINT).round() as i64,
+                    width: ((*width_pt).max(12) as f64 * EMU_PER_POINT).round() as i64,
+                    height: ((*height_pt).max(12) as f64 * EMU_PER_POINT).round() as i64,
+                };
+                self.presentation
+                    .set_shape_rect(ctx, &slide.id, &shape.id, rect)
+                    .map(|_| ())
+                    .map_err(|e| step_err(anchor, map_pptx_error(&e)))
+            }
+            OfficeEditOperation::PptxDeleteShape {
+                slide_index,
+                shape_id,
+            } => {
+                let anchor = format!("slide-{}/shape-{shape_id}", slide_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*slide_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let normalized_shape_id = shape_id.strip_prefix("shape-").unwrap_or(shape_id);
+                let shape = slide
+                    .shapes
+                    .iter()
+                    .find(|s| s.id == normalized_shape_id || s.name == normalized_shape_id)
+                    .ok_or_else(|| {
+                        step_err(
+                            anchor.clone(),
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Shape identifier was not found on the target slide",
+                            ),
+                        )
+                    })?;
+                self.presentation
+                    .remove_shape(ctx, &slide.id, &shape.id)
+                    .map(|_| ())
+                    .map_err(|e| step_err(anchor, map_pptx_error(&e)))
+            }
             _ => Err(step_err(
                 String::new(),
                 VibexError::validation(
@@ -589,6 +828,27 @@ impl PptxEngineSession {
                     ((shape.width.max(0) as f64 / slide_w_emu) * rendered.width as f64) as f32;
                 let height_px =
                     ((shape.height.max(0) as f64 / slide_h_emu) * rendered.height as f64) as f32;
+                let shape_text = collect_shape_text(shape);
+                let first_run_style = shape
+                    .text_stories
+                    .first()
+                    .and_then(|st| st.paragraphs.first())
+                    .and_then(|p| p.runs.first())
+                    .map(|r| &r.style);
+                let font_size_pt = first_run_style
+                    .and_then(|s| s.font_size_pt)
+                    .map(|sz| sz as f32);
+                let bold = first_run_style.and_then(|s| s.bold).unwrap_or(false);
+                let italic = first_run_style.and_then(|s| s.italic).unwrap_or(false);
+                let text_color = first_run_style.and_then(|s| s.color.clone());
+                let human_label = if !shape_text.is_empty() {
+                    Some(truncate(&shape_text, 32))
+                } else if !shape.name.trim().is_empty() {
+                    Some(shape.name.clone())
+                } else {
+                    None
+                };
+
                 interactive_boxes.push(OfficeHitBox {
                     anchor: format!("slide-{}/shape-{}", slide_index + 1, shape.id),
                     kind: OfficeHitBoxKind::Shape,
@@ -597,6 +857,13 @@ impl PptxEngineSession {
                     width_px,
                     height_px,
                     editable: !shape.text_stories.is_empty(),
+                    label: human_label,
+                    text_excerpt: (!shape_text.is_empty()).then(|| truncate(&shape_text, 160)),
+                    font_size_pt,
+                    bold,
+                    italic,
+                    text_color,
+                    fill_color: None,
                 });
             }
         }

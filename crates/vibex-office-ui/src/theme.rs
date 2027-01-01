@@ -1,24 +1,35 @@
 //! Semantic theme tokens for `vibex-office-ui`, derived strictly from
-//! [`vibex_nsh_ui::NshTheme`] with audited document-data paper/checkerboard
-//! surfaces for faithful print and vector metafile inspection.
+//! [`vibex_nsh_ui::NshTheme`] with concentric floating-island and sub-well
+//! surfaces across all 36 built-in light and dark themes.
 
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{NshTheme, mix_hsla, with_alpha};
 
 use crate::bridge::{OfficeMetafileBackdrop, OfficeUiSnapshot};
 
-pub const TOOLBAR_HEIGHT_PX: f32 = 38.0;
+pub const TOOLBAR_HEIGHT_PX: f32 = 40.0;
 pub const FORMULA_BAR_HEIGHT_PX: f32 = 30.0;
 pub const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
-pub const NAVIGATOR_WIDTH_PX: f32 = 236.0;
-pub const REVIEW_DRAWER_WIDTH_PX: f32 = 324.0;
+pub const FLOATING_EDGE_INSET_PX: f32 = 12.0;
+pub const FLOATING_BOTTOM_CLEARANCE_PX: f32 = 68.0;
+pub const NAVIGATOR_WIDTH_PX: f32 = 204.0;
+pub const REVIEW_DRAWER_WIDTH_PX: f32 = 292.0;
 pub const COMPACT_BREAKPOINT_PX: f32 = 860.0;
 
 #[derive(Clone, Copy)]
 pub struct OfficeTheme {
     pub base: NshTheme,
-    /// Recessed stage surround behind document pages or slides.
+    /// Full-bleed recessed spatial canvas ground behind pages, slides, and floating islands.
     pub stage_well_bg: Hsla,
+    /// Elevated rounded floating island surface (`Left Card`, `Right Review Card`, `Bottom Pods`).
+    pub island_bg: Hsla,
+    /// Specular hairline rim separating floating islands cleanly from light and dark grounds.
+    pub island_rim: Hsla,
+    /// Concentric inner sub-well surface inside mode capsules and floating tool pods.
+    pub sub_well_bg: Hsla,
+    /// Subtle accent fill for the AI co-authoring action inside the bottom floating pod.
+    pub ai_pill_bg: Hsla,
+    pub ai_pill_border: Hsla,
     /// Audited print-paper / white slide canvas surface (document content ground).
     pub paper_surface: Hsla,
     pub paper_border: Hsla,
@@ -45,11 +56,29 @@ impl OfficeTheme {
             None => NshTheme::for_mode(snap.dark_mode),
         };
         let stage_well_bg = if base.dark {
-            mix_hsla(base.canvas_bg, rgb(0x000000).into(), 0.18)
+            mix_hsla(base.canvas_bg, base.fg, 0.03)
         } else {
-            mix_hsla(base.canvas_bg, base.fg, 0.035)
+            mix_hsla(base.canvas_bg, base.fg, 0.04)
         };
-        // Document pages and slides preserve authored light print fidelity while
+        let island_bg = if base.dark {
+            mix_hsla(base.card_surface, base.fg, 0.025)
+        } else {
+            base.card_surface
+        };
+        let island_rim = if base.dark {
+            with_alpha(base.fg, 0.15)
+        } else {
+            with_alpha(base.fg, 0.12)
+        };
+        let sub_well_bg = if base.dark {
+            mix_hsla(base.canvas_bg, base.fg, 0.055)
+        } else {
+            mix_hsla(base.canvas_bg, base.fg, 0.05)
+        };
+        let ai_pill_bg = with_alpha(base.primary, if base.dark { 0.20 } else { 0.13 });
+        let ai_pill_border = with_alpha(base.primary, if base.dark { 0.42 } else { 0.32 });
+
+        // Document print pages and slides preserve authored light print fidelity while
         // sitting cleanly on a subtle hairline border in both appearances.
         let paper_surface: Hsla = rgb(0xFFFFFF).into();
         let paper_border = if base.dark {
@@ -61,6 +90,11 @@ impl OfficeTheme {
         Self {
             base,
             stage_well_bg,
+            island_bg,
+            island_rim,
+            sub_well_bg,
+            ai_pill_bg,
+            ai_pill_border,
             paper_surface,
             paper_border,
             selection_border: base.primary,

@@ -11,9 +11,9 @@ use nsh_core::{
 };
 use vibex_core::{
     OfficeCreateKind, OfficeDocumentSnapshot, OfficeEditOperation, OfficeEditRefusal,
-    OfficeExportFormat, OfficeGitDiffSummary, OfficeHitBox, OfficeMetafilePayload,
-    OfficeOutlinePage, OfficeProposalDecision, OfficeProposalDiffRender, OfficeProposalId,
-    OfficeRenderedImage, OfficeSearchPage, OfficeSheetViewport,
+    OfficeEngineFamily, OfficeExportFormat, OfficeGitDiffSummary, OfficeHitBox,
+    OfficeMetafilePayload, OfficeOutlinePage, OfficeProposalDecision, OfficeProposalDiffRender,
+    OfficeProposalId, OfficeRenderedImage, OfficeSearchPage, OfficeSheetViewport,
 };
 use vibex_nsh_ui::{NshLocale, NshThemePalette, NshUiAppearance};
 
@@ -61,14 +61,66 @@ impl<T: ?Sized> Deref for PtrEqArc<T> {
     }
 }
 
-/// Operating mode of the Office NSH surface.
+/// Top-level surface host mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OfficeSurfaceMode {
-    /// Standard interactive viewing, selection grounding, and proposal review.
+    /// Spatial document workbench (`Read` · `Review` · `Edit`).
     #[default]
     Workbench,
     /// Two-tab Git Changes diff surface (`Semantic changes` | `Visual compare`).
     GitDiff,
+}
+
+/// Center 3-mode workflow selector (`阅读` · `审阅` · `编辑`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficeInteractionMode {
+    /// Distraction-free reading, copying, filtering, and presentation playback.
+    Read,
+    /// Unified review workflow combining AI lossless proposals and anchored notes.
+    Review,
+    /// Direct in-place editing, formatting, and element authoring.
+    #[default]
+    Edit,
+}
+
+/// DOCX canvas presentation mode (`阅读流` vs `A4 纸张`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficeDocxViewLayout {
+    /// Theme-adaptive centered rich reading & editing column.
+    #[default]
+    AdaptiveFlow,
+    /// Paginated print-fidelity rasterized paper sheets.
+    PrintPages,
+}
+
+/// PPTX canvas presentation mode (`单页画布` / `分镜墙` / `放映`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficePptxViewLayout {
+    #[default]
+    SingleSlide,
+    SlideWall,
+    Presentation,
+}
+
+/// Filter inside the Review floating island & Review bottom capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OfficeReviewFilter {
+    #[default]
+    All,
+    Proposals,
+    Notes,
+}
+
+/// User-authored anchored review note staged for OOXML persistence or batch
+/// dispatch to the active Project/Bot conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficeReviewNote {
+    pub id: u32,
+    pub anchor: String,
+    pub target_label: String,
+    pub text: String,
+    pub page_or_slide: Option<usize>,
+    pub sheet_index: Option<usize>,
 }
 
 /// Active tab inside [`OfficeSurfaceMode::GitDiff`].
@@ -216,6 +268,10 @@ pub struct OfficeUiSnapshot {
     pub appearance: NshUiAppearance,
     pub compact_mode: bool,
     pub mode: OfficeSurfaceMode,
+    pub interaction_mode: OfficeInteractionMode,
+    pub docx_layout: OfficeDocxViewLayout,
+    pub pptx_layout: OfficePptxViewLayout,
+    pub review_filter: OfficeReviewFilter,
     pub phase: OfficeContentPhase,
 
     pub display_title: String,
@@ -231,6 +287,7 @@ pub struct OfficeUiSnapshot {
     pub active_proposal_diff: Option<PtrEqArc<OfficePreparedProposalDiff>>,
     pub git_diff: Option<PtrEqArc<OfficeGitDiffSummary>>,
     pub git_base_pages: PtrEqArc<[OfficeRenderedPageEntry]>,
+    pub review_notes: PtrEqArc<[OfficeReviewNote]>,
 
     pub active_page_or_slide: usize,
     pub active_sheet_index: usize,
@@ -239,6 +296,7 @@ pub struct OfficeUiSnapshot {
     pub review_drawer_open: bool,
     pub speaker_notes_open: bool,
     pub form_fill_highlight: bool,
+    pub auto_filter_enabled: bool,
     pub find_open: bool,
     pub search_query: String,
     pub active_search_hit: usize,
@@ -263,6 +321,10 @@ impl Default for OfficeUiSnapshot {
             appearance: NshUiAppearance::default(),
             compact_mode: false,
             mode: OfficeSurfaceMode::Workbench,
+            interaction_mode: OfficeInteractionMode::Edit,
+            docx_layout: OfficeDocxViewLayout::AdaptiveFlow,
+            pptx_layout: OfficePptxViewLayout::SingleSlide,
+            review_filter: OfficeReviewFilter::All,
             phase: OfficeContentPhase::Empty,
             display_title: String::new(),
             relative_path: None,
@@ -276,6 +338,7 @@ impl Default for OfficeUiSnapshot {
             active_proposal_diff: None,
             git_diff: None,
             git_base_pages: PtrEqArc::from_arc(Arc::from([])),
+            review_notes: PtrEqArc::from_arc(Arc::from([])),
             active_page_or_slide: 0,
             active_sheet_index: 0,
             zoom_percent: 100,
@@ -283,6 +346,7 @@ impl Default for OfficeUiSnapshot {
             review_drawer_open: false,
             speaker_notes_open: false,
             form_fill_highlight: false,
+            auto_filter_enabled: false,
             find_open: false,
             search_query: String::new(),
             active_search_hit: 0,
@@ -299,6 +363,20 @@ impl Default for OfficeUiSnapshot {
 }
 
 impl OfficeUiSnapshot {
+    /// Effective interaction mode after enforcing read-only access constraints.
+    pub fn effective_interaction_mode(&self) -> OfficeInteractionMode {
+        let Some(doc) = self.document.as_ref() else {
+            return self.interaction_mode;
+        };
+        if self.interaction_mode == OfficeInteractionMode::Edit
+            && !doc.access_mode.allows_in_place_save()
+        {
+            OfficeInteractionMode::Read
+        } else {
+            self.interaction_mode
+        }
+    }
+
     pub fn pending_proposal_count(&self) -> usize {
         self.document
             .as_ref()
@@ -311,24 +389,146 @@ impl OfficeUiSnapshot {
             .unwrap_or(0)
     }
 
+    pub fn total_review_item_count(&self) -> usize {
+        self.pending_proposal_count() + self.review_notes.len()
+    }
+
     pub fn anchor_has_pending_proposal(&self, anchor: &str) -> bool {
         let Some(doc) = self.document.as_ref() else {
             return false;
         };
         doc.proposals.iter().any(|p| {
             p.status == vibex_core::OfficeProposalStatus::Pending
-                && p.hunks.iter().any(|h| {
-                    h.anchor == anchor
-                        || h.anchor.starts_with(anchor)
-                        || anchor.starts_with(&h.anchor)
-                })
+                && p.hunks.iter().any(|h| anchors_overlap(&h.anchor, anchor))
         })
     }
+
+    pub fn review_note_number_for_anchor(&self, anchor: &str) -> Option<usize> {
+        self.review_notes
+            .iter()
+            .position(|n| anchors_overlap(&n.anchor, anchor))
+            .map(|idx| idx + 1)
+    }
+
+    /// Formats a clean, human-readable location scope label for AI prompts and
+    /// review notes without exposing raw internal OPC/engine anchor IDs.
+    pub fn human_selection_scope(&self) -> String {
+        let locale = self.locale;
+        let Some(doc) = self.document.as_ref() else {
+            return self.display_title.clone();
+        };
+        if let Some(sel) = self.selection.as_ref() {
+            let clean = clean_human_label(&sel.label, &sel.anchor, locale);
+            match doc.engine {
+                OfficeEngineFamily::Pptx => locale.tr_fmt(
+                    "Slide {n} · {item}",
+                    "第 {n} 页 · {item}",
+                    "第 {n} 頁 · {item}",
+                    &[
+                        ("n", format!("{:02}", self.active_page_or_slide + 1)),
+                        ("item", clean),
+                    ],
+                ),
+                OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => {
+                    let sheet_name = self
+                        .xlsx_viewport
+                        .as_ref()
+                        .map(|v| v.sheet_name.clone())
+                        .unwrap_or_else(|| format!("Sheet {}", self.active_sheet_index + 1));
+                    let coord = sel
+                        .anchor
+                        .rsplit_once('!')
+                        .map(|(_, c)| c)
+                        .unwrap_or(&sel.anchor);
+                    format!("{sheet_name} · {coord}")
+                }
+                OfficeEngineFamily::Docx => clean,
+                _ => clean,
+            }
+        } else {
+            match doc.engine {
+                OfficeEngineFamily::Pptx => locale.tr_fmt(
+                    "Slide {n}",
+                    "第 {n} 页幻灯片",
+                    "第 {n} 頁投影片",
+                    &[("n", format!("{:02}", self.active_page_or_slide + 1))],
+                ),
+                OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => self
+                    .xlsx_viewport
+                    .as_ref()
+                    .map(|v| v.sheet_name.clone())
+                    .unwrap_or_else(|| self.display_title.clone()),
+                _ => {
+                    if !self.display_title.is_empty() {
+                        self.display_title.clone()
+                    } else {
+                        locale
+                            .tr("Whole document", "整篇文档", "整篇文件")
+                            .to_owned()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn anchors_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('!'))
+        || b.strip_prefix(a)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('!'))
+}
+
+pub fn clean_human_label(raw_label: &str, anchor: &str, locale: NshLocale) -> String {
+    let trimmed = raw_label.trim();
+    if !trimmed.is_empty()
+        && !trimmed.starts_with("Shape · ")
+        && !trimmed.starts_with("Paragraph · ")
+        && !trimmed.starts_with("TableCell · ")
+        && !trimmed.contains("shape-slide:")
+        && trimmed != anchor
+    {
+        let stripped = trimmed
+            .strip_prefix("H1: ")
+            .or_else(|| trimmed.strip_prefix("H2: "))
+            .or_else(|| trimmed.strip_prefix("H3: "))
+            .or_else(|| trimmed.strip_prefix("H4: "))
+            .unwrap_or(trimmed);
+        return stripped.to_owned();
+    }
+    if anchor.starts_with("table:") {
+        return locale.tr("Table block", "表格区域", "表格區域").to_owned();
+    }
+    if anchor.starts_with("sdt:") {
+        return locale.tr("Form field", "表单控件", "表單控制項").to_owned();
+    }
+    if anchor.contains("/notes") {
+        return locale
+            .tr("Speaker notes", "演讲者备注", "講者備忘稿")
+            .to_owned();
+    }
+    if anchor.starts_with("slide-") {
+        return locale
+            .tr("Slide element", "幻灯片元素", "投影片元素")
+            .to_owned();
+    }
+    if anchor.starts_with("para:") || anchor.starts_with('p') {
+        return locale
+            .tr("Selected paragraph", "所选段落", "所選段落")
+            .to_owned();
+    }
+    trimmed.to_owned()
 }
 
 /// Strongly-typed commands emitted from `OfficeWorkbenchRoot` back to the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfficeUiCommand {
+    SetInteractionMode(OfficeInteractionMode),
+    SetDocxLayout(OfficeDocxViewLayout),
+    SetPptxLayout(OfficePptxViewLayout),
+    SetReviewFilter(OfficeReviewFilter),
+
     ToggleNavigator,
     ToggleReviewDrawer,
     ToggleSpeakerNotes,
@@ -357,6 +557,16 @@ pub enum OfficeUiCommand {
         editable: bool,
     },
     ClearSelection,
+
+    AddReviewNote {
+        anchor: String,
+        target_label: String,
+        text: String,
+    },
+    RemoveReviewNote(u32),
+    DispatchReviewNotesToChat {
+        summary_instruction: Option<String>,
+    },
 
     QuoteSelectionToChat {
         anchor: String,

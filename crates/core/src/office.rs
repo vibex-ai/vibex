@@ -23,6 +23,28 @@ pub const OFFICE_MAX_RENDER_PIXELS: u64 = 16_777_216;
 pub const OFFICE_MAX_METAFILE_SVG_BYTES: usize = 8 * 1024 * 1024;
 pub const OFFICE_MAX_SHEET_VIEWPORT_CELLS: usize = 4_000;
 pub const OFFICE_MAX_EDIT_BATCH_STEPS: usize = 128;
+
+/// Clamps requested `(row_count, col_count)` spreadsheet window dimensions so
+/// `row_count * col_count` never exceeds [`OFFICE_MAX_SHEET_VIEWPORT_CELLS`].
+pub const fn clamp_xlsx_viewport_dimensions(row_count: u32, col_count: u32) -> (u32, u32) {
+    let cols = if col_count == 0 {
+        1
+    } else if col_count > 64 {
+        64
+    } else {
+        col_count
+    };
+    let max_rows = (OFFICE_MAX_SHEET_VIEWPORT_CELLS / (cols as usize)) as u32;
+    let max_rows = if max_rows == 0 { 1 } else { max_rows };
+    let rows = if row_count == 0 {
+        1
+    } else if row_count > max_rows {
+        max_rows
+    } else {
+        row_count
+    };
+    (rows, cols)
+}
 pub const OFFICE_MAX_ACTIVE_SESSIONS: usize = 16;
 pub const OFFICE_SESSION_IDLE_TTL_SECS: u64 = 300;
 pub const OFFICE_WORKER_TIMEOUT_MS: u64 = 15_000;
@@ -300,11 +322,52 @@ pub struct OfficeOutlineNode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OfficeDocxTableCell {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub para_anchor: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub bold: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OfficeDocxFlowBlock {
+    Paragraph {
+        anchor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        para_id: Option<String>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heading_level: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style_id: Option<String>,
+        #[serde(default)]
+        is_list_item: bool,
+        #[serde(default)]
+        bold: bool,
+        #[serde(default)]
+        italic: bool,
+        #[serde(default)]
+        underline: bool,
+        #[serde(default)]
+        strike: bool,
+    },
+    Table {
+        anchor: String,
+        rows: Vec<Vec<OfficeDocxTableCell>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OfficeOutlinePage {
     pub doc_version: String,
     pub items: Vec<OfficeOutlineNode>,
     pub next_cursor: Option<usize>,
     pub total_items: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docx_blocks: Vec<OfficeDocxFlowBlock>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +396,10 @@ pub struct OfficeViewportCell {
     pub fill_color: Option<String>,
     pub horizontal_align: Option<String>,
     pub merge_span: Option<(u32, u32)>,
+    #[serde(default)]
+    pub wrap_text: bool,
+    #[serde(default)]
+    pub has_border: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -398,6 +465,20 @@ pub struct OfficeHitBox {
     pub width_px: f32,
     pub height_px: f32,
     pub editable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_pt: Option<f32>,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_color: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +592,20 @@ pub enum OfficeEditOperation {
         control_index: usize,
         checked: bool,
     },
+    DocxFormatParagraph {
+        anchor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bold: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        italic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        underline: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strike: Option<bool>,
+    },
+    DocxDeleteParagraph {
+        anchor: String,
+    },
     XlsxSetCellInput {
         sheet_index: usize,
         cell_a1: String,
@@ -545,6 +640,44 @@ pub enum OfficeEditOperation {
         sheet_index: usize,
         range_a1: String,
     },
+    XlsxPatchRangeStyle {
+        sheet_index: usize,
+        range_a1: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bold: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        italic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        border_preset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        horizontal_align: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrap_text: Option<bool>,
+    },
+    XlsxSetAutoFilter {
+        sheet_index: usize,
+        range_a1: String,
+        enabled: bool,
+    },
+    XlsxSortRange {
+        sheet_index: usize,
+        range_a1: String,
+        ascending: bool,
+    },
+    XlsxInsertRows {
+        sheet_index: usize,
+        range_a1: String,
+        before: bool,
+    },
+    XlsxInsertColumns {
+        sheet_index: usize,
+        range_a1: String,
+        before: bool,
+    },
     PptxSetSlideNotes {
         slide_index: usize,
         text: String,
@@ -571,6 +704,44 @@ pub enum OfficeEditOperation {
         slide_index: usize,
         author: String,
         text: String,
+    },
+    PptxPatchShapeStyle {
+        slide_index: usize,
+        shape_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_size_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bold: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        italic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        underline: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alignment: Option<String>,
+    },
+    PptxAddPresetShape {
+        slide_index: usize,
+        geometry: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_color: Option<String>,
+    },
+    PptxTransformShape {
+        slide_index: usize,
+        shape_id: String,
+        x_pt: i32,
+        y_pt: i32,
+        width_pt: i32,
+        height_pt: i32,
+    },
+    PptxDeleteShape {
+        slide_index: usize,
+        shape_id: String,
     },
 }
 

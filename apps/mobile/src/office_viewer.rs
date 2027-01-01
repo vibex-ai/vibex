@@ -17,13 +17,14 @@ use vibex_core::{
     ReadOfficeOutlineRequest, ReadXlsxViewportRequest, RenderOfficePageRequest,
     RenderOfficeProposalDiffRequest, SaveOfficeDocumentRequest, SearchOfficeDocumentRequest,
     StepOfficeHistoryRequest, UnlockOfficeTemplateRequest, WorkspaceId,
+    clamp_xlsx_viewport_dimensions,
 };
 use vibex_mobile_ui::{copy, screens::files::MobileOfficeBridgeSlot, theme};
 use vibex_nsh_ui::NshLocale;
 use vibex_office_ui::{
-    OfficeActiveSelection, OfficeBridge, OfficeContentPhase, OfficePreparedMetafile,
-    OfficePreparedProposalDiff, OfficeRenderedPageEntry, OfficeSurfaceMode, OfficeUiCommand,
-    OfficeUiSnapshot, PtrEqArc,
+    OfficeActiveSelection, OfficeBridge, OfficeContentPhase, OfficeInteractionMode,
+    OfficePreparedMetafile, OfficePreparedProposalDiff, OfficeRenderedPageEntry, OfficeReviewNote,
+    OfficeSurfaceMode, OfficeUiCommand, OfficeUiSnapshot, PtrEqArc,
 };
 
 use crate::session::detach;
@@ -95,7 +96,7 @@ async fn hydrate_mobile_bundle(
                 OfficeFormatSummary::Pptx(p) => p.slide_count,
                 _ => 1,
             };
-            for idx in 0..total.min(3) {
+            for idx in 0..total.min(8) {
                 if let Ok(img) = backend
                     .render_office_page(RenderOfficePageRequest {
                         session_id: sid.clone(),
@@ -107,7 +108,7 @@ async fn hydrate_mobile_bundle(
                     pages.push(OfficeRenderedPageEntry::from_rendered(idx, &img));
                 }
             }
-            if active_page >= 3
+            if active_page >= 8
                 && active_page < total
                 && let Ok(img) = backend
                     .render_office_page(RenderOfficePageRequest {
@@ -123,14 +124,16 @@ async fn hydrate_mobile_bundle(
             }
         }
         OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => {
+            let (row_count, col_count) =
+                clamp_xlsx_viewport_dimensions(MOBILE_XLSX_ROW_WINDOW, MOBILE_XLSX_COL_WINDOW);
             viewport = backend
                 .read_xlsx_viewport(ReadXlsxViewportRequest {
                     session_id: sid.clone(),
                     sheet_index: active_sheet,
                     row_start: 0,
                     col_start: 0,
-                    row_count: MOBILE_XLSX_ROW_WINDOW,
-                    col_count: MOBILE_XLSX_COL_WINDOW,
+                    row_count,
+                    col_count,
                     selection_range_a1: None,
                 })
                 .await
@@ -234,6 +237,7 @@ pub(crate) fn spawn_mobile_office_controller(
     detach(async move {
         let mut state = (*bridge.latest_snapshot()).clone();
         let mut active_session: Option<OfficeSessionId> = None;
+        let mut next_note_id: u32 = 1;
 
         let open_backend = Arc::clone(&office_backend);
         let open_ws = workspace_id.clone();
@@ -294,6 +298,90 @@ pub(crate) fn spawn_mobile_office_controller(
             state.dark_mode = theme::background().l < 0.5;
 
             match cmd {
+                OfficeUiCommand::SetInteractionMode(mode) => {
+                    state.interaction_mode = mode;
+                    if mode == OfficeInteractionMode::Review {
+                        state.review_drawer_open = true;
+                    }
+                    push_next(&bridge, &mut state);
+                }
+                OfficeUiCommand::SetDocxLayout(layout) => {
+                    state.docx_layout = layout;
+                    push_next(&bridge, &mut state);
+                }
+                OfficeUiCommand::SetPptxLayout(layout) => {
+                    state.pptx_layout = layout;
+                    push_next(&bridge, &mut state);
+                }
+                OfficeUiCommand::SetReviewFilter(filter) => {
+                    state.review_filter = filter;
+                    push_next(&bridge, &mut state);
+                }
+                OfficeUiCommand::AddReviewNote {
+                    anchor,
+                    target_label,
+                    text,
+                } => {
+                    let trimmed = text.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        let id = next_note_id;
+                        next_note_id = next_note_id.saturating_add(1);
+                        let mut notes = state.review_notes.to_vec();
+                        notes.push(OfficeReviewNote {
+                            id,
+                            anchor,
+                            target_label,
+                            text: trimmed,
+                            page_or_slide: Some(state.active_page_or_slide),
+                            sheet_index: Some(state.active_sheet_index),
+                        });
+                        state.review_notes = PtrEqArc::from_arc(Arc::from(notes));
+                        state.review_drawer_open = true;
+                        push_next(&bridge, &mut state);
+                    }
+                }
+                OfficeUiCommand::RemoveReviewNote(note_id) => {
+                    let mut notes = state.review_notes.to_vec();
+                    notes.retain(|n| n.id != note_id);
+                    state.review_notes = PtrEqArc::from_arc(Arc::from(notes));
+                    push_next(&bridge, &mut state);
+                }
+                OfficeUiCommand::DispatchReviewNotesToChat {
+                    summary_instruction,
+                } => {
+                    if !state.review_notes.is_empty() {
+                        let mut lines = Vec::new();
+                        if let Some(intro) = summary_instruction.filter(|s| !s.trim().is_empty()) {
+                            lines.push(intro);
+                        } else {
+                            lines.push(
+                                state
+                                    .locale
+                                    .tr(
+                                        "Please address these anchored review notes as lossless Office edit proposals:",
+                                        "请根据以下锚定审阅批注为当前文档生成无损修改提案：",
+                                        "請根據以下錨定審閱註解為目前文件產生無損修改提案：",
+                                    )
+                                    .to_owned(),
+                            );
+                        }
+                        for (idx, note) in state.review_notes.iter().enumerate() {
+                            let chip = OfficeContextAnchor {
+                                path: relative_path.clone(),
+                                anchor: Some(note.anchor.clone()),
+                            }
+                            .format_chip();
+                            lines.push(format!(
+                                "{}. {} ({}) — {}",
+                                idx + 1,
+                                chip,
+                                note.target_label,
+                                note.text
+                            ));
+                        }
+                        on_quote_to_composer(lines.join("\n"));
+                    }
+                }
                 OfficeUiCommand::ToggleNavigator => {
                     state.navigator_open = !state.navigator_open;
                     push_next(&bridge, &mut state);
@@ -428,6 +516,10 @@ pub(crate) fn spawn_mobile_office_controller(
                     state.active_sheet_index = sheet_idx;
                     if let Some(sid) = active_session.clone() {
                         let b = Arc::clone(&office_backend);
+                        let (row_count, col_count) = clamp_xlsx_viewport_dimensions(
+                            MOBILE_XLSX_ROW_WINDOW,
+                            MOBILE_XLSX_COL_WINDOW,
+                        );
                         if let Ok(Ok(vp)) = crate::runtime::handle()
                             .spawn(async move {
                                 b.read_xlsx_viewport(ReadXlsxViewportRequest {
@@ -435,8 +527,8 @@ pub(crate) fn spawn_mobile_office_controller(
                                     sheet_index: sheet_idx,
                                     row_start: 0,
                                     col_start: 0,
-                                    row_count: MOBILE_XLSX_ROW_WINDOW,
-                                    col_count: MOBILE_XLSX_COL_WINDOW,
+                                    row_count,
+                                    col_count,
                                     selection_range_a1: None,
                                 })
                                 .await
@@ -464,6 +556,10 @@ pub(crate) fn spawn_mobile_office_controller(
                     {
                         let b = Arc::clone(&office_backend);
                         let sel = state.selection.as_ref().map(|s| s.anchor.clone());
+                        let (clamped_rows, clamped_cols) = clamp_xlsx_viewport_dimensions(
+                            row_count.max(MOBILE_XLSX_ROW_WINDOW),
+                            MOBILE_XLSX_COL_WINDOW,
+                        );
                         if let Ok(Ok(vp)) = crate::runtime::handle()
                             .spawn(async move {
                                 b.read_xlsx_viewport(ReadXlsxViewportRequest {
@@ -471,8 +567,8 @@ pub(crate) fn spawn_mobile_office_controller(
                                     sheet_index,
                                     row_start,
                                     col_start: 0,
-                                    row_count: row_count.max(MOBILE_XLSX_ROW_WINDOW),
-                                    col_count: MOBILE_XLSX_COL_WINDOW,
+                                    row_count: clamped_rows,
+                                    col_count: clamped_cols,
                                     selection_range_a1: sel,
                                 })
                                 .await
@@ -826,6 +922,10 @@ pub(crate) fn spawn_mobile_office_controller(
                                 .is_some_and(|d| d.access_mode.allows_in_place_save()),
                         });
                         let b = Arc::clone(&office_backend);
+                        let (row_count, col_count) = clamp_xlsx_viewport_dimensions(
+                            MOBILE_XLSX_ROW_WINDOW,
+                            MOBILE_XLSX_COL_WINDOW,
+                        );
                         if let Ok(Ok(vp)) = crate::runtime::handle()
                             .spawn(async move {
                                 b.read_xlsx_viewport(ReadXlsxViewportRequest {
@@ -833,8 +933,8 @@ pub(crate) fn spawn_mobile_office_controller(
                                     sheet_index: sheet_idx,
                                     row_start: 0,
                                     col_start: 0,
-                                    row_count: MOBILE_XLSX_ROW_WINDOW,
-                                    col_count: MOBILE_XLSX_COL_WINDOW,
+                                    row_count,
+                                    col_count,
                                     selection_range_a1: Some(anchor),
                                 })
                                 .await

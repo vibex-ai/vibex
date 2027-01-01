@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use futures_channel::mpsc::unbounded;
@@ -32,12 +33,13 @@ use vibex_core::{
     OpenOfficeSessionRequest, ReadOfficeMetafileRequest, ReadOfficeOutlineRequest,
     ReadXlsxViewportRequest, RenderOfficePageRequest, RenderOfficeProposalDiffRequest,
     SaveOfficeDocumentRequest, SearchOfficeDocumentRequest, StepOfficeHistoryRequest,
-    UnlockOfficeTemplateRequest, WorkspaceId,
+    UnlockOfficeTemplateRequest, WorkspaceId, clamp_xlsx_viewport_dimensions,
 };
 use vibex_office_ui::{
-    OfficeActiveSelection, OfficeBridge, OfficeContentPhase, OfficeGitDiffTab,
-    OfficeMetafileBackdrop, OfficePreparedMetafile, OfficePreparedProposalDiff,
-    OfficeRenderedPageEntry, OfficeSurfaceMode, OfficeUiCommand, OfficeUiSnapshot,
+    OfficeActiveSelection, OfficeBridge, OfficeContentPhase, OfficeDocxViewLayout,
+    OfficeGitDiffTab, OfficeInteractionMode, OfficeMetafileBackdrop, OfficePptxViewLayout,
+    OfficePreparedMetafile, OfficePreparedProposalDiff, OfficeRenderedPageEntry,
+    OfficeReviewFilter, OfficeReviewNote, OfficeSurfaceMode, OfficeUiCommand, OfficeUiSnapshot,
     OfficeWorkbenchRoot, PtrEqArc,
 };
 
@@ -48,8 +50,9 @@ use crate::nsh_host::{
 
 const DEFAULT_RENDER_SCALE: f32 = 1.5;
 const INITIAL_OUTLINE_LIMIT: usize = 250;
-const INITIAL_XLSX_ROW_WINDOW: u32 = 150;
+const INITIAL_XLSX_ROW_WINDOW: u32 = 120;
 const INITIAL_XLSX_COL_WINDOW: u32 = 32;
+const AUTOSAVE_DEBOUNCE_MS: u64 = 900;
 
 /// Events emitted from [`OfficeSurface`] up to `CodeWorkbench` for chat
 /// context grounding (`@path#anchor`) and targeted Agent/Bot edit prompts.
@@ -381,7 +384,7 @@ async fn hydrate_stage_for_snapshot(
     active_page_or_slide: usize,
     active_sheet_index: usize,
     preferred_proposal_id: Option<OfficeProposalId>,
-) -> HydratedStageBundle {
+) -> Result<HydratedStageBundle, BackendError> {
     let session_id = document.session_id.clone();
 
     let outline = if !matches!(
@@ -434,7 +437,7 @@ async fn hydrate_stage_for_snapshot(
                 OfficeFormatSummary::Pptx(p) => p.slide_count,
                 _ => 1,
             };
-            let initial_cap = slide_total.min(4);
+            let initial_cap = slide_total.min(12);
             for idx in 0..initial_cap {
                 if let Ok(img) = driver
                     .render_page(RenderOfficePageRequest {
@@ -466,18 +469,21 @@ async fn hydrate_stage_for_snapshot(
             }
         }
         OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => {
-            xlsx_viewport = driver
-                .read_xlsx_viewport(ReadXlsxViewportRequest {
-                    session_id: session_id.clone(),
-                    sheet_index: active_sheet_index,
-                    row_start: 0,
-                    col_start: 0,
-                    row_count: INITIAL_XLSX_ROW_WINDOW,
-                    col_count: INITIAL_XLSX_COL_WINDOW,
-                    selection_range_a1: None,
-                })
-                .await
-                .ok();
+            let (row_count, col_count) =
+                clamp_xlsx_viewport_dimensions(INITIAL_XLSX_ROW_WINDOW, INITIAL_XLSX_COL_WINDOW);
+            xlsx_viewport = Some(
+                driver
+                    .read_xlsx_viewport(ReadXlsxViewportRequest {
+                        session_id: session_id.clone(),
+                        sheet_index: active_sheet_index,
+                        row_start: 0,
+                        col_start: 0,
+                        row_count,
+                        col_count,
+                        selection_range_a1: None,
+                    })
+                    .await?,
+            );
         }
         OfficeEngineFamily::Metafile => {
             metafile = driver
@@ -526,7 +532,7 @@ async fn hydrate_stage_for_snapshot(
         None
     };
 
-    HydratedStageBundle {
+    Ok(HydratedStageBundle {
         document,
         outline,
         rendered_pages,
@@ -534,7 +540,7 @@ async fn hydrate_stage_for_snapshot(
         metafile,
         selected_proposal_id,
         proposal_diff,
-    }
+    })
 }
 
 fn default_render_target_for_proposal(
@@ -672,6 +678,10 @@ pub struct OfficeSurface {
     display_title: String,
 
     mode: OfficeSurfaceMode,
+    interaction_mode: OfficeInteractionMode,
+    docx_layout: OfficeDocxViewLayout,
+    pptx_layout: OfficePptxViewLayout,
+    review_filter: OfficeReviewFilter,
     phase: OfficeContentPhase,
     generation: u64,
     active_session_id: Option<OfficeSessionId>,
@@ -685,14 +695,18 @@ pub struct OfficeSurface {
     active_proposal_diff: Option<PtrEqArc<OfficePreparedProposalDiff>>,
     git_diff: Option<PtrEqArc<OfficeGitDiffSummary>>,
     git_base_pages: PtrEqArc<[OfficeRenderedPageEntry]>,
+    review_notes: Vec<OfficeReviewNote>,
+    next_review_note_id: u32,
 
     active_page_or_slide: usize,
     active_sheet_index: usize,
     zoom_percent: u16,
     navigator_open: bool,
+    navigator_user_toggled: bool,
     review_drawer_open: bool,
     speaker_notes_open: bool,
     form_fill_highlight: bool,
+    auto_filter_enabled: bool,
     find_open: bool,
     search_query: String,
     active_search_hit: usize,
@@ -710,6 +724,7 @@ pub struct OfficeSurface {
     nsh_host: Option<OfficeNshHostState>,
     _active_task: Option<Task<()>>,
     _updates_task: Option<Task<()>>,
+    _autosave_task: Option<Task<()>>,
 }
 
 impl Drop for OfficeSurface {
@@ -822,6 +837,10 @@ impl OfficeSurface {
             local_path,
             display_title,
             mode,
+            interaction_mode: OfficeInteractionMode::Edit,
+            docx_layout: OfficeDocxViewLayout::AdaptiveFlow,
+            pptx_layout: OfficePptxViewLayout::SingleSlide,
+            review_filter: OfficeReviewFilter::All,
             phase: OfficeContentPhase::Empty,
             generation: 0,
             active_session_id: None,
@@ -834,13 +853,17 @@ impl OfficeSurface {
             active_proposal_diff: None,
             git_diff: None,
             git_base_pages: PtrEqArc::from_arc(Arc::from([])),
+            review_notes: Vec::new(),
+            next_review_note_id: 1,
             active_page_or_slide: 0,
             active_sheet_index: 0,
             zoom_percent: 100,
             navigator_open: true,
+            navigator_user_toggled: false,
             review_drawer_open: false,
             speaker_notes_open: false,
             form_fill_highlight: false,
+            auto_filter_enabled: false,
             find_open: false,
             search_query: String::new(),
             active_search_hit: 0,
@@ -856,6 +879,7 @@ impl OfficeSurface {
             nsh_host: None,
             _active_task: None,
             _updates_task: None,
+            _autosave_task: None,
         }
     }
 
@@ -1101,9 +1125,7 @@ impl OfficeSurface {
                     instantiate_from_template,
                 })
                 .await?;
-            Ok::<HydratedStageBundle, BackendError>(
-                hydrate_stage_for_snapshot(&driver, doc, 0, 0, None).await,
-            )
+            hydrate_stage_for_snapshot(&driver, doc, 0, 0, None).await
         });
 
         self._active_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
@@ -1173,7 +1195,7 @@ impl OfficeSurface {
         });
 
         self._active_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            let Ok(bundle) = runner.await else {
+            let Ok(outcome) = runner.await else {
                 return;
             };
             let _ = entity.update(cx, |this, cx| {
@@ -1181,8 +1203,15 @@ impl OfficeSurface {
                     return;
                 }
                 this.busy = false;
-                this.apply_hydrated_bundle(bundle);
-                this.phase = OfficeContentPhase::Ready;
+                match outcome {
+                    Ok(bundle) => {
+                        this.apply_hydrated_bundle(bundle);
+                        this.phase = OfficeContentPhase::Ready;
+                    }
+                    Err(err) => {
+                        this.status_notice = Some(format!("{}: {}", err.code, err.message));
+                    }
+                }
                 this.mark_dirty(cx);
             });
         }));
@@ -1194,6 +1223,17 @@ impl OfficeSurface {
             .proposals
             .iter()
             .any(|p| p.status == OfficeProposalStatus::Pending);
+        if !self.navigator_user_toggled {
+            self.navigator_open = matches!(
+                bundle.document.engine,
+                OfficeEngineFamily::Docx | OfficeEngineFamily::Pptx
+            );
+        }
+        if !bundle.document.access_mode.allows_in_place_save()
+            && self.interaction_mode == OfficeInteractionMode::Edit
+        {
+            self.interaction_mode = OfficeInteractionMode::Read;
+        }
         self.document = Some(PtrEqArc::new(bundle.document));
         self.outline = bundle.outline.map(PtrEqArc::new);
         self.rendered_pages = PtrEqArc::from_arc(Arc::from(bundle.rendered_pages));
@@ -1242,7 +1282,9 @@ impl OfficeSurface {
                 })
                 .await
             {
-                Ok(doc) => Some(hydrate_stage_for_snapshot(&driver, doc, 0, 0, None).await),
+                Ok(doc) => hydrate_stage_for_snapshot(&driver, doc, 0, 0, None)
+                    .await
+                    .ok(),
                 Err(_) => None,
             };
             Ok::<(OfficeGitDiffSummary, Option<HydratedStageBundle>), BackendError>((
@@ -1289,6 +1331,7 @@ impl OfficeSurface {
         self.generation = self.generation.saturating_add(1).max(1);
         self._active_task = None;
         self._updates_task = None;
+        self._autosave_task = None;
         if let Some(old_host) = self.nsh_host.take() {
             old_host.nsh_view.read(cx).stop();
         }
@@ -1348,9 +1391,94 @@ impl OfficeSurface {
 
     fn handle_nsh_command(&mut self, cmd: OfficeUiCommand, cx: &mut Context<Self>) {
         match cmd {
+            OfficeUiCommand::SetInteractionMode(mode) => {
+                self.interaction_mode = mode;
+                if mode == OfficeInteractionMode::Review {
+                    self.review_drawer_open = true;
+                }
+                self.mark_dirty(cx);
+            }
+            OfficeUiCommand::SetDocxLayout(layout) => {
+                self.docx_layout = layout;
+                if layout == OfficeDocxViewLayout::PrintPages {
+                    for idx in 0..4 {
+                        self.ensure_page_or_slide_rendered(idx, cx);
+                    }
+                }
+                self.mark_dirty(cx);
+            }
+            OfficeUiCommand::SetPptxLayout(layout) => {
+                self.pptx_layout = layout;
+                self.mark_dirty(cx);
+            }
+            OfficeUiCommand::SetReviewFilter(filter) => {
+                self.review_filter = filter;
+                self.mark_dirty(cx);
+            }
             OfficeUiCommand::ToggleNavigator => {
+                self.navigator_user_toggled = true;
                 self.navigator_open = !self.navigator_open;
                 self.mark_dirty(cx);
+            }
+            OfficeUiCommand::AddReviewNote {
+                anchor,
+                target_label,
+                text,
+            } => {
+                let trimmed = text.trim().to_owned();
+                if !trimmed.is_empty() {
+                    let id = self.next_review_note_id;
+                    self.next_review_note_id = self.next_review_note_id.saturating_add(1);
+                    self.review_notes.push(OfficeReviewNote {
+                        id,
+                        anchor,
+                        target_label,
+                        text: trimmed,
+                        page_or_slide: Some(self.active_page_or_slide),
+                        sheet_index: Some(self.active_sheet_index),
+                    });
+                    self.review_drawer_open = true;
+                    self.mark_dirty(cx);
+                }
+            }
+            OfficeUiCommand::RemoveReviewNote(note_id) => {
+                self.review_notes.retain(|n| n.id != note_id);
+                self.mark_dirty(cx);
+            }
+            OfficeUiCommand::DispatchReviewNotesToChat {
+                summary_instruction,
+            } => {
+                if !self.review_notes.is_empty() {
+                    let mut lines = Vec::with_capacity(self.review_notes.len() + 2);
+                    if let Some(intro) = summary_instruction.filter(|s| !s.trim().is_empty()) {
+                        lines.push(intro);
+                    } else {
+                        lines.push(
+                            locale::text(
+                                "Please address the following anchored review notes as lossless Office edit proposals:",
+                                "请根据以下锚定审阅批注为当前文档生成无损修改提案：",
+                                "請根據以下錨定審閱註解為目前文件產生無損修改提案：",
+                            )
+                            .into(),
+                        );
+                    }
+                    for (idx, note) in self.review_notes.iter().enumerate() {
+                        let chip = self
+                            .format_context_chip(Some(&note.anchor))
+                            .unwrap_or_else(|| format!("#{}", note.anchor));
+                        lines.push(format!(
+                            "{}. {} ({}) — {}",
+                            idx + 1,
+                            chip,
+                            note.target_label,
+                            note.text
+                        ));
+                    }
+                    cx.emit(OfficeSurfaceEvent::AskAgentToEdit {
+                        workspace_id: self.workspace_id.clone(),
+                        prompt: lines.join("\n"),
+                    });
+                }
             }
             OfficeUiCommand::ToggleReviewDrawer => {
                 self.review_drawer_open = !self.review_drawer_open;
@@ -1763,6 +1891,8 @@ impl OfficeSurface {
         let Some(session_id) = self.active_session_id.clone() else {
             return;
         };
+        let (clamped_rows, clamped_cols) =
+            clamp_xlsx_viewport_dimensions(row_count, INITIAL_XLSX_COL_WINDOW);
         let driver = self.driver.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             driver
@@ -1771,19 +1901,25 @@ impl OfficeSurface {
                     sheet_index,
                     row_start,
                     col_start: 0,
-                    row_count,
-                    col_count: INITIAL_XLSX_COL_WINDOW,
+                    row_count: clamped_rows,
+                    col_count: clamped_cols,
                     selection_range_a1,
                 })
                 .await
         });
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            let Ok(Ok(viewport)) = runner.await else {
+            let Ok(outcome) = runner.await else {
                 return;
             };
-            let _ = entity.update(cx, |this, cx| {
-                if this.active_sheet_index == viewport.sheet_index {
-                    this.xlsx_viewport = Some(PtrEqArc::new(viewport));
+            let _ = entity.update(cx, |this, cx| match outcome {
+                Ok(viewport) => {
+                    if this.active_sheet_index == viewport.sheet_index {
+                        this.xlsx_viewport = Some(PtrEqArc::new(viewport));
+                        this.mark_dirty(cx);
+                    }
+                }
+                Err(err) => {
+                    this.status_notice = Some(format!("{}: {}", err.code, err.message));
                     this.mark_dirty(cx);
                 }
             });
@@ -1898,6 +2034,7 @@ impl OfficeSurface {
                 this.busy = false;
                 match outcome {
                     Ok(Ok(next_doc)) => {
+                        this.schedule_debounced_autosave_if_eligible(&next_doc, cx);
                         this.rehydrate_current_session(next_doc, cx);
                     }
                     Ok(Err(err)) => {
@@ -1953,13 +2090,18 @@ impl OfficeSurface {
             return;
         };
 
-        // Track sheet count adjustments so deleting the trailing sheet clamps `active_sheet_index`.
+        // Track sheet count & auto-filter adjustments.
         let deleting_sheet = operations
             .iter()
             .any(|op| matches!(op, OfficeEditOperation::XlsxDeleteSheet { .. }));
         let adding_sheet = operations
             .iter()
             .any(|op| matches!(op, OfficeEditOperation::XlsxAddSheet { .. }));
+        for op in &operations {
+            if let OfficeEditOperation::XlsxSetAutoFilter { enabled, .. } = op {
+                self.auto_filter_enabled = *enabled;
+            }
+        }
 
         self.busy = true;
         self.edit_refusal = None;
@@ -2018,6 +2160,7 @@ impl OfficeSurface {
                             {
                                 this.fetch_anchor_raw_text(cur_anchor, cx);
                             }
+                            this.schedule_debounced_autosave_if_eligible(&next_doc, cx);
                             this.rehydrate_current_session(next_doc, cx);
                         }
                     }
@@ -2047,6 +2190,8 @@ impl OfficeSurface {
         };
         self.request_path = None;
         self.local_path = None;
+        self.navigator_user_toggled = false;
+        self.review_notes.clear();
         self.mark_dirty(cx);
 
         let previous_session = self.active_session_id.take();
@@ -2064,9 +2209,7 @@ impl OfficeSurface {
                     template_path: None,
                 })
                 .await?;
-            Ok::<HydratedStageBundle, BackendError>(
-                hydrate_stage_for_snapshot(&driver, doc, 0, 0, None).await,
-            )
+            hydrate_stage_for_snapshot(&driver, doc, 0, 0, None).await
         });
 
         self._active_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
@@ -2197,6 +2340,7 @@ impl OfficeSurface {
             let _ = entity.update(cx, |this, cx| {
                 this.busy = false;
                 if let Ok(Ok(next_doc)) = outcome {
+                    this.schedule_debounced_autosave_if_eligible(&next_doc, cx);
                     this.rehydrate_current_session(next_doc, cx);
                 }
                 this.mark_dirty(cx);
@@ -2268,7 +2412,49 @@ impl OfficeSurface {
         .detach();
     }
 
+    fn schedule_debounced_autosave_if_eligible(
+        &mut self,
+        doc: &OfficeDocumentSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let has_backing_path = doc.path.as_deref().is_some_and(|p| !p.trim().is_empty());
+        if !doc.dirty
+            || !has_backing_path
+            || !doc.access_mode.allows_in_place_save()
+            || self.external_disk_conflict
+        {
+            return;
+        }
+        let expected_session = doc.session_id.clone();
+        self._autosave_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(AUTOSAVE_DEBOUNCE_MS))
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                let still_dirty = this.active_session_id.as_ref() == Some(&expected_session)
+                    && !this.external_disk_conflict
+                    && this
+                        .document
+                        .as_ref()
+                        .is_some_and(|d| d.dirty && d.access_mode.allows_in_place_save());
+                if still_dirty {
+                    this.save_document_internal(None, true, cx);
+                }
+            });
+        }));
+    }
+
     fn save_document(&mut self, target_path: Option<String>, cx: &mut Context<Self>) {
+        self.save_document_internal(target_path, false, cx);
+    }
+
+    fn save_document_internal(
+        &mut self,
+        target_path: Option<String>,
+        quiet_autosave: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self._autosave_task = None;
         let Some(session_id) = self.active_session_id.clone() else {
             return;
         };
@@ -2278,7 +2464,9 @@ impl OfficeSurface {
                 .as_ref()
                 .is_some_and(|d| d.path.as_deref().unwrap_or("").is_empty())
         {
-            self.prompt_save_as(cx);
+            if !quiet_autosave {
+                self.prompt_save_as(cx);
+            }
             return;
         }
         let expected_fs_revision = if target_path.is_none() && !self.external_disk_conflict {
@@ -2314,22 +2502,24 @@ impl OfficeSurface {
                             next.path = Some(receipt.saved_path.clone());
                             this.document = Some(PtrEqArc::new(next));
                         }
-                        this.status_notice = Some(locale::text_filled(
-                            "Saved {path} ({identical}/{total} untouched parts byte-identical)",
-                            "已保存 {path}（{identical}/{total} 个未修改包条目无损保留）",
-                            "已儲存 {path}（{identical}/{total} 個未修改套件項目無損保留）",
-                            &[
-                                ("path", receipt.saved_path),
-                                (
-                                    "identical",
-                                    receipt.verify_report.untouched_identical_parts.to_string(),
-                                ),
-                                (
-                                    "total",
-                                    receipt.verify_report.total_source_parts.to_string(),
-                                ),
-                            ],
-                        ));
+                        if !quiet_autosave {
+                            this.status_notice = Some(locale::text_filled(
+                                "Saved {path} ({identical}/{total} untouched parts byte-identical)",
+                                "已保存 {path}（{identical}/{total} 个未修改包条目无损保留）",
+                                "已儲存 {path}（{identical}/{total} 個未修改套件項目無損保留）",
+                                &[
+                                    ("path", receipt.saved_path),
+                                    (
+                                        "identical",
+                                        receipt.verify_report.untouched_identical_parts.to_string(),
+                                    ),
+                                    (
+                                        "total",
+                                        receipt.verify_report.total_source_parts.to_string(),
+                                    ),
+                                ],
+                            ));
+                        }
                     }
                     Ok(Err(err)) => {
                         if err.code.contains("conflict") || err.code.contains("stale") {
@@ -2495,6 +2685,10 @@ impl OfficeSurface {
             appearance,
             compact_mode: false,
             mode: self.mode,
+            interaction_mode: self.interaction_mode,
+            docx_layout: self.docx_layout,
+            pptx_layout: self.pptx_layout,
+            review_filter: self.review_filter,
             phase: self.phase.clone(),
             display_title: self.display_title.clone(),
             relative_path: self.request_path.clone(),
@@ -2508,6 +2702,7 @@ impl OfficeSurface {
             active_proposal_diff: self.active_proposal_diff.clone(),
             git_diff: self.git_diff.clone(),
             git_base_pages: self.git_base_pages.clone(),
+            review_notes: PtrEqArc::from_arc(Arc::from(self.review_notes.as_slice())),
             active_page_or_slide: self.active_page_or_slide,
             active_sheet_index: self.active_sheet_index,
             zoom_percent: self.zoom_percent,
@@ -2515,6 +2710,7 @@ impl OfficeSurface {
             review_drawer_open: self.review_drawer_open,
             speaker_notes_open: self.speaker_notes_open,
             form_fill_highlight: self.form_fill_highlight,
+            auto_filter_enabled: self.auto_filter_enabled,
             find_open: self.find_open,
             search_query: self.search_query.clone(),
             active_search_hit: self.active_search_hit,

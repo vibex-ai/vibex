@@ -1,14 +1,15 @@
 use betteroffice_docx::{
-    ContentControlsOptions, Document, EditRequest as DocxBatchEditRequest, ExportOptions,
-    OpenOptions, PngTarget, RenderOptions, RevisionView, content_controls::ControlValue,
-    get_paragraph_text,
+    BlockContent, ContentControlsOptions, Document, EditRequest as DocxBatchEditRequest,
+    ExportOptions, OpenOptions, ParagraphContent, PngTarget, RenderOptions, RevisionView,
+    content_controls::ControlValue, get_paragraph_text,
 };
 use serde_json::json;
 use vibex_core::{
-    OFFICE_MAX_EDIT_BATCH_STEPS, OfficeDocxSummary, OfficeEditOperation, OfficeEditOutcome,
-    OfficeEditRefusal, OfficeEditRequest, OfficeFontSubstitution, OfficeHitBox, OfficeHitBoxKind,
-    OfficeOutlineNode, OfficeOutlineNodeKind, OfficeOutlinePage, OfficeRenderedImage,
-    OfficeSearchHit, OfficeSearchPage, VibexError, VibexResult, office_codes,
+    OFFICE_MAX_EDIT_BATCH_STEPS, OfficeDocxFlowBlock, OfficeDocxSummary, OfficeDocxTableCell,
+    OfficeEditOperation, OfficeEditOutcome, OfficeEditRefusal, OfficeEditRequest,
+    OfficeFontSubstitution, OfficeHitBox, OfficeHitBoxKind, OfficeOutlineNode,
+    OfficeOutlineNodeKind, OfficeOutlinePage, OfficeRenderedImage, OfficeSearchHit,
+    OfficeSearchPage, VibexError, VibexResult, office_codes,
 };
 
 use crate::error::map_docx_error;
@@ -175,13 +176,107 @@ impl DocxEngineSession {
             .take(capped_limit)
             .collect();
         let next_cursor = (cursor + items.len() < total).then_some(cursor + items.len());
+        let docx_blocks = if cursor == 0 {
+            self.extract_flow_blocks(320)
+        } else {
+            Vec::new()
+        };
 
         OfficeOutlinePage {
             doc_version: self.doc_version(),
             items,
             next_cursor,
             total_items: total,
+            docx_blocks,
         }
+    }
+
+    fn extract_flow_blocks(&self, max_blocks: usize) -> Vec<OfficeDocxFlowBlock> {
+        let mut blocks = Vec::new();
+        let mut body_para_idx = 0usize;
+        let mut table_idx = 0usize;
+
+        for block in &self.document.body().content {
+            if blocks.len() >= max_blocks {
+                break;
+            }
+            match block {
+                BlockContent::Paragraph(para) => {
+                    let current_idx = body_para_idx;
+                    body_para_idx = body_para_idx.saturating_add(1);
+                    let text = get_paragraph_text(para);
+                    let trimmed = text.trim();
+                    let heading_level = detect_paragraph_heading_level(para);
+                    if trimmed.is_empty() && heading_level.is_none() {
+                        continue;
+                    }
+                    let anchor = para
+                        .para_id
+                        .as_deref()
+                        .map(|id| format!("para:{id}"))
+                        .unwrap_or_else(|| format!("p{current_idx}"));
+                    let style_id = para.formatting.as_ref().and_then(|f| f.style_id.clone());
+                    let is_list_item = para.list_rendering.is_some();
+                    let (bold, italic, underline, strike) = inspect_paragraph_run_marks(para);
+
+                    blocks.push(OfficeDocxFlowBlock::Paragraph {
+                        anchor,
+                        para_id: para.para_id.clone(),
+                        text: trimmed.to_owned(),
+                        heading_level,
+                        style_id,
+                        is_list_item,
+                        bold,
+                        italic,
+                        underline,
+                        strike,
+                    });
+                }
+                BlockContent::Table(table) => {
+                    let cur_table = table_idx;
+                    table_idx = table_idx.saturating_add(1);
+                    let mut rows_out = Vec::with_capacity(table.rows.len().min(64));
+                    for (r_idx, row) in table.rows.iter().take(64).enumerate() {
+                        let mut cells_out = Vec::with_capacity(row.cells.len().min(20));
+                        for cell in row.cells.iter().take(20) {
+                            let mut cell_lines = Vec::new();
+                            let mut first_anchor: Option<String> = None;
+                            let mut any_bold = r_idx == 0;
+                            for cb in &cell.content {
+                                if let BlockContent::Paragraph(cp) = cb {
+                                    if first_anchor.is_none() {
+                                        first_anchor =
+                                            cp.para_id.as_deref().map(|id| format!("para:{id}"));
+                                    }
+                                    let (b, _, _, _) = inspect_paragraph_run_marks(cp);
+                                    if b {
+                                        any_bold = true;
+                                    }
+                                    let t = get_paragraph_text(cp);
+                                    let tt = t.trim();
+                                    if !tt.is_empty() {
+                                        cell_lines.push(tt.to_owned());
+                                    }
+                                }
+                            }
+                            cells_out.push(OfficeDocxTableCell {
+                                para_anchor: first_anchor,
+                                text: cell_lines.join("\n"),
+                                bold: any_bold,
+                            });
+                        }
+                        rows_out.push(cells_out);
+                    }
+                    blocks.push(OfficeDocxFlowBlock::Table {
+                        anchor: format!("table:{cur_table}"),
+                        rows: rows_out,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        blocks
     }
 
     pub fn search(&self, query: &str, case_sensitive: bool, limit: usize) -> OfficeSearchPage {
@@ -522,6 +617,79 @@ impl DocxEngineSession {
                 });
                 self.run_docx_json_step(anchor, step)
             }
+            OfficeEditOperation::DocxFormatParagraph {
+                anchor,
+                bold,
+                italic,
+                underline,
+                strike,
+            } => {
+                let para_id = self.resolve_paragraph_id_for_anchor(anchor)?;
+                let para_text = self
+                    .document
+                    .paragraph(&para_id)
+                    .map(get_paragraph_text)
+                    .unwrap_or_default();
+                if para_text.trim().is_empty() {
+                    return Ok(());
+                }
+                let mut set_map = serde_json::Map::new();
+                let mut clear_vec: Vec<&str> = Vec::new();
+                match bold {
+                    Some(true) => {
+                        set_map.insert("bold".to_owned(), json!(true));
+                    }
+                    Some(false) => clear_vec.push("bold"),
+                    None => {}
+                }
+                match italic {
+                    Some(true) => {
+                        set_map.insert("italic".to_owned(), json!(true));
+                    }
+                    Some(false) => clear_vec.push("italic"),
+                    None => {}
+                }
+                match underline {
+                    Some(true) => {
+                        set_map.insert("underline".to_owned(), json!("single"));
+                    }
+                    Some(false) => clear_vec.push("underline"),
+                    None => {}
+                }
+                match strike {
+                    Some(true) => {
+                        set_map.insert("strike".to_owned(), json!(true));
+                    }
+                    Some(false) => clear_vec.push("strike"),
+                    None => {}
+                }
+                let mut step = json!({
+                    "op": "formatText",
+                    "target": {
+                        "kind": "paragraph",
+                        "story": "body",
+                        "paraId": para_id,
+                    },
+                    "onUnsupported": "skip",
+                });
+                if !set_map.is_empty() {
+                    step["set"] = serde_json::Value::Object(set_map);
+                }
+                if !clear_vec.is_empty() {
+                    step["clear"] = json!(clear_vec);
+                }
+                self.run_docx_json_step(anchor.clone(), step)
+            }
+            OfficeEditOperation::DocxDeleteParagraph { anchor } => {
+                let para_id = self.resolve_paragraph_id_for_anchor(anchor)?;
+                let step = json!({
+                    "op": "deleteParagraphs",
+                    "story": "body",
+                    "firstParaId": para_id,
+                    "lastParaId": para_id,
+                });
+                self.run_docx_json_step(anchor.clone(), step)
+            }
             _ => Err(Box::new((
                 String::new(),
                 VibexError::validation(
@@ -606,7 +774,7 @@ impl DocxEngineSession {
         let avail_h = (h * 0.80).max(32.0);
 
         let all_paragraphs = self.document.paragraphs();
-        let mut entries: Vec<(String, OfficeHitBoxKind, f32, bool)> = Vec::new();
+        let mut entries: Vec<(String, OfficeHitBoxKind, f32, bool, Option<String>)> = Vec::new();
 
         if let Ok(pages) = self.document.read_pages(page_index, Some(1))
             && let Some(page) = pages.pages.first()
@@ -640,7 +808,14 @@ impl DocxEngineSession {
                 } else {
                     est_lines
                 };
-                entries.push((anchor, OfficeHitBoxKind::Paragraph, weight, true));
+                let clean_label = (!trimmed.is_empty()).then(|| truncate_chars(trimmed, 42));
+                entries.push((
+                    anchor,
+                    OfficeHitBoxKind::Paragraph,
+                    weight,
+                    true,
+                    clean_label,
+                ));
             }
             for (t_idx, table) in page.tables.iter().enumerate() {
                 let rows = table.rows.len().clamp(1, 14) as f32;
@@ -649,6 +824,7 @@ impl DocxEngineSession {
                     OfficeHitBoxKind::TableCell,
                     rows * 1.25,
                     false,
+                    Some(format!("Table {}", t_idx + 1)),
                 ));
             }
         }
@@ -664,11 +840,17 @@ impl DocxEngineSession {
                         ctrl.value,
                         ControlValue::Text { .. } | ControlValue::Checkbox { .. }
                     );
+                let ctrl_label = ctrl
+                    .metadata
+                    .alias
+                    .clone()
+                    .or_else(|| ctrl.metadata.tag.clone());
                 entries.push((
                     format!("sdt:{idx}"),
                     OfficeHitBoxKind::ContentControl,
                     1.15,
                     editable,
+                    ctrl_label,
                 ));
             }
         }
@@ -677,14 +859,18 @@ impl DocxEngineSession {
             return boxes;
         }
 
-        let total_weight: f32 = entries.iter().map(|(_, _, w, _)| *w).sum::<f32>().max(1.0);
+        let total_weight: f32 = entries
+            .iter()
+            .map(|(_, _, w, _, _)| *w)
+            .sum::<f32>()
+            .max(1.0);
         // Cap vertical coverage when a page has only a few short lines so hit-boxes
         // hug the top reading flow instead of stretching to the bottom margin.
         let natural_unit_px = (h * 0.032).max(18.0);
         let effective_h = (total_weight * natural_unit_px).min(avail_h);
 
         let mut cursor_y = top_y;
-        for (anchor, kind, weight, editable) in entries {
+        for (anchor, kind, weight, editable, clean_label) in entries {
             let band_h = ((weight / total_weight) * effective_h).max(16.0);
             boxes.push(OfficeHitBox {
                 anchor,
@@ -694,6 +880,13 @@ impl DocxEngineSession {
                 width_px: band_w,
                 height_px: (band_h - 3.0).max(14.0),
                 editable,
+                label: clean_label.clone(),
+                text_excerpt: clean_label,
+                font_size_pt: None,
+                bold: false,
+                italic: false,
+                text_color: None,
+                fill_color: None,
             });
             cursor_y += band_h;
         }
@@ -857,5 +1050,43 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{collected}...")
     } else {
         collected
+    }
+}
+
+fn inspect_paragraph_run_marks(
+    paragraph: &betteroffice_docx::Paragraph,
+) -> (bool, bool, bool, bool) {
+    let mut any_run = false;
+    let mut all_bold = true;
+    let mut all_italic = true;
+    let mut all_underline = true;
+    let mut all_strike = true;
+
+    for node in &paragraph.content {
+        if let ParagraphContent::Inline(betteroffice_docx::InlineNode::Run(run)) = node {
+            any_run = true;
+            let fmt = run.formatting.as_ref();
+            if !fmt.and_then(|f| f.bold).unwrap_or(false) {
+                all_bold = false;
+            }
+            if !fmt.and_then(|f| f.italic).unwrap_or(false) {
+                all_italic = false;
+            }
+            if fmt.and_then(|f| f.underline.as_ref()).is_none() {
+                all_underline = false;
+            }
+            if !fmt
+                .map(|f| f.strike.unwrap_or(false) || f.double_strike.unwrap_or(false))
+                .unwrap_or(false)
+            {
+                all_strike = false;
+            }
+        }
+    }
+
+    if !any_run {
+        (false, false, false, false)
+    } else {
+        (all_bold, all_italic, all_underline, all_strike)
     }
 }

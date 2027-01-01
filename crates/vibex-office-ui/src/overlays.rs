@@ -1,10 +1,10 @@
-//! Contextual Office overlays, banners, and popovers:
-//! - Selection Action Capsule (`Quote to chat` + `Ask Agent to edit` inline input)
+//! Contextual Office floating popovers, menus, and safety banners:
+//! - Place Jump Menu (`place_anchor` dropdown for slides, worksheets, or chapters)
+//! - Floating AI Co-Authoring Popover above the bottom dock (zero raw `#anchor` noise)
+//! - Floating Quick Review-Note Popover above the bottom dock
 //! - Find in Document bar (`Cmd/Ctrl+F`)
-//! - External Disk Conflict banner (`Reload from disk` / `Keep current changes`)
-//! - Lossless `EditRefusal` banner (`Save as comment` / `Open in system app`)
-//! - Font Substitution transparency popover
-//! - `More` overflow menu overlay (zero trailing ellipses)
+//! - External Disk Conflict & Lossless `EditRefusal` banners
+//! - Font Substitution transparency popover & `More` overflow menu
 
 use std::sync::Arc;
 
@@ -12,298 +12,21 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     OfficeAccessMode, OfficeCreateKind, OfficeDocumentSnapshot, OfficeEditOperation,
-    OfficeEngineFamily, OfficeExportFormat, OfficeFormatSummary,
+    OfficeEngineFamily, OfficeExportFormat, OfficeFormatSummary, OfficeOutlineNodeKind,
 };
 use vibex_nsh_ui::{
-    anchored_menu_overlay, ghost_btn, icon_btn, icons, outline_action_btn, primary_btn,
-    secondary_btn,
+    anchored_menu_overlay, icon_btn, icons, outline_action_btn, primary_btn, secondary_btn,
 };
 
 use crate::{
-    bridge::{OfficeActiveSelection, OfficeBridge, OfficeUiCommand, OfficeUiSnapshot},
+    bridge::{OfficeBridge, OfficeUiCommand, OfficeUiSnapshot, clean_human_label},
+    review_drawer::default_note_anchor,
     theme::OfficeTheme,
 };
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_selection_capsule(
-    snap: &OfficeUiSnapshot,
-    selection: &OfficeActiveSelection,
-    inline_edit_open: Signal<bool>,
-    inline_edit_draft: Signal<String>,
-    ask_agent_open: Signal<bool>,
-    ask_agent_draft: Signal<String>,
-    theme: OfficeTheme,
-    bridge: Arc<OfficeBridge>,
-) -> AnyElement {
-    let locale = snap.locale;
-    let base = theme.base;
-    let anchor = selection.anchor.clone();
-    let label = selection.label.clone();
-    let can_edit_in_place = selection.editable
-        && snap
-            .document
-            .as_ref()
-            .is_some_and(|d| d.access_mode.allows_in_place_save());
-    let engine = snap.document.as_ref().map(|d| d.engine);
-
-    let b_quote = Arc::clone(&bridge);
-    let anchor_quote = anchor.clone();
-
-    let b_clear = Arc::clone(&bridge);
-    let is_asking = ask_agent_open.get();
-    let is_editing = inline_edit_open.get();
-    let is_checkbox_sdt = anchor.starts_with("sdt:")
-        && matches!(selection.formula_or_raw.as_deref(), Some("[x]" | "[ ]"));
-
-    let mut row = view()
-        .w_full()
-        .px(px(12.0))
-        .py(px(7.0))
-        .rounded(px(9.0))
-        .bg(base.surface_elevated)
-        .border_1()
-        .border_color(theme.selection_border)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .min_w(px(0.0))
-                .flex_1()
-                .child(
-                    text(format!("#{anchor}"))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(base.primary)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    text(label)
-                        .text_size(px(12.0))
-                        .text_color(base.fg_secondary)
-                        .truncate(),
-                ),
-        );
-
-    let mut actions = view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .flex_shrink_0();
-
-    if can_edit_in_place && engine != Some(OfficeEngineFamily::Xlsx) {
-        if is_checkbox_sdt {
-            let currently_checked = selection.formula_or_raw.as_deref() == Some("[x]");
-            if let Some(ctrl_idx) = anchor
-                .strip_prefix("sdt:")
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                let b_chk = Arc::clone(&bridge);
-                actions = actions.child(primary_btn(
-                    if currently_checked {
-                        locale.tr("Uncheck", "取消勾选", "取消勾選")
-                    } else {
-                        locale.tr("Check", "勾选", "勾選")
-                    },
-                    Some(icons::check_circle()),
-                    snap.busy,
-                    26.0,
-                    base,
-                    move || {
-                        b_chk.send(OfficeUiCommand::ApplyEdits(vec![
-                            OfficeEditOperation::DocxSetCheckbox {
-                                control_index: ctrl_idx,
-                                checked: !currently_checked,
-                            },
-                        ]));
-                    },
-                ));
-            }
-        } else {
-            let seed_text = selection.formula_or_raw.clone().unwrap_or_default();
-            actions = actions.child(ghost_btn(
-                locale.tr("Edit text", "编辑文本", "編輯文字"),
-                Some(icons::pencil()),
-                is_editing,
-                false,
-                26.0,
-                base,
-                move || {
-                    let next = !inline_edit_open.get_untracked();
-                    if next {
-                        ask_agent_open.set(false);
-                        inline_edit_draft.set(seed_text.clone());
-                    }
-                    inline_edit_open.set(next);
-                },
-            ));
-        }
-
-        if anchor.starts_with("sdt:") {
-            let b_prev_f = Arc::clone(&bridge);
-            let b_next_f = Arc::clone(&bridge);
-            actions = actions
-                .child(icon_btn(
-                    icons::chevron_left(),
-                    24.0,
-                    13.0,
-                    base.fg_secondary,
-                    false,
-                    base,
-                    move || b_prev_f.send(OfficeUiCommand::StepFormField { forward: false }),
-                ))
-                .child(icon_btn(
-                    icons::chevron_right(),
-                    24.0,
-                    13.0,
-                    base.fg_secondary,
-                    false,
-                    base,
-                    move || b_next_f.send(OfficeUiCommand::StepFormField { forward: true }),
-                ));
-        }
-    }
-
-    actions = actions
-        .child(outline_action_btn(
-            locale.tr("Quote to chat", "引用到对话", "引用到對話"),
-            Some(icons::message_circle()),
-            false,
-            26.0,
-            base,
-            move || {
-                b_quote.send(OfficeUiCommand::QuoteSelectionToChat {
-                    anchor: anchor_quote.clone(),
-                });
-            },
-        ))
-        .child(ghost_btn(
-            locale.tr("Ask Agent to edit", "让 Agent 修改", "讓 Agent 修改"),
-            Some(icons::sparkles()),
-            is_asking,
-            false,
-            26.0,
-            base,
-            move || {
-                let next = !ask_agent_open.get_untracked();
-                if next {
-                    inline_edit_open.set(false);
-                }
-                ask_agent_open.set(next);
-            },
-        ))
-        .child(icon_btn(
-            icons::x_mark(),
-            24.0,
-            13.0,
-            base.fg_muted,
-            false,
-            base,
-            move || {
-                ask_agent_open.set(false);
-                inline_edit_open.set(false);
-                b_clear.send(OfficeUiCommand::ClearSelection);
-            },
-        ));
-    row = row.child(actions);
-
-    if !is_asking && !(is_editing && can_edit_in_place) {
-        return row.into_element();
-    }
-
-    let mut stack = view().w_full().flex_col().gap(px(6.0)).child(row);
-
-    if is_editing && can_edit_in_place {
-        stack = stack.child(render_inline_anchor_editor(
-            snap,
-            &anchor,
-            engine,
-            inline_edit_open,
-            inline_edit_draft,
-            theme,
-            Arc::clone(&bridge),
-        ));
-    }
-
-    if is_asking {
-        let b_submit = Arc::clone(&bridge);
-        let anchor_submit = anchor.clone();
-        let b_btn_submit = bridge;
-        let anchor_btn = anchor;
-
-        let prompt_row = view()
-            .w_full()
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(8.0))
-            .bg(base.card_surface)
-            .border_1()
-            .border_color(base.control_border)
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                input()
-                    .value(move || ask_agent_draft.get())
-                    .placeholder(locale.tr(
-                        "Describe how Agent should update this selection",
-                        "输入针对当前选中区域的修改要求，按 Enter 发送",
-                        "輸入針對目前選取區域的修改要求，按 Enter 傳送",
-                    ))
-                    .placeholder_color(base.fg_muted)
-                    .caret_color(base.primary)
-                    .text_size(px(12.0))
-                    .text_color(base.fg)
-                    .auto_focus(true)
-                    .flex_1()
-                    .on_change(move |v: &str| ask_agent_draft.set(v.to_owned()))
-                    .on_key_press(move |key: &str| {
-                        if key == "Escape" {
-                            ask_agent_open.set(false);
-                        }
-                    })
-                    .on_submit(move |v: &str| {
-                        let trimmed = v.trim().to_owned();
-                        if !trimmed.is_empty() {
-                            b_submit.send(OfficeUiCommand::AskAgentToEdit {
-                                anchor: anchor_submit.clone(),
-                                instruction: trimmed,
-                            });
-                            ask_agent_draft.set(String::new());
-                            ask_agent_open.set(false);
-                        }
-                    }),
-            )
-            .child(primary_btn(
-                locale.tr("Send", "发送", "傳送"),
-                Some(icons::sparkles()),
-                false,
-                26.0,
-                base,
-                move || {
-                    let trimmed = ask_agent_draft.get_untracked().trim().to_owned();
-                    if !trimmed.is_empty() {
-                        b_btn_submit.send(OfficeUiCommand::AskAgentToEdit {
-                            anchor: anchor_btn.clone(),
-                            instruction: trimmed,
-                        });
-                        ask_agent_draft.set(String::new());
-                        ask_agent_open.set(false);
-                    }
-                },
-            ));
-        stack = stack.child(prompt_row);
-    }
-
-    stack.into_element()
-}
-
-fn build_anchor_text_edit_op(
+/// Maps a document/slide/table anchor and edited text into the corresponding
+/// lossless [`OfficeEditOperation`].
+pub(crate) fn build_anchor_text_edit_op(
     anchor: &str,
     engine: Option<OfficeEngineFamily>,
     new_text: String,
@@ -356,190 +79,595 @@ fn build_anchor_text_edit_op(
     }
 }
 
-fn render_inline_anchor_editor(
+/// Anchored place-jump menu attached to the top-left Unified Nav + Jump Capsule.
+pub fn render_place_jump_popover(
     snap: &OfficeUiSnapshot,
-    anchor: &str,
-    engine: Option<OfficeEngineFamily>,
-    inline_edit_open: Signal<bool>,
-    inline_edit_draft: Signal<String>,
+    doc: &OfficeDocumentSnapshot,
+    anchor: &ElementRef,
+    place_open: Signal<bool>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let base = theme.base;
-    let anchor_owned = anchor.to_owned();
+    let mut list = view().w_full().max_h(px(320.0)).flex_col().gap(px(2.0));
 
-    let mut card = view()
-        .w_full()
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
-        .bg(base.card_surface)
-        .border_1()
-        .border_color(theme.selection_border)
-        .flex_col()
-        .gap(px(6.0));
-
-    let is_docx_para = engine == Some(OfficeEngineFamily::Docx)
-        && (anchor.starts_with("para:") || anchor.starts_with('p'));
-    if is_docx_para {
-        let mut style_bar = view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0));
-        let mut styles_left = view().flex_row().items_center().gap(px(4.0));
-        for (style_id, label) in [
-            ("Normal", locale.tr("Normal", "正文", "內文")),
-            ("Heading1", "H1"),
-            ("Heading2", "H2"),
-            ("Heading3", "H3"),
-            ("Title", locale.tr("Title", "标题", "標題")),
-            ("Quote", locale.tr("Quote", "引用", "引言")),
-        ] {
-            let b_style = Arc::clone(&bridge);
-            let a_style = anchor_owned.clone();
-            let sid = style_id.to_owned();
-            styles_left = styles_left.child(
-                button()
-                    .on_press(move || {
-                        b_style.send(OfficeUiCommand::ApplyEdits(vec![
-                            OfficeEditOperation::DocxSetParagraphStyle {
-                                anchor: a_style.clone(),
-                                style_id: sid.clone(),
-                            },
-                        ]));
-                    })
-                    .h(px(22.0))
-                    .px(px(7.0))
-                    .rounded(px(5.0))
-                    .bg(base.tile_surface)
-                    .hover(move |s| s.bg(base.surface_hover))
-                    .flex_row()
-                    .items_center()
-                    .child(
-                        text(label)
-                            .text_size(px(11.0))
-                            .text_color(base.fg_secondary),
-                    ),
-            );
-        }
-        let b_ins = Arc::clone(&bridge);
-        let a_ins = anchor_owned.clone();
-        style_bar = style_bar.child(styles_left).child(ghost_btn(
-            locale.tr("Insert paragraph below", "下方插入段落", "下方插入段落"),
-            Some(icons::plus()),
-            false,
-            snap.busy,
-            22.0,
-            base,
-            move || {
-                let text_val = inline_edit_draft.get_untracked();
-                let payload = if text_val.trim().is_empty() {
-                    "New paragraph".to_owned()
-                } else {
-                    text_val
-                };
-                b_ins.send(OfficeUiCommand::ApplyEdits(vec![
-                    OfficeEditOperation::DocxInsertParagraph {
-                        after_anchor: a_ins.clone(),
-                        text: payload,
-                        style_id: None,
+    match &doc.summary {
+        OfficeFormatSummary::Pptx(pptx) => {
+            for slide in &pptx.slides {
+                let idx = slide.index;
+                let active = snap.active_page_or_slide == idx;
+                let title = slide
+                    .title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        locale.tr_fmt(
+                            "Slide {n}",
+                            "第 {n} 页幻灯片",
+                            "第 {n} 頁投影片",
+                            &[("n", format!("{:02}", idx + 1))],
+                        )
+                    });
+                let b = Arc::clone(&bridge);
+                list = list.child(jump_row(
+                    format!("{:02}", idx + 1),
+                    title,
+                    active,
+                    theme,
+                    move || {
+                        place_open.set(false);
+                        b.send(OfficeUiCommand::SelectPageOrSlide(idx));
                     },
-                ]));
-                inline_edit_open.set(false);
-            },
-        ));
-        card = card.child(style_bar);
+                ));
+            }
+        }
+        OfficeFormatSummary::Xlsx(xlsx) => {
+            for sheet in &xlsx.sheets {
+                let idx = sheet.index;
+                let active = snap.active_sheet_index == idx;
+                let b = Arc::clone(&bridge);
+                list = list.child(jump_row(
+                    format!("{:02}", idx + 1),
+                    format!("{} ({}×{})", sheet.name, sheet.total_rows, sheet.total_cols),
+                    active,
+                    theme,
+                    move || {
+                        place_open.set(false);
+                        b.send(OfficeUiCommand::SelectSheet(idx));
+                    },
+                ));
+            }
+        }
+        OfficeFormatSummary::Ods(ods) => {
+            for (idx, name) in ods.sheet_names.iter().enumerate() {
+                let active = snap.active_sheet_index == idx;
+                let b = Arc::clone(&bridge);
+                list = list.child(jump_row(
+                    format!("{:02}", idx + 1),
+                    name.clone(),
+                    active,
+                    theme,
+                    move || {
+                        place_open.set(false);
+                        b.send(OfficeUiCommand::SelectSheet(idx));
+                    },
+                ));
+            }
+        }
+        _ => {
+            if let Some(outline) = snap.outline.as_ref() {
+                let chapters: Vec<_> = outline
+                    .items
+                    .iter()
+                    .filter(|n| {
+                        matches!(
+                            n.kind,
+                            OfficeOutlineNodeKind::Heading | OfficeOutlineNodeKind::Table
+                        )
+                    })
+                    .take(24)
+                    .collect();
+                if chapters.is_empty() {
+                    list = list.child(
+                        view().p(px(8.0)).child(
+                            text(locale.tr(
+                                "No chapter headings",
+                                "当前文档无显式章节标题",
+                                "目前文件無顯式章節標題",
+                            ))
+                            .text_size(px(11.5))
+                            .text_color(base.fg_muted),
+                        ),
+                    );
+                } else {
+                    for (i, node) in chapters.into_iter().enumerate() {
+                        let a = node.anchor.clone();
+                        let active = snap
+                            .selection
+                            .as_ref()
+                            .is_some_and(|s| s.anchor == node.anchor);
+                        let label = clean_human_label(&node.label, &node.anchor, locale);
+                        let b = Arc::clone(&bridge);
+                        list = list.child(jump_row(
+                            format!("§{}", i + 1),
+                            label,
+                            active,
+                            theme,
+                            move || {
+                                place_open.set(false);
+                                b.send(OfficeUiCommand::SelectOutlineAnchor(a.clone()));
+                            },
+                        ));
+                    }
+                }
+            }
+        }
     }
 
-    let b_enter = Arc::clone(&bridge);
-    let a_enter = anchor_owned.clone();
-    let b_save = Arc::clone(&bridge);
-    let a_save = anchor_owned.clone();
+    anchored_menu_overlay(
+        anchor,
+        248.0,
+        base,
+        move || place_open.set(false),
+        scroll()
+            .w_full()
+            .max_h(px(320.0))
+            .child(list)
+            .into_element(),
+    )
+}
 
-    let mut editor_row = view()
+fn jump_row(
+    prefix: String,
+    title: String,
+    active: bool,
+    theme: OfficeTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let base = theme.base;
+    button()
+        .on_press(on_press)
         .w_full()
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .bg(if active {
+            theme.selection_wash
+        } else {
+            rgba(0x00000000).into()
+        })
+        .hover(move |s| s.bg(base.surface_hover))
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(7.0))
         .child(
-            input()
-                .value(move || inline_edit_draft.get())
-                .placeholder(locale.tr(
-                    "Edit content directly (Enter to apply, Esc to cancel)",
-                    "直接输入文本修改（按 Enter 应用，Esc 取消）",
-                    "直接輸入文字修改（按 Enter 套用，Esc 取消）",
-                ))
-                .placeholder_color(base.fg_muted)
-                .caret_color(base.primary)
-                .text_size(px(12.5))
-                .text_color(base.fg)
-                .auto_focus(true)
-                .flex_1()
-                .on_change(move |v: &str| inline_edit_draft.set(v.to_owned()))
-                .on_key_press(move |key: &str| {
-                    if key == "Escape" {
-                        inline_edit_open.set(false);
-                    }
-                })
-                .on_submit(move |v: &str| {
-                    if let Some(op) = build_anchor_text_edit_op(&a_enter, engine, v.to_owned()) {
-                        b_enter.send(OfficeUiCommand::ApplyEdits(vec![op]));
-                        inline_edit_open.set(false);
-                    }
-                }),
+            text(prefix)
+                .text_size(px(10.5))
+                .tabular_nums()
+                .font_family(SharedString::from("monospace"))
+                .text_color(if active { base.primary } else { base.fg_muted })
+                .flex_shrink_0(),
         )
-        .child(primary_btn(
-            locale.tr("Apply", "应用", "套用"),
-            Some(icons::check()),
-            snap.busy,
-            26.0,
-            base,
-            move || {
-                let current = inline_edit_draft.get_untracked();
-                if let Some(op) = build_anchor_text_edit_op(&a_save, engine, current) {
-                    b_save.send(OfficeUiCommand::ApplyEdits(vec![op]));
-                    inline_edit_open.set(false);
-                }
-            },
-        ));
+        .child(
+            text(title)
+                .text_size(px(12.0))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(base.fg)
+                .truncate(),
+        )
+        .into_element()
+}
 
-    if engine == Some(OfficeEngineFamily::Pptx)
-        && let Some(rest) = anchor_owned.strip_prefix("slide-")
-    {
-        let slide_num_s = rest.split('/').next().unwrap_or(rest);
-        if let Ok(slide_num) = slide_num_s.parse::<usize>()
-            && slide_num >= 1
-        {
-            let slide_idx = slide_num - 1;
-            let b_cmt = bridge;
-            editor_row = editor_row.child(secondary_btn(
-                locale.tr("Add comment", "添加批注", "新增註解"),
-                Some(icons::message_circle()),
-                snap.busy,
-                false,
-                26.0,
-                base,
-                move || {
-                    let note = inline_edit_draft.get_untracked().trim().to_owned();
-                    if !note.is_empty() {
-                        b_cmt.send(OfficeUiCommand::ApplyEdits(vec![
-                            OfficeEditOperation::PptxAddComment {
-                                slide_index: slide_idx,
-                                author: "User".to_owned(),
-                                text: note,
-                            },
-                        ]));
-                        inline_edit_open.set(false);
-                    }
-                },
-            ));
-        }
+/// Floating AI Co-Authoring Popover anchored above the bottom floating dock.
+pub fn render_floating_ai_popover(
+    snap: &OfficeUiSnapshot,
+    doc: &OfficeDocumentSnapshot,
+    ai_popover_open: Signal<bool>,
+    ai_prompt_draft: Signal<String>,
+    theme: OfficeTheme,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let base = theme.base;
+    let scope_label = snap.human_selection_scope();
+    let target_anchor = default_note_anchor(snap, doc);
+
+    let quick_presets: [(&str, &str); 3] = match doc.engine {
+        OfficeEngineFamily::Pptx => [
+            (
+                locale.tr("Sharpen copy", "精炼幻灯片表达", "精煉投影片表達"),
+                "请精炼当前幻灯片文案，突出核心战略论点并保持原有版式层次。",
+            ),
+            (
+                locale.tr("Executive bullets", "提炼管理层要点", "提煉管理層要點"),
+                "请将当前页内容重组为 3 条高密度管理决策要点。",
+            ),
+            (
+                locale.tr("Draft speaker notes", "补全演讲备注", "補全講者備忘稿"),
+                "请根据当前幻灯片内容生成自然专业的演讲者串词备注。",
+            ),
+        ],
+        OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => [
+            (
+                locale.tr("Write formula", "生成汇总公式", "產生彙總公式"),
+                "请为当前选区编写无损统计/汇总公式并实时重算。",
+            ),
+            (
+                locale.tr("Spot anomalies", "排查异常数据", "排查異常資料"),
+                "请分析当前工作表选区的数值分布与潜在异常项。",
+            ),
+            (
+                locale.tr(
+                    "Clean formatting",
+                    "规范数值与表头格式",
+                    "規範數值與表頭格式",
+                ),
+                "请规范当前表格区域的表头样式、货币千分位与对齐方式。",
+            ),
+        ],
+        _ => [
+            (
+                locale.tr("Polish tone", "专业润色措辞", "專業潤飾措辭"),
+                "请在保持原意与格式结构不变的前提下润色当前段落表述。",
+            ),
+            (
+                locale.tr("Tighten length", "压缩精简篇幅", "壓縮精簡篇幅"),
+                "请将当前内容精简 30%，保留关键约束与执行细节。",
+            ),
+            (
+                locale.tr("Check consistency", "审查前后一致性", "審查前後一致性"),
+                "请检查当前章节术语、数据与上下文是否存在矛盾或遗漏。",
+            ),
+        ],
+    };
+
+    let mut chips_row = view().w_full().flex_row().flex_wrap().gap(px(5.0));
+    for (chip_title, chip_prompt) in quick_presets {
+        let b_preset = Arc::clone(&bridge);
+        let a_preset = target_anchor.clone();
+        let prompt_str = chip_prompt.to_owned();
+        chips_row = chips_row.child(
+            button()
+                .on_press(move || {
+                    b_preset.send(OfficeUiCommand::AskAgentToEdit {
+                        anchor: a_preset.clone(),
+                        instruction: prompt_str.clone(),
+                    });
+                    ai_popover_open.set(false);
+                })
+                .h(px(24.0))
+                .px(px(9.0))
+                .rounded(px(7.0))
+                .bg(theme.sub_well_bg)
+                .border_1()
+                .border_color(base.card_border)
+                .hover(move |s| s.bg(base.surface_hover))
+                .flex_row()
+                .items_center()
+                .child(
+                    text(chip_title)
+                        .text_size(px(11.0))
+                        .text_color(base.fg_secondary),
+                ),
+        );
     }
 
-    card.child(editor_row).into_element()
+    let b_quote = Arc::clone(&bridge);
+    let a_quote = target_anchor.clone();
+    let b_enter = Arc::clone(&bridge);
+    let a_enter = target_anchor.clone();
+    let b_send = bridge;
+    let a_send = target_anchor;
+
+    let card = view()
+        .w(px(if snap.compact_mode { 336.0 } else { 448.0 }))
+        .p(px(12.0))
+        .rounded(px(14.0))
+        .bg(theme.island_bg)
+        .border_1()
+        .border_color(theme.island_rim)
+        .shadow_lg()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg(icons::sparkles())
+                                .size(px(13.0))
+                                .flex_shrink_0()
+                                .text_color(base.primary),
+                        )
+                        .child(
+                            view()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(theme.ai_pill_bg)
+                                .child(
+                                    text(scope_label)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(base.primary)
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(outline_action_btn(
+                            locale.tr("Quote to chat", "引用至会话", "引用至對話"),
+                            Some(icons::message_circle()),
+                            false,
+                            24.0,
+                            base,
+                            move || {
+                                b_quote.send(OfficeUiCommand::QuoteSelectionToChat {
+                                    anchor: a_quote.clone(),
+                                });
+                                ai_popover_open.set(false);
+                            },
+                        ))
+                        .child(icon_btn(
+                            icons::x_mark(),
+                            22.0,
+                            12.0,
+                            base.fg_muted,
+                            false,
+                            base,
+                            move || ai_popover_open.set(false),
+                        )),
+                ),
+        )
+        .child(chips_row)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .h(px(30.0))
+                        .px(px(9.0))
+                        .rounded(px(8.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.control_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || ai_prompt_draft.get())
+                                .placeholder(locale.tr(
+                                    "Describe lossless edit or analysis for this scope",
+                                    "输入修改或分析要求，AI 将生成可审阅的无损提案",
+                                    "輸入修改或分析要求，AI 將產生可審閱的無損提案",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(12.0))
+                                .text_color(base.fg)
+                                .auto_focus(true)
+                                .w_full()
+                                .on_change(move |v: &str| ai_prompt_draft.set(v.to_owned()))
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        ai_popover_open.set(false);
+                                    }
+                                })
+                                .on_submit(move |v: &str| {
+                                    let trimmed = v.trim().to_owned();
+                                    if !trimmed.is_empty() {
+                                        b_enter.send(OfficeUiCommand::AskAgentToEdit {
+                                            anchor: a_enter.clone(),
+                                            instruction: trimmed,
+                                        });
+                                        ai_prompt_draft.set(String::new());
+                                        ai_popover_open.set(false);
+                                    }
+                                }),
+                        ),
+                )
+                .child(primary_btn(
+                    locale.tr("Stage proposal", "生成提案", "產生提案"),
+                    Some(icons::sparkles()),
+                    false,
+                    30.0,
+                    base,
+                    move || {
+                        let trimmed = ai_prompt_draft.get_untracked().trim().to_owned();
+                        if !trimmed.is_empty() {
+                            b_send.send(OfficeUiCommand::AskAgentToEdit {
+                                anchor: a_send.clone(),
+                                instruction: trimmed,
+                            });
+                            ai_prompt_draft.set(String::new());
+                            ai_popover_open.set(false);
+                        }
+                    },
+                )),
+        );
+
+    view()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(58.0))
+        .pointer_events(PointerEvents::BoxNone)
+        .flex_row()
+        .justify_center()
+        .child(card)
+        .into_element()
+}
+
+/// Floating quick Review-Note Popover anchored above the bottom dock.
+pub fn render_floating_note_popover(
+    snap: &OfficeUiSnapshot,
+    doc: &OfficeDocumentSnapshot,
+    note_popover_open: Signal<bool>,
+    note_draft: Signal<String>,
+    theme: OfficeTheme,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let base = theme.base;
+    let scope_label = snap.human_selection_scope();
+    let target_anchor = default_note_anchor(snap, doc);
+
+    let b_enter = Arc::clone(&bridge);
+    let a_enter = target_anchor.clone();
+    let l_enter = scope_label.clone();
+    let b_btn = bridge;
+    let a_btn = target_anchor;
+    let l_btn = scope_label.clone();
+
+    let card = view()
+        .w(px(if snap.compact_mode { 324.0 } else { 400.0 }))
+        .p(px(10.0))
+        .rounded(px(13.0))
+        .bg(theme.island_bg)
+        .border_1()
+        .border_color(theme.island_rim)
+        .shadow_lg()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            svg(icons::message_square())
+                                .size(px(12.5))
+                                .text_color(base.warning),
+                        )
+                        .child(
+                            text(scope_label)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(base.fg_secondary)
+                                .truncate(),
+                        ),
+                )
+                .child(icon_btn(
+                    icons::x_mark(),
+                    22.0,
+                    12.0,
+                    base.fg_muted,
+                    false,
+                    base,
+                    move || note_popover_open.set(false),
+                )),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.control_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || note_draft.get())
+                                .placeholder(locale.tr(
+                                    "Add anchored review note (Enter to pin)",
+                                    "输入审阅批注（按 Enter 锚定至当前位置）",
+                                    "輸入審閱註解（按 Enter 錨定至目前位置）",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(12.0))
+                                .text_color(base.fg)
+                                .auto_focus(true)
+                                .w_full()
+                                .on_change(move |v: &str| note_draft.set(v.to_owned()))
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        note_popover_open.set(false);
+                                    }
+                                })
+                                .on_submit(move |v: &str| {
+                                    let trimmed = v.trim().to_owned();
+                                    if !trimmed.is_empty() {
+                                        b_enter.send(OfficeUiCommand::AddReviewNote {
+                                            anchor: a_enter.clone(),
+                                            target_label: l_enter.clone(),
+                                            text: trimmed,
+                                        });
+                                        note_draft.set(String::new());
+                                        note_popover_open.set(false);
+                                    }
+                                }),
+                        ),
+                )
+                .child(primary_btn(
+                    locale.tr("Pin note", "记录批注", "記錄註解"),
+                    Some(icons::check()),
+                    false,
+                    28.0,
+                    base,
+                    move || {
+                        let trimmed = note_draft.get_untracked().trim().to_owned();
+                        if !trimmed.is_empty() {
+                            b_btn.send(OfficeUiCommand::AddReviewNote {
+                                anchor: a_btn.clone(),
+                                target_label: l_btn.clone(),
+                                text: trimmed,
+                            });
+                            note_draft.set(String::new());
+                            note_popover_open.set(false);
+                        }
+                    },
+                )),
+        );
+
+    view()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(58.0))
+        .pointer_events(PointerEvents::BoxNone)
+        .flex_row()
+        .justify_center()
+        .child(card)
+        .into_element()
 }
 
 pub fn render_find_bar(
@@ -571,7 +699,7 @@ pub fn render_find_bar(
     let b_close_key = Arc::clone(&bridge);
     let b_prev = Arc::clone(&bridge);
     let b_next = Arc::clone(&bridge);
-    let b_close = Arc::clone(&bridge);
+    let b_close = bridge;
     let cur_query = snap.search_query.clone();
 
     view()
@@ -692,8 +820,8 @@ pub fn render_external_conflict_banner(
                 .child(
                     text(locale.tr(
                         "File updated on disk while local edits or proposals are open.",
-                        "磁盘文件已在外部更新，当前会话存在未保存修改或待审阅提案。",
-                        "磁碟檔案已在外部更新，目前工作階段存在未儲存修改或待審閱提案。",
+                        "磁盘文件已在外部更新，当前会话存在待落盘修改或待审阅提案。",
+                        "磁碟檔案已在外部更新，目前工作階段存在待落盤修改或待審閱提案。",
                     ))
                     .text_size(px(12.0))
                     .text_color(base.fg)
@@ -778,7 +906,7 @@ pub fn render_edit_refusal_banner(
                 .gap(px(6.0))
                 .flex_shrink_0()
                 .child(secondary_btn(
-                    locale.tr("Save as comment", "改存为批注", "改存為註解"),
+                    locale.tr("Pin as review note", "改存为批注", "改存為註解"),
                     Some(icons::message_circle()),
                     false,
                     false,
@@ -820,6 +948,21 @@ pub fn render_more_menu_overlay(
     let base = theme.base;
 
     let mut list = view().w_full().flex_col().gap(px(2.0));
+
+    if doc.access_mode.allows_in_place_save() && doc.dirty {
+        let b_save = Arc::clone(&bridge);
+        list = list.child(menu_row(
+            icons::check(),
+            locale
+                .tr("Flush to disk now", "立即落盘保存", "立即落盤儲存")
+                .to_owned(),
+            theme,
+            move || {
+                more_open.set(false);
+                b_save.send(OfficeUiCommand::Save);
+            },
+        ));
+    }
 
     if matches!(
         doc.access_mode,
@@ -987,7 +1130,7 @@ pub fn render_more_menu_overlay(
 
     anchored_menu_overlay(
         anchor,
-        212.0,
+        216.0,
         base,
         move || more_open.set(false),
         list.into_element(),

@@ -1,12 +1,14 @@
-//! Cross-platform Native Shell (`nsh`) Office Workbench (`vibex-office-ui`).
+//! Cross-platform Native Shell (`nsh`) Spatial Office Workbench (`vibex-office-ui`).
 //!
 //! # Architectural Invariants
 //! - `#![forbid(unsafe_code)]` with zero `gpui`, `nsh-platform-gpui`,
 //!   `vibex-office`, or `vibex-desktop-runtime` dependencies so the exact same
 //!   views mount inside Desktop (`apps/desktop`) and Native Mobile (`apps/mobile`).
 //! - O(1) pointer-equality `PtrEqArc` snapshots across [`OfficeBridge`].
-//! - Semantic theme tokens via [`vibex_nsh_ui::NshTheme`], zero trailing
-//!   ellipses (`…`) on commands, and LIFO `Escape` overlay dismissal.
+//! - Concentric floating-island spatial layout (`Left Structural Island`,
+//!   `Top 3-Mode Header`, `Right Review Stream Island`, and `Bottom Concentric
+//!   Floating Capsules`) with semantic tokens across all 36 light/dark themes,
+//!   zero trailing ellipses (`…`) on commands, and LIFO `Escape` dismissal.
 
 #![forbid(unsafe_code)]
 
@@ -34,12 +36,16 @@ use vibex_nsh_ui::{bottom_sheet_drawer, empty_state, icons, primary_btn, seconda
 
 pub use crate::bridge::{
     OFFICE_FAST_CANVAS_COMPONENT, OfficeActiveSelection, OfficeBridge, OfficeContentPhase,
-    OfficeGitDiffTab, OfficeMetafileBackdrop, OfficePreparedMetafile, OfficePreparedProposalDiff,
-    OfficeRenderedPageEntry, OfficeSurfaceMode, OfficeUiCommand, OfficeUiSnapshot, PtrEqArc,
+    OfficeDocxViewLayout, OfficeGitDiffTab, OfficeInteractionMode, OfficeMetafileBackdrop,
+    OfficePptxViewLayout, OfficePreparedMetafile, OfficePreparedProposalDiff,
+    OfficeRenderedPageEntry, OfficeReviewFilter, OfficeReviewNote, OfficeSurfaceMode,
+    OfficeUiCommand, OfficeUiSnapshot, PtrEqArc,
 };
+pub use crate::status_bar::OfficeDockPopover;
 pub use crate::theme::{
-    COMPACT_BREAKPOINT_PX, FORMULA_BAR_HEIGHT_PX, NAVIGATOR_WIDTH_PX, OfficeTheme,
-    REVIEW_DRAWER_WIDTH_PX, STATUS_BAR_HEIGHT_PX, TOOLBAR_HEIGHT_PX,
+    COMPACT_BREAKPOINT_PX, FLOATING_BOTTOM_CLEARANCE_PX, FLOATING_EDGE_INSET_PX,
+    FORMULA_BAR_HEIGHT_PX, NAVIGATOR_WIDTH_PX, OfficeTheme, REVIEW_DRAWER_WIDTH_PX,
+    STATUS_BAR_HEIGHT_PX, TOOLBAR_HEIGHT_PX,
 };
 
 use crate::{
@@ -49,11 +55,12 @@ use crate::{
     navigator::render_navigator,
     overlays::{
         render_edit_refusal_banner, render_external_conflict_banner, render_find_bar,
-        render_font_substitution_popover, render_more_menu_overlay,
+        render_floating_ai_popover, render_floating_note_popover, render_font_substitution_popover,
+        render_more_menu_overlay, render_place_jump_popover,
     },
     pptx_stage::render_pptx_stage,
     review_drawer::render_review_drawer,
-    status_bar::render_status_bar,
+    status_bar::{render_bottom_floating_dock, render_dock_popover_overlay},
     toolbar::render_toolbar,
     xlsx_grid::render_xlsx_stage,
 };
@@ -91,8 +98,15 @@ fn mount_office_workbench_tree(
     bridge: Arc<OfficeBridge>,
     snapshot: Signal<Arc<OfficeUiSnapshot>>,
 ) -> impl IntoElement {
+    let place_open = signal(false);
     let more_open = signal(false);
     let font_popover_open = signal(false);
+    let dock_popover = signal(OfficeDockPopover::None);
+    let ai_popover_open = signal(false);
+    let ai_prompt_draft = signal(String::new());
+    let note_popover_open = signal(false);
+    let note_draft = signal(String::new());
+
     let inline_edit_open = signal(false);
     let inline_edit_draft = signal(String::new());
     let name_box_editing = signal(false);
@@ -101,14 +115,13 @@ fn mount_office_workbench_tree(
     let formula_draft = signal(String::new());
     let notes_editing = signal(false);
     let notes_draft = signal(String::new());
-    let ask_agent_open = signal(false);
-    let ask_agent_draft = signal(String::new());
     let viewport_width = signal(1180.0_f32);
 
+    let place_anchor = element_ref();
     let more_anchor = element_ref();
     let font_anchor = element_ref();
 
-    // Standard desktop keyboard shortcuts (`docs/specs/surfaces/office.md` §5.2).
+    // Standard desktop keyboard shortcuts.
     {
         let b = Arc::clone(&bridge);
         on_key("mod+s", move |_| b.send(OfficeUiCommand::Save));
@@ -172,7 +185,8 @@ fn mount_office_workbench_tree(
                 let editable_doc = s
                     .document
                     .as_ref()
-                    .is_some_and(|d| d.access_mode.allows_in_place_save());
+                    .is_some_and(|d| d.access_mode.allows_in_place_save())
+                    && s.effective_interaction_mode() == OfficeInteractionMode::Edit;
                 let engine = s.document.as_ref().map(|d| d.engine);
                 s.selection.as_ref().and_then(|sel| {
                     (editable_doc && sel.editable)
@@ -184,7 +198,8 @@ fn mount_office_workbench_tree(
                     formula_draft.set(text_val);
                     formula_editing.set(true);
                 } else {
-                    ask_agent_open.set(false);
+                    ai_popover_open.set(false);
+                    note_popover_open.set(false);
                     inline_edit_draft.set(text_val);
                     inline_edit_open.set(true);
                 }
@@ -222,11 +237,20 @@ fn mount_office_workbench_tree(
     {
         let b = Arc::clone(&bridge);
         on_key("escape", move |_| {
-            // Deterministic LIFO dismissal order across inline editors, overlays, and drawers.
-            if more_open.get_untracked() {
+            // Deterministic LIFO dismissal across anchored menus, popovers, inline editors,
+            // presentation playback, search, selection, and review island.
+            if place_open.get_untracked() {
+                place_open.set(false);
+            } else if more_open.get_untracked() {
                 more_open.set(false);
             } else if font_popover_open.get_untracked() {
                 font_popover_open.set(false);
+            } else if dock_popover.get_untracked() != OfficeDockPopover::None {
+                dock_popover.set(OfficeDockPopover::None);
+            } else if ai_popover_open.get_untracked() {
+                ai_popover_open.set(false);
+            } else if note_popover_open.get_untracked() {
+                note_popover_open.set(false);
             } else if inline_edit_open.get_untracked() {
                 inline_edit_open.set(false);
             } else if formula_editing.get_untracked() {
@@ -235,8 +259,12 @@ fn mount_office_workbench_tree(
                 name_box_editing.set(false);
             } else if notes_editing.get_untracked() {
                 notes_editing.set(false);
-            } else if ask_agent_open.get_untracked() {
-                ask_agent_open.set(false);
+            } else if snapshot
+                .with_untracked(|s| s.pptx_layout == OfficePptxViewLayout::Presentation)
+            {
+                b.send(OfficeUiCommand::SetPptxLayout(
+                    OfficePptxViewLayout::SingleSlide,
+                ));
             } else if snapshot.with_untracked(|s| s.find_open) {
                 b.send(OfficeUiCommand::SetFindOpen(false));
             } else if snapshot.with_untracked(|s| s.selection.is_some()) {
@@ -262,41 +290,55 @@ fn mount_office_workbench_tree(
             }
             let theme = OfficeTheme::from_snapshot(&snap);
             let base = theme.base;
+            let in_presentation = snap.mode == OfficeSurfaceMode::Workbench
+                && snap
+                    .document
+                    .as_ref()
+                    .is_some_and(|d| d.engine == OfficeEngineFamily::Pptx)
+                && snap.pptx_layout == OfficePptxViewLayout::Presentation;
 
-            let mut root = view()
-                .w_full()
-                .h_full()
-                .flex_col()
-                .bg(base.canvas_bg)
-                .child(render_toolbar(
+            let mut root = view().w_full().h_full().flex_col().bg(base.canvas_bg);
+
+            if !in_presentation {
+                root = root.child(render_toolbar(
                     &snap,
                     theme,
+                    &place_anchor,
+                    place_open,
                     &more_anchor,
                     more_open,
                     Arc::clone(&bridge),
                 ));
 
-            if snap.external_disk_conflict {
-                root = root.child(render_external_conflict_banner(
-                    &snap,
-                    theme,
-                    Arc::clone(&bridge),
-                ));
-            }
-            if let Some(refusal) = snap.edit_refusal.as_ref() {
-                root = root.child(render_edit_refusal_banner(
-                    &snap,
-                    refusal,
-                    theme,
-                    Arc::clone(&bridge),
-                ));
-            }
-            if snap.find_open {
-                root = root.child(render_find_bar(&snap, theme, Arc::clone(&bridge)));
+                if snap.external_disk_conflict {
+                    root = root.child(render_external_conflict_banner(
+                        &snap,
+                        theme,
+                        Arc::clone(&bridge),
+                    ));
+                }
+                if let Some(refusal) = snap.edit_refusal.as_ref() {
+                    root = root.child(render_edit_refusal_banner(
+                        &snap,
+                        refusal,
+                        theme,
+                        Arc::clone(&bridge),
+                    ));
+                }
+                if snap.find_open {
+                    root = root.child(render_find_bar(&snap, theme, Arc::clone(&bridge)));
+                }
             }
 
-            let center = render_body_region(
+            root = root.child(render_body_region(
                 &snap,
+                dock_popover,
+                ai_popover_open,
+                ai_prompt_draft,
+                note_popover_open,
+                note_draft,
+                &font_anchor,
+                font_popover_open,
                 inline_edit_open,
                 inline_edit_draft,
                 name_box_editing,
@@ -305,24 +347,23 @@ fn mount_office_workbench_tree(
                 formula_draft,
                 notes_editing,
                 notes_draft,
-                ask_agent_open,
-                ask_agent_draft,
                 theme,
                 Arc::clone(&bridge),
-            );
-            root = root.child(center);
+            ));
 
-            if snap.mode == OfficeSurfaceMode::Workbench {
-                root = root.child(render_status_bar(
+            // Anchored top-level menus & mobile bottom-sheet review drawer.
+            if place_open.get()
+                && let Some(doc) = snap.document.as_ref()
+            {
+                root = root.child(render_place_jump_popover(
                     &snap,
+                    doc,
+                    &place_anchor,
+                    place_open,
                     theme,
-                    &font_anchor,
-                    font_popover_open,
                     Arc::clone(&bridge),
                 ));
             }
-
-            // Floating anchored popovers & mobile bottom-sheet drawers.
             if more_open.get()
                 && let Some(doc) = snap.document.as_ref()
             {
@@ -352,10 +393,10 @@ fn mount_office_workbench_tree(
             {
                 let b_close = Arc::clone(&bridge);
                 root = root.child(bottom_sheet_drawer(
-                    snap.locale.tr("Review proposals", "审阅提案", "審閱提案"),
+                    snap.locale.tr("Review stream", "审阅流", "審閱流"),
                     None,
                     520.0,
-                    render_review_drawer(&snap, doc, theme, Arc::clone(&bridge)),
+                    render_review_drawer(&snap, doc, note_draft, theme, Arc::clone(&bridge)),
                     None,
                     base,
                     move || b_close.send(OfficeUiCommand::ToggleReviewDrawer),
@@ -369,6 +410,13 @@ fn mount_office_workbench_tree(
 #[allow(clippy::too_many_arguments)]
 fn render_body_region(
     snap: &OfficeUiSnapshot,
+    dock_popover: Signal<OfficeDockPopover>,
+    ai_popover_open: Signal<bool>,
+    ai_prompt_draft: Signal<String>,
+    note_popover_open: Signal<bool>,
+    note_draft: Signal<String>,
+    font_anchor: &ElementRef,
+    font_popover_open: Signal<bool>,
     inline_edit_open: Signal<bool>,
     inline_edit_draft: Signal<String>,
     name_box_editing: Signal<bool>,
@@ -377,8 +425,6 @@ fn render_body_region(
     formula_draft: Signal<String>,
     notes_editing: Signal<bool>,
     notes_draft: Signal<String>,
-    ask_agent_open: Signal<bool>,
-    ask_agent_draft: Signal<String>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -539,15 +585,12 @@ fn render_body_region(
                 return view().flex_1().w_full().into_element();
             };
 
-            let mut row = view().flex_1().w_full().min_h(px(0.0)).flex_row();
-
-            if snap.navigator_open
-                && !snap.compact_mode
-                && doc.engine != OfficeEngineFamily::Metafile
-                && !matches!(doc.summary, OfficeFormatSummary::Unsupported(_))
-            {
-                row = row.child(render_navigator(snap, doc, theme, Arc::clone(&bridge)));
-            }
+            let is_unsupported = matches!(
+                doc.engine,
+                OfficeEngineFamily::VsdxReserved | OfficeEngineFamily::LegacyUnsupported
+            ) || matches!(doc.summary, OfficeFormatSummary::Unsupported(_));
+            let in_presentation = doc.engine == OfficeEngineFamily::Pptx
+                && snap.pptx_layout == OfficePptxViewLayout::Presentation;
 
             let stage_el = match doc.engine {
                 OfficeEngineFamily::Docx => render_docx_stage(
@@ -555,22 +598,20 @@ fn render_body_region(
                     doc,
                     inline_edit_open,
                     inline_edit_draft,
-                    ask_agent_open,
-                    ask_agent_draft,
+                    ai_popover_open,
+                    note_popover_open,
                     theme,
                     Arc::clone(&bridge),
                 ),
                 OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => render_xlsx_stage(
                     snap,
                     doc,
-                    inline_edit_open,
-                    inline_edit_draft,
                     name_box_editing,
                     name_box_draft,
                     formula_editing,
                     formula_draft,
-                    ask_agent_open,
-                    ask_agent_draft,
+                    ai_popover_open,
+                    note_popover_open,
                     theme,
                     Arc::clone(&bridge),
                 ),
@@ -581,8 +622,8 @@ fn render_body_region(
                     inline_edit_draft,
                     notes_editing,
                     notes_draft,
-                    ask_agent_open,
-                    ask_agent_draft,
+                    ai_popover_open,
+                    note_popover_open,
                     theme,
                     Arc::clone(&bridge),
                 ),
@@ -593,13 +634,80 @@ fn render_body_region(
                     render_unsupported_stage(snap, doc, theme, Arc::clone(&bridge))
                 }
             };
-            row = row.child(view().flex_1().min_w(px(0.0)).h_full().child(stage_el));
 
-            if snap.review_drawer_open && !snap.compact_mode && !doc.proposals.is_empty() {
-                row = row.child(render_review_drawer(snap, doc, theme, bridge));
+            let mut spatial = view()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .relative()
+                .overflow_hidden()
+                .bg(theme.stage_well_bg)
+                .child(stage_el);
+
+            if !is_unsupported && !in_presentation {
+                if snap.navigator_open
+                    && !snap.compact_mode
+                    && doc.engine != OfficeEngineFamily::Metafile
+                {
+                    spatial =
+                        spatial.child(render_navigator(snap, doc, theme, Arc::clone(&bridge)));
+                }
+
+                if snap.review_drawer_open && !snap.compact_mode {
+                    spatial = spatial.child(render_review_drawer(
+                        snap,
+                        doc,
+                        note_draft,
+                        theme,
+                        Arc::clone(&bridge),
+                    ));
+                }
+
+                let active_dock_pop = dock_popover.get();
+                if active_dock_pop != OfficeDockPopover::None {
+                    spatial = spatial.child(render_dock_popover_overlay(
+                        snap,
+                        active_dock_pop,
+                        dock_popover,
+                        theme,
+                        Arc::clone(&bridge),
+                    ));
+                }
+                if ai_popover_open.get() {
+                    spatial = spatial.child(render_floating_ai_popover(
+                        snap,
+                        doc,
+                        ai_popover_open,
+                        ai_prompt_draft,
+                        theme,
+                        Arc::clone(&bridge),
+                    ));
+                }
+                if note_popover_open.get() {
+                    spatial = spatial.child(render_floating_note_popover(
+                        snap,
+                        doc,
+                        note_popover_open,
+                        note_draft,
+                        theme,
+                        Arc::clone(&bridge),
+                    ));
+                }
+
+                spatial = spatial.child(render_bottom_floating_dock(
+                    snap,
+                    doc,
+                    theme,
+                    dock_popover,
+                    ai_popover_open,
+                    note_popover_open,
+                    font_anchor,
+                    font_popover_open,
+                    bridge,
+                ));
             }
 
-            row.into_element()
+            spatial.into_element()
         }
     }
 }
@@ -680,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_tracks_pending_proposals_and_anchor_overlaps() {
+    fn snapshot_tracks_pending_proposals_review_notes_and_human_scope() {
         let doc = OfficeDocumentSnapshot {
             session_id: OfficeSessionId::new(),
             workspace_id: None,
@@ -738,14 +846,68 @@ mod tests {
             font_substitutions: Vec::new(),
         };
 
+        let notes = vec![OfficeReviewNote {
+            id: 1,
+            anchor: "p8".to_owned(),
+            target_label: "导师预备清单".to_owned(),
+            text: "补充案例时长标注".to_owned(),
+            page_or_slide: Some(0),
+            sheet_index: None,
+        }];
+
         let snap = OfficeUiSnapshot {
             document: Some(PtrEqArc::new(doc)),
+            review_notes: PtrEqArc::from_arc(Arc::from(notes)),
+            selection: Some(OfficeActiveSelection {
+                anchor: "p8".to_owned(),
+                label: "H2: 一、导师预备清单".to_owned(),
+                formula_or_raw: None,
+                editable: true,
+            }),
             ..OfficeUiSnapshot::default()
         };
         assert_eq!(snap.pending_proposal_count(), 1);
+        assert_eq!(snap.total_review_item_count(), 2);
         assert!(snap.anchor_has_pending_proposal("p4"));
         assert!(!snap.anchor_has_pending_proposal("p1"));
-        assert!(!snap.anchor_has_pending_proposal("p9"));
+        assert_eq!(snap.review_note_number_for_anchor("p8"), Some(1));
+        assert_eq!(snap.human_selection_scope(), "一、导师预备清单");
+    }
+
+    #[test]
+    fn read_only_document_downgrades_effective_interaction_mode_to_read() {
+        let doc = OfficeDocumentSnapshot {
+            session_id: OfficeSessionId::new(),
+            workspace_id: None,
+            path: Some("macro.xlsm".to_owned()),
+            detected_extension: "xlsm".to_owned(),
+            engine: OfficeEngineFamily::Xlsx,
+            role: OfficeVariantRole::Document,
+            access_mode: OfficeAccessMode::ReadOnlyMacroPackage,
+            doc_version: "v1".to_owned(),
+            fs_revision: None,
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
+            can_export_pdf: false,
+            summary: OfficeFormatSummary::Xlsx(vibex_core::OfficeXlsxSummary {
+                active_sheet_index: 0,
+                sheets: Vec::new(),
+                defined_name_count: 0,
+                unevaluated_formula_count: 0,
+            }),
+            proposals: Vec::new(),
+            font_substitutions: Vec::new(),
+        };
+        let snap = OfficeUiSnapshot {
+            interaction_mode: OfficeInteractionMode::Edit,
+            document: Some(PtrEqArc::new(doc)),
+            ..OfficeUiSnapshot::default()
+        };
+        assert_eq!(
+            snap.effective_interaction_mode(),
+            OfficeInteractionMode::Read
+        );
     }
 
     #[test]
