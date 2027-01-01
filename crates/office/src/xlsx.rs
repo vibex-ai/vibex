@@ -461,6 +461,49 @@ impl XlsxEngineSession {
                         ))),
                     }
                 }
+                OfficeEditOperation::XlsxSetRangeInputs {
+                    sheet_index,
+                    range_a1,
+                    inputs,
+                } => {
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+                    let total_cells = inputs
+                        .iter()
+                        .fold(0usize, |acc, row| acc.saturating_add(row.len()));
+                    if inputs.is_empty() || inputs[0].is_empty() {
+                        Err(Box::new((
+                            anchor,
+                            VibexError::validation(
+                                office_codes::EDIT_REFUSED,
+                                "Range input matrix must contain at least one cell",
+                            ),
+                        )))
+                    } else if total_cells > 10_000 {
+                        Err(Box::new((
+                            anchor,
+                            VibexError::validation(
+                                office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                                "Range input paste exceeds the 10,000-cell interactive budget",
+                            ),
+                        )))
+                    } else {
+                        match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                            Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                                anchor,
+                                json!({
+                                    "op": "setCellInputs",
+                                    "target": {
+                                        "sheetId": sheet_id_str,
+                                        "range": { "kind": "a1", "a1": clean_range },
+                                    },
+                                    "inputs": inputs,
+                                }),
+                            ),
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
                 OfficeEditOperation::XlsxClearRange {
                     sheet_index,
                     range_a1,

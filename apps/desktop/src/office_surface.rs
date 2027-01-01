@@ -2466,11 +2466,23 @@ impl OfficeSurface {
         let docx_in_print_pages = self.docx_layout == OfficeDocxViewLayout::PrintPages;
         let active_page = self.active_page_or_slide;
         let cur_sheet_idx = self.active_sheet_index;
-        let (vp_row_start, vp_col_start, vp_row_count, vp_col_count) = self
+        let (vp_row_start, vp_col_start, mut vp_row_count, mut vp_col_count) = self
             .xlsx_viewport
             .as_ref()
             .map(|v| (v.row_start, v.col_start, v.row_count, v.col_count))
             .unwrap_or((0, 0, INITIAL_XLSX_ROW_WINDOW, INITIAL_XLSX_COL_WINDOW));
+        for op in &operations {
+            if let OfficeEditOperation::XlsxSetRangeInputs { range_a1, .. } = op
+                && let Some((_, _, r2, c2)) = vibex_office_ui::parse_a1_range_zero_based(range_a1)
+            {
+                if r2 >= vp_row_start {
+                    vp_row_count = vp_row_count.max((r2 - vp_row_start + 8).min(160));
+                }
+                if c2 >= vp_col_start {
+                    vp_col_count = vp_col_count.max((c2 - vp_col_start + 4).min(64));
+                }
+            }
+        }
         let sel_anchor = self.selection.as_ref().map(|s| s.anchor.clone());
         let driver = self.driver.clone();
 

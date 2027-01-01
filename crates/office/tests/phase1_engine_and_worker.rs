@@ -1155,4 +1155,53 @@ fn non_paraid_docx_table_indexing_alignment_row_ops_and_xlsx_clear_range_work() 
     let vp_after = wb.read_xlsx_viewport(0, 0, 0, 10, 4, None).unwrap();
     let sum_cell = vp_after.cells.iter().find(|c| c.a1 == "A3").unwrap();
     assert_eq!(sum_cell.display_value, "0");
+
+    // Atomic multi-row, multi-column paste (`XlsxSetRangeInputs`) populates an entire
+    // 2D matrix, recalculates dependent formulas in one pass, and undoes/redoes in a single step.
+    let pasted = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: cleared.doc_version,
+            operations: vec![OfficeEditOperation::XlsxSetRangeInputs {
+                sheet_index: 0,
+                range_a1: "Sheet1!B2:D4".to_owned(),
+                inputs: vec![
+                    vec!["Item".to_owned(), "Qty".to_owned(), "Total".to_owned()],
+                    vec!["Pen".to_owned(), "12".to_owned(), "=C3*5".to_owned()],
+                    vec!["Book".to_owned(), "8".to_owned(), "=C4*15".to_owned()],
+                ],
+            }],
+        })
+        .unwrap();
+    assert!(pasted.applied);
+    let vp_pasted = wb
+        .read_xlsx_viewport(0, 0, 0, 10, 6, Some("Sheet1!D3:D4"))
+        .unwrap();
+    let d3 = vp_pasted.cells.iter().find(|c| c.a1 == "D3").unwrap();
+    let d4 = vp_pasted.cells.iter().find(|c| c.a1 == "D4").unwrap();
+    assert_eq!(d3.display_value, "60");
+    assert_eq!(d4.display_value, "120");
+    assert_eq!(
+        vp_pasted.selection_stats.as_ref().and_then(|s| s.sum),
+        Some(180.0)
+    );
+
+    // One single Undo reverts the entire 3x3 pasted matrix at once.
+    let undone_snap = wb.step_history(false).unwrap();
+    assert!(undone_snap.can_redo);
+    let vp_undone = wb.read_xlsx_viewport(0, 0, 0, 10, 6, None).unwrap();
+    assert!(!vp_undone.cells.iter().any(|c| c.a1 == "B2"));
+    assert!(!vp_undone.cells.iter().any(|c| c.a1 == "D4"));
+
+    // One single Redo restores the entire 3x3 matrix and formula results.
+    let redone_snap = wb.step_history(true).unwrap();
+    assert!(redone_snap.can_undo);
+    let vp_redone = wb.read_xlsx_viewport(0, 0, 0, 10, 6, None).unwrap();
+    assert_eq!(
+        vp_redone
+            .cells
+            .iter()
+            .find(|c| c.a1 == "D4")
+            .map(|c| c.display_value.as_str()),
+        Some("120")
+    );
 }

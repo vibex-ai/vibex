@@ -545,6 +545,226 @@ pub fn classify_direct_cell_typing_key(
     Some(ch.to_string())
 }
 
+const XLSX_MAX_ROW_INDEX: u32 = 1_048_575;
+const XLSX_MAX_COL_INDEX: u32 = 16_383;
+const XLSX_INTERACTIVE_PASTE_CELL_BUDGET: usize = 10_000;
+
+fn try_parse_gfm_pipe_table(stripped: &str) -> Option<Vec<Vec<String>>> {
+    if stripped.contains('\t') {
+        return None;
+    }
+    let lines: Vec<&str> = stripped.lines().map(str::trim).collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    if !lines
+        .iter()
+        .all(|line| line.starts_with('|') && line.ends_with('|') && line.len() >= 3)
+    {
+        return None;
+    }
+    let split_pipe_row = |line: &str| -> Vec<String> {
+        let inner = &line[1..line.len() - 1];
+        inner
+            .split('|')
+            .map(|cell| cell.trim().to_owned())
+            .collect()
+    };
+    let sep_cells = split_pipe_row(lines[1]);
+    if sep_cells.is_empty()
+        || !sep_cells.iter().all(|cell| {
+            let core = cell.trim_start_matches(':').trim_end_matches(':');
+            core.len() >= 3 && core.chars().all(|c| c == '-')
+        })
+    {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(lines.len() - 1);
+    for (idx, line) in lines.iter().enumerate() {
+        if idx == 1 {
+            continue;
+        }
+        rows.push(split_pipe_row(line));
+    }
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows.is_empty() || max_cols == 0 {
+        return None;
+    }
+    for row in &mut rows {
+        row.resize(max_cols, String::new());
+    }
+    Some(rows)
+}
+
+/// Parses clipboard plain text / TSV / Excel RFC-4180 quoted tabular cells /
+/// strict GFM Markdown pipe tables into a rectangular `rows x cols` cell-input
+/// matrix suitable for [`OfficeEditOperation::XlsxSetRangeInputs`].
+///
+/// Strips at most one trailing line ending (`\r\n`, `\n`, or `\r`) so spreadsheet
+/// copies that terminate each row with a newline do not append an extra blank row.
+pub fn parse_clipboard_tabular_matrix(raw: &str) -> Option<Vec<Vec<String>>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let stripped = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .or_else(|| raw.strip_suffix('\r'))
+        .unwrap_or(raw);
+    if stripped.is_empty() {
+        return None;
+    }
+    if let Some(md_rows) = try_parse_gfm_pipe_table(stripped) {
+        return Some(md_rows);
+    }
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut current_row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut field_started_quoted = false;
+    let mut chars = stripped.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                field.push('\n');
+            } else {
+                field.push(ch);
+            }
+        } else if ch == '"' && field.is_empty() && !field_started_quoted {
+            in_quotes = true;
+            field_started_quoted = true;
+        } else if ch == '\t' {
+            current_row.push(std::mem::take(&mut field));
+            field_started_quoted = false;
+        } else if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            current_row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut current_row));
+            field_started_quoted = false;
+        } else {
+            field.push(ch);
+        }
+    }
+    current_row.push(field);
+    rows.push(current_row);
+
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows.is_empty() || max_cols == 0 {
+        return None;
+    }
+    for row in &mut rows {
+        row.resize(max_cols, String::new());
+    }
+    Some(rows)
+}
+
+/// Destination A1 range, expanded/tiled 2D cell-input matrix, and zero-based
+/// `(r1, c1, r2, c2)` bounds for an XLSX clipboard paste operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedXlsxPaste {
+    pub range_a1: String,
+    pub inputs: Vec<Vec<String>>,
+    pub bounds: (u32, u32, u32, u32),
+}
+
+/// Plans the Excel-style destination A1 range, expanded/tiled matrix, and
+/// zero-based `(r1, c1, r2, c2)` bounds when pasting `matrix` onto
+/// `selection_anchor`:
+/// - Anchors at the top-left cell of `selection_anchor` (or `A1` if absent) and
+///   expands to `matrix_rows x matrix_cols`.
+/// - When the user explicitly selected a multi-cell range whose dimensions are
+///   an exact integer multiple of `matrix_rows x matrix_cols` (for example,
+///   copying a single `1x1` cell or `1xN` row and pasting across `B2:D6`),
+///   tiles `matrix` across the selected range within the interactive budget.
+pub fn plan_xlsx_paste_target(
+    selection_anchor: Option<&str>,
+    matrix: Vec<Vec<String>>,
+) -> Option<PlannedXlsxPaste> {
+    let src_rows = matrix.len() as u32;
+    let src_cols = matrix.first()?.len() as u32;
+    if src_rows == 0 || src_cols == 0 {
+        return None;
+    }
+
+    let (r1, c1, sel_r2, sel_c2) = selection_anchor
+        .and_then(parse_a1_range_zero_based)
+        .unwrap_or((0, 0, 0, 0));
+    if r1 > XLSX_MAX_ROW_INDEX || c1 > XLSX_MAX_COL_INDEX {
+        return None;
+    }
+
+    let sel_rows = sel_r2.saturating_sub(r1) + 1;
+    let sel_cols = sel_c2.saturating_sub(c1) + 1;
+    let should_tile = (sel_rows > src_rows || sel_cols > src_cols)
+        && sel_rows >= src_rows
+        && sel_cols >= src_cols
+        && sel_rows.is_multiple_of(src_rows)
+        && sel_cols.is_multiple_of(src_cols)
+        && (sel_rows as usize).saturating_mul(sel_cols as usize)
+            <= XLSX_INTERACTIVE_PASTE_CELL_BUDGET;
+
+    let (dest_rows, dest_cols) = if should_tile {
+        (sel_rows, sel_cols)
+    } else {
+        (src_rows, src_cols)
+    };
+
+    let r2 = r1.saturating_add(dest_rows - 1).min(XLSX_MAX_ROW_INDEX);
+    let c2 = c1.saturating_add(dest_cols - 1).min(XLSX_MAX_COL_INDEX);
+    let clamped_rows = (r2 - r1 + 1) as usize;
+    let clamped_cols = (c2 - c1 + 1) as usize;
+
+    let final_matrix = if should_tile {
+        let mut tiled = Vec::with_capacity(clamped_rows);
+        for dr in 0..clamped_rows {
+            let src_row = &matrix[dr % (src_rows as usize)];
+            let mut row_out = Vec::with_capacity(clamped_cols);
+            for dc in 0..clamped_cols {
+                row_out.push(src_row[dc % (src_cols as usize)].clone());
+            }
+            tiled.push(row_out);
+        }
+        tiled
+    } else {
+        matrix
+            .into_iter()
+            .take(clamped_rows)
+            .map(|mut r| {
+                r.truncate(clamped_cols);
+                r
+            })
+            .collect()
+    };
+
+    let start_a1 = format!("{}{}", col_index_to_letters(c1), r1 + 1);
+    let range_a1 = if r1 == r2 && c1 == c2 {
+        start_a1
+    } else {
+        let end_a1 = format!("{}{}", col_index_to_letters(c2), r2 + 1);
+        format!("{start_a1}:{end_a1}")
+    };
+
+    Some(PlannedXlsxPaste {
+        range_a1,
+        inputs: final_matrix,
+        bounds: (r1, c1, r2, c2),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveCellEdit {
     edit_serial: u64,
@@ -3066,5 +3286,80 @@ mod tests {
         assert_eq!(init_emoji, "");
         assert_eq!(draft_emoji, "🧮");
         assert_eq!(caret_emoji, 2);
+    }
+
+    #[test]
+    fn clipboard_tabular_parser_handles_tsv_trailing_crlf_quoted_multiline_and_markdown_tables() {
+        assert_eq!(parse_clipboard_tabular_matrix(""), None);
+        assert_eq!(parse_clipboard_tabular_matrix("\r\n"), None);
+
+        // Excel single-cell copy appends `\r\n` and must stay `1x1` (no blank row below).
+        assert_eq!(
+            parse_clipboard_tabular_matrix("42\r\n"),
+            Some(vec![vec!["42".to_owned()]])
+        );
+
+        // Multi-row, multi-column TSV with ragged row padding and empty cells.
+        assert_eq!(
+            parse_clipboard_tabular_matrix("Item\tQty\tFormula\r\nPen\t12\t=B2*5\r\nBook\t8\r\n"),
+            Some(vec![
+                vec!["Item".to_owned(), "Qty".to_owned(), "Formula".to_owned()],
+                vec!["Pen".to_owned(), "12".to_owned(), "=B2*5".to_owned()],
+                vec!["Book".to_owned(), "8".to_owned(), String::new()],
+            ])
+        );
+
+        // RFC-4180 / Excel quoted cell with embedded newline, tab, and escaped double quotes.
+        assert_eq!(
+            parse_clipboard_tabular_matrix(
+                "Name\tNotes\r\nAlice\t\"Line 1\r\nLine\t2\"\r\nBob\t\"Said \"\"OK\"\"\"\r\n15\" Monitor\t1299"
+            ),
+            Some(vec![
+                vec!["Name".to_owned(), "Notes".to_owned()],
+                vec!["Alice".to_owned(), "Line 1\nLine\t2".to_owned()],
+                vec!["Bob".to_owned(), "Said \"OK\"".to_owned()],
+                vec!["15\" Monitor".to_owned(), "1299".to_owned()],
+            ])
+        );
+
+        // Strict GFM Markdown pipe table strips separator row and splits clean columns.
+        let md = "| Module | Crates | Tests |\n| --- | ---: | :---: |\n| Office | 3 | 42 |\n| Core | 1 | 18 |\n";
+        assert_eq!(
+            parse_clipboard_tabular_matrix(md),
+            Some(vec![
+                vec!["Module".to_owned(), "Crates".to_owned(), "Tests".to_owned()],
+                vec!["Office".to_owned(), "3".to_owned(), "42".to_owned()],
+                vec!["Core".to_owned(), "1".to_owned(), "18".to_owned()],
+            ])
+        );
+    }
+
+    #[test]
+    fn plan_xlsx_paste_target_expands_from_selected_cell_and_tiles_exact_multiples() {
+        let block_3x2 = vec![
+            vec!["A".to_owned(), "10".to_owned()],
+            vec!["B".to_owned(), "20".to_owned()],
+            vec!["C".to_owned(), "30".to_owned()],
+        ];
+
+        // Selecting a single cell `C4` and pasting `3x2` expands to `C4:D6`.
+        let planned = plan_xlsx_paste_target(Some("Orders!C4"), block_3x2.clone()).expect("C4:D6");
+        assert_eq!(planned.range_a1, "C4:D6");
+        assert_eq!(planned.bounds, (3, 2, 5, 3));
+        assert_eq!(planned.inputs, block_3x2);
+
+        // Selecting `B2:D4` (`3x3`) and pasting `1x1` (`"0"`) repeat-fills all 9 cells of `B2:D4`.
+        let tiled = plan_xlsx_paste_target(Some("Sheet1!B2:D4"), vec![vec!["0".to_owned()]])
+            .expect("tiled B2:D4");
+        assert_eq!(tiled.range_a1, "B2:D4");
+        assert_eq!(tiled.bounds, (1, 1, 3, 3));
+        assert_eq!(tiled.inputs, vec![vec!["0".to_owned(); 3]; 3]);
+
+        // Selecting a non-multiple range `B2:E5` (`4x4`) and pasting `3x2` anchors at `B2` -> `B2:C4`.
+        let non_mult =
+            plan_xlsx_paste_target(Some("Sheet1!B2:E5"), block_3x2.clone()).expect("B2:C4");
+        assert_eq!(non_mult.range_a1, "B2:C4");
+        assert_eq!(non_mult.bounds, (1, 1, 3, 2));
+        assert_eq!(non_mult.inputs, block_3x2);
     }
 }

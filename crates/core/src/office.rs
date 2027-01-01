@@ -624,6 +624,11 @@ pub enum OfficeEditOperation {
         cell_a1: String,
         input: String,
     },
+    XlsxSetRangeInputs {
+        sheet_index: usize,
+        range_a1: String,
+        inputs: Vec<Vec<String>>,
+    },
     XlsxClearRange {
         sheet_index: usize,
         range_a1: String,

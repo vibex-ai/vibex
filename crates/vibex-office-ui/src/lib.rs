@@ -285,19 +285,142 @@ fn mount_office_workbench_tree(
         });
     }
     {
-        on_key("mod+c", move |_| {
-            if any_text_editor_active() {
-                return;
-            }
-            if let Some(copied) =
-                snapshot.with_untracked(|s| extract_clipboard_text_from_selection(s))
-                && !copied.is_empty()
-            {
-                spawn(async move {
-                    let _ = set_clipboard_text(&copied).await;
+        on_key_with(
+            "mod+c",
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                repeat: false,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if any_text_editor_active() {
+                    return;
+                }
+                if let Some(copied) =
+                    snapshot.with_untracked(|s| extract_clipboard_text_from_selection(s))
+                    && !copied.is_empty()
+                {
+                    spawn(async move {
+                        let _ = set_clipboard_text(&copied).await;
+                    });
+                }
+            },
+        );
+    }
+    {
+        let b = Arc::clone(&bridge);
+        on_key_with(
+            "mod+v",
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                repeat: false,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if any_text_editor_active() || snapshot.with_untracked(|s| s.find_open) {
+                    return;
+                }
+                let can_paste_xlsx = snapshot.with_untracked(|s| {
+                    s.document.as_ref().is_some_and(|d| {
+                        d.engine == OfficeEngineFamily::Xlsx && d.access_mode.allows_in_place_save()
+                    }) && s.effective_interaction_mode() == OfficeInteractionMode::Edit
                 });
-            }
-        });
+                if !can_paste_xlsx {
+                    return;
+                }
+                let b_paste = Arc::clone(&b);
+                spawn(async move {
+                    let raw = clipboard_text().await;
+                    let Some(matrix) = crate::xlsx_grid::parse_clipboard_tabular_matrix(&raw)
+                    else {
+                        return;
+                    };
+                    let planned = snapshot.with_untracked(|s| {
+                        let doc = s.document.as_ref()?;
+                        if doc.engine != OfficeEngineFamily::Xlsx
+                            || !doc.access_mode.allows_in_place_save()
+                            || s.effective_interaction_mode() != OfficeInteractionMode::Edit
+                        {
+                            return None;
+                        }
+                        let sheet_index = s.active_sheet_index;
+                        let sheet_name = s
+                            .xlsx_viewport
+                            .as_ref()
+                            .map(|v| v.sheet_name.clone())
+                            .or_else(|| match &doc.summary {
+                                OfficeFormatSummary::Xlsx(x) => {
+                                    x.sheets.get(sheet_index).map(|sh| sh.name.clone())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| "Sheet1".to_owned());
+                        let sel_anchor = s.selection.as_ref().map(|sel| sel.anchor.as_str());
+                        let crate::xlsx_grid::PlannedXlsxPaste {
+                            range_a1,
+                            inputs: final_matrix,
+                            bounds: (r1, c1, _r2, _c2),
+                        } = crate::xlsx_grid::plan_xlsx_paste_target(sel_anchor, matrix)?;
+                        let top_left_raw =
+                            final_matrix.first().and_then(|row| row.first()).cloned();
+                        let viewport_shift = s.xlsx_viewport.as_ref().and_then(|vp| {
+                            if r1 < vp.row_start || c1 < vp.col_start {
+                                Some((
+                                    r1.min(vp.row_start),
+                                    c1.min(vp.col_start),
+                                    vp.row_count,
+                                    vp.col_count,
+                                ))
+                            } else {
+                                None
+                            }
+                        });
+                        Some((
+                            sheet_index,
+                            sheet_name,
+                            range_a1,
+                            final_matrix,
+                            top_left_raw,
+                            viewport_shift,
+                        ))
+                    });
+                    let Some((
+                        sheet_index,
+                        sheet_name,
+                        range_a1,
+                        final_matrix,
+                        top_left_raw,
+                        viewport_shift,
+                    )) = planned
+                    else {
+                        return;
+                    };
+                    let anchor = format!("{sheet_name}!{range_a1}");
+                    b_paste.send(OfficeUiCommand::SelectAnchor {
+                        anchor,
+                        label: range_a1.clone(),
+                        formula_or_raw: top_left_raw,
+                        editable: true,
+                    });
+                    if let Some((r_start, c_start, r_count, c_count)) = viewport_shift {
+                        b_paste.send(OfficeUiCommand::SheetViewportChanged {
+                            sheet_index,
+                            row_start: r_start,
+                            col_start: c_start,
+                            row_count: r_count,
+                            col_count: c_count,
+                        });
+                    }
+                    b_paste.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxSetRangeInputs {
+                            sheet_index,
+                            range_a1,
+                            inputs: final_matrix,
+                        },
+                    ]));
+                });
+            },
+        );
     }
     {
         let b = Arc::clone(&bridge);
