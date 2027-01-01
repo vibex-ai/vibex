@@ -554,11 +554,78 @@ pub(crate) fn render_persistent_table_stage(
         let snap = snapshot.get();
         prepare_grid_from_viewport(&snap)
     });
+    let has_grid = computed(move || prepared.with(|g| g.is_some()));
 
+    view()
+        .relative()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .min_h(px(0.0))
+        .pb(px(FLOATING_BOTTOM_CLEARANCE - 10.0))
+        .child(
+            when(
+                move || has_grid.get(),
+                move || mount_data_table(snapshot, prepared, cell_edit_active, Arc::clone(&bridge)),
+            )
+            .otherwise(move || {
+                let snap = snapshot.get();
+                let theme =
+                    SpatialWorkbenchTheme::from_palette_or_mode(snap.theme_palette, snap.dark_mode);
+                let base = theme.base;
+                let locale = snap.locale;
+
+                if snap.mode == DataViewMode::Sql && snap.sql_result.is_none() {
+                    let hint = if snap.format() == Some(DataSourceFormat::Sqlite) {
+                        locale.tr(
+                            "Enter a read-only SELECT query above and press Run SQL",
+                            "在上方输入只读 SELECT 查询并点击执行 SQL",
+                            "在上方輸入唯讀 SELECT 查詢並點擊執行 SQL",
+                        )
+                    } else {
+                        locale.tr(
+                            "SQL queries are available for SQLite databases",
+                            "仅 SQLite 数据库支持 SQL 查询",
+                            "僅 SQLite 資料庫支援 SQL 查詢",
+                        )
+                    };
+                    return view()
+                        .w_full()
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .p(px(24.0))
+                        .child(text(hint).text_size(px(12.5)).text_color(base.fg_muted))
+                        .into_element();
+                }
+
+                view()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .child(
+                        text(locale.tr("Loading rows", "正在加载数据行", "正在載入資料列"))
+                            .text_size(px(12.5))
+                            .text_color(base.fg_muted),
+                    )
+                    .into_element()
+            }),
+        )
+        .into_element()
+}
+
+fn mount_data_table(
+    snapshot: Signal<Arc<DataUiSnapshot>>,
+    prepared: Memo<Option<PreparedDataGrid>>,
+    cell_edit_active: Signal<bool>,
+    bridge: Arc<DataBridge>,
+) -> impl IntoElement {
     let b_sel = Arc::clone(&bridge);
     let b_sort = Arc::clone(&bridge);
 
-    let grid_view = data_table()
+    data_table()
         .columns(move || {
             prepared.with(|g| g.as_ref().map(|p| p.columns.clone()).unwrap_or_default())
         })
@@ -655,72 +722,7 @@ pub(crate) fn render_persistent_table_stage(
                 // Clicking a column header toggles sort on that column.
                 b_sort.send(DataUiCommand::ToggleSortColumn(col_start + (c as usize)));
             }
-        });
-
-    let has_grid = computed(move || prepared.with(|g| g.is_some()));
-
-    view()
-        .relative()
-        .flex_1()
+        })
         .w_full()
         .h_full()
-        .min_h(px(0.0))
-        .pb(px(FLOATING_BOTTOM_CLEARANCE - 10.0))
-        .child(
-            view()
-                .flex_1()
-                .w_full()
-                .h_full()
-                .min_h(px(0.0))
-                .style_when(move || !has_grid.get(), |s| s.hidden())
-                .child(grid_view),
-        )
-        .child(dynamic(move || {
-            if has_grid.get() {
-                return view().w(px(0.0)).h(px(0.0)).into_element();
-            }
-            let snap = snapshot.get();
-            let theme =
-                SpatialWorkbenchTheme::from_palette_or_mode(snap.theme_palette, snap.dark_mode);
-            let base = theme.base;
-            let locale = snap.locale;
-
-            if snap.mode == DataViewMode::Sql && snap.sql_result.is_none() {
-                let hint = if snap.format() == Some(DataSourceFormat::Sqlite) {
-                    locale.tr(
-                        "Enter a read-only SELECT query above and press Run SQL",
-                        "在上方输入只读 SELECT 查询并点击执行 SQL",
-                        "在上方輸入唯讀 SELECT 查詢並點擊執行 SQL",
-                    )
-                } else {
-                    locale.tr(
-                        "SQL queries are available for SQLite databases",
-                        "仅 SQLite 数据库支持 SQL 查询",
-                        "僅 SQLite 資料庫支援 SQL 查詢",
-                    )
-                };
-                return view()
-                    .absolute()
-                    .inset(px(0.0))
-                    .items_center()
-                    .justify_center()
-                    .p(px(24.0))
-                    .child(text(hint).text_size(px(12.5)).text_color(base.fg_muted))
-                    .into_element();
-            }
-
-            view()
-                .absolute()
-                .inset(px(0.0))
-                .items_center()
-                .justify_center()
-                .p(px(24.0))
-                .child(
-                    text(locale.tr("Loading rows", "正在加载数据行", "正在載入資料列"))
-                        .text_size(px(12.5))
-                        .text_color(base.fg_muted),
-                )
-                .into_element()
-        }))
-        .into_element()
 }
