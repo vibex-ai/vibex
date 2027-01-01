@@ -1982,11 +1982,16 @@ fn render_files_card(card: &ReplyCard, actions: &MobileReplyCardActions) -> AnyE
                         .flex_row()
                         .items_start()
                         .gap(px(8.0))
-                        .child(
-                            view()
-                                .pt(px(2.0))
-                                .child(svg(icon_src).size(px(14.0)).text_color(icon_color)),
-                        )
+                        .child(view().pt(px(2.0)).child(
+                            if file_icon_kind.is_some_and(FileIconKind::is_polychrome) {
+                                image(icon_src).size(px(14.0)).into_element()
+                            } else {
+                                svg(icon_src)
+                                    .size(px(14.0))
+                                    .text_color(icon_color)
+                                    .into_element()
+                            },
+                        ))
                         .child(mid),
                 )
                 .child(diff_badges),

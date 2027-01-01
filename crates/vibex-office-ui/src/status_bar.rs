@@ -12,7 +12,7 @@ use vibex_core::{
     OfficeDocumentSnapshot, OfficeDocxFlowBlock, OfficeEditOperation, OfficeEngineFamily,
     OfficeFormatSummary,
 };
-use vibex_nsh_ui::icons;
+use vibex_nsh_ui::{icons, tonal_tooltip};
 
 use crate::{
     bridge::{
@@ -711,15 +711,25 @@ fn render_edit_mode_pod(
     let b_redo = Arc::clone(&bridge);
 
     let history_well = sub_well(theme)
-        .child(pod_icon_btn(
+        .child(pod_icon_btn_with_tip(
             icons::rotate_ccw(),
+            locale.tr(
+                "Undo (Cmd/Ctrl+Z)",
+                "撤销 (Cmd/Ctrl+Z)",
+                "復原 (Cmd/Ctrl+Z)",
+            ),
             false,
             !doc.can_undo || snap.busy,
             theme,
             move || b_undo.send(OfficeUiCommand::Undo),
         ))
-        .child(pod_icon_btn(
-            icons::refresh(),
+        .child(pod_icon_btn_with_tip(
+            icons::rotate_cw(),
+            locale.tr(
+                "Redo (Cmd/Ctrl+Shift+Z / Ctrl+Y)",
+                "恢复 (Cmd/Ctrl+Shift+Z / Ctrl+Y)",
+                "重做 (Cmd/Ctrl+Shift+Z / Ctrl+Y)",
+            ),
             false,
             !doc.can_redo || snap.busy,
             theme,
@@ -1318,8 +1328,13 @@ fn render_right_scale_capsule(
     let b_in = bridge;
 
     let zoom_well = sub_well(theme)
-        .child(pod_icon_btn(
+        .child(pod_icon_btn_with_tip(
             icons::minus(),
+            locale.tr(
+                "Zoom out (Ctrl/Cmd + Wheel)",
+                "缩小 (Ctrl/Cmd + 滚轮)",
+                "縮小 (Ctrl/Cmd + 滾輪)",
+            ),
             false,
             cur_zoom <= 50,
             theme,
@@ -1330,24 +1345,40 @@ fn render_right_scale_capsule(
             },
         ))
         .child(
-            button()
-                .on_press(move || b_reset.send(OfficeUiCommand::FitZoomWidth))
-                .h(px(24.0))
-                .px(px(6.0))
-                .rounded(px(6.0))
-                .hover(move |s| s.bg(base.surface_hover))
-                .flex_row()
-                .items_center()
+            view()
+                .tooltip(tonal_tooltip(
+                    locale.tr(
+                        "Reset zoom to 100% (Cmd/Ctrl+0)",
+                        "重置为 100% (Cmd/Ctrl+0)",
+                        "重設為 100% (Cmd/Ctrl+0)",
+                    ),
+                    base,
+                ))
                 .child(
-                    text(format!("{cur_zoom}%"))
-                        .text_size(px(11.0))
-                        .tabular_nums()
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(base.fg_secondary),
+                    button()
+                        .on_press(move || b_reset.send(OfficeUiCommand::FitZoomWidth))
+                        .h(px(24.0))
+                        .px(px(6.0))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(base.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(format!("{cur_zoom}%"))
+                                .text_size(px(11.0))
+                                .tabular_nums()
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(base.fg_secondary),
+                        ),
                 ),
         )
-        .child(pod_icon_btn(
+        .child(pod_icon_btn_with_tip(
             icons::plus(),
+            locale.tr(
+                "Zoom in (Ctrl/Cmd + Wheel)",
+                "放大 (Ctrl/Cmd + 滚轮)",
+                "放大 (Ctrl/Cmd + 滾輪)",
+            ),
             false,
             cur_zoom >= 300,
             theme,
@@ -1744,6 +1775,20 @@ fn sub_well(theme: OfficeTheme) -> nsh_core::element::View {
         .flex_row()
         .items_center()
         .gap(px(2.0))
+}
+
+fn pod_icon_btn_with_tip(
+    icon: nsh_core::element::ImageSrc,
+    tip: &'static str,
+    active: bool,
+    disabled: bool,
+    theme: OfficeTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    view()
+        .tooltip(tonal_tooltip(tip, theme.base))
+        .child(pod_icon_btn(icon, active, disabled, theme, on_press))
+        .into_element()
 }
 
 fn pod_icon_btn(

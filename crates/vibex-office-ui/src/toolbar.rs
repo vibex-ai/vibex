@@ -12,7 +12,7 @@ use vibex_core::{
     OfficeFormatSummary, OfficeOutlineNodeKind,
 };
 use vibex_nsh_ui::{
-    ghost_btn, icon_btn, icons, muted_pill, primary_btn, secondary_btn, status_pill,
+    ghost_btn, icon_btn, icons, muted_pill, primary_btn, secondary_btn, status_pill, tonal_tooltip,
 };
 
 use crate::{
@@ -100,6 +100,15 @@ pub fn render_toolbar(
         .gap(px(5.0));
 
     if let Some(doc) = snap.document.as_ref() {
+        if doc.access_mode.allows_in_place_save() && !snap.compact_mode {
+            right = right.child(render_history_stepper(
+                snap,
+                doc,
+                theme,
+                Arc::clone(&bridge),
+            ));
+        }
+
         if !snap.compact_mode {
             match doc.engine {
                 OfficeEngineFamily::Pptx => {
@@ -153,40 +162,55 @@ pub fn render_toolbar(
         if !matches!(doc.engine, OfficeEngineFamily::Metafile) {
             let b_find = Arc::clone(&bridge);
             let next_find = !snap.find_open;
-            right = right.child(icon_btn(
-                icons::search(),
-                27.0,
-                13.5,
-                if snap.find_open {
-                    base.primary
-                } else {
-                    base.fg_secondary
-                },
-                false,
-                base,
-                move || b_find.send(OfficeUiCommand::SetFindOpen(next_find)),
-            ));
+            let find_tip = locale.tr(
+                "Find (Cmd/Ctrl+F)",
+                "查找 (Cmd/Ctrl+F)",
+                "尋找 (Cmd/Ctrl+F)",
+            );
+            right = right.child(
+                view()
+                    .tooltip(tonal_tooltip(find_tip, base))
+                    .child(icon_btn(
+                        icons::search(),
+                        27.0,
+                        13.5,
+                        if snap.find_open {
+                            base.primary
+                        } else {
+                            base.fg_secondary
+                        },
+                        false,
+                        base,
+                        move || b_find.send(OfficeUiCommand::SetFindOpen(next_find)),
+                    )),
+            );
         }
 
         right = right.child(render_trailing_cta(snap, doc, theme, Arc::clone(&bridge)));
 
         let more_is_open = more_open.get();
-        right = right.child(view().element_ref(more_anchor).child(icon_btn(
-            icons::more_horizontal(),
-            27.0,
-            15.0,
-            if more_is_open {
-                base.fg
-            } else {
-                base.fg_secondary
-            },
-            false,
-            base,
-            move || {
-                place_open.set(false);
-                more_open.set(!more_open.get_untracked());
-            },
-        )));
+        let more_tip = locale.tr("More actions", "更多操作", "更多操作");
+        right = right.child(
+            view()
+                .element_ref(more_anchor)
+                .tooltip(tonal_tooltip(more_tip, base))
+                .child(icon_btn(
+                    icons::more_horizontal(),
+                    27.0,
+                    15.0,
+                    if more_is_open {
+                        base.fg
+                    } else {
+                        base.fg_secondary
+                    },
+                    false,
+                    base,
+                    move || {
+                        place_open.set(false);
+                        more_open.set(!more_open.get_untracked());
+                    },
+                )),
+        );
     } else if snap.system_open_available {
         let b_sys = bridge;
         right = right.child(secondary_btn(
@@ -242,6 +266,15 @@ fn render_nav_jump_capsule(
         base.fg_secondary
     };
 
+    let file_mark = match doc.engine {
+        OfficeEngineFamily::Docx => Some(icons::file_type_word()),
+        OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => {
+            Some(icons::file_type_excel())
+        }
+        OfficeEngineFamily::Pptx => Some(icons::file_type_powerpoint()),
+        _ => None,
+    };
+
     let mut jump_btn = button()
         .on_press(move || place_open.set(!place_open.get_untracked()))
         .h(px(22.0))
@@ -250,20 +283,25 @@ fn render_nav_jump_capsule(
         .hover(move |s| s.bg(base.surface_hover))
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(5.5))
         .min_w(px(0.0))
-        .max_w(px(if snap.compact_mode { 152.0 } else { 236.0 }))
-        .overflow_hidden()
-        .child(
-            text(place_title)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(base.fg)
-                .flex_1()
-                .min_w(px(0.0))
-                .number_of_lines(1)
-                .truncate(),
-        );
+        .max_w(px(if snap.compact_mode { 164.0 } else { 252.0 }))
+        .overflow_hidden();
+
+    if let Some(mark) = file_mark {
+        jump_btn = jump_btn.child(image(mark).size(px(13.5)).flex_shrink_0());
+    }
+
+    jump_btn = jump_btn.child(
+        text(place_title)
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(base.fg)
+            .flex_1()
+            .min_w(px(0.0))
+            .number_of_lines(1)
+            .truncate(),
+    );
 
     if let Some(counter) = place_counter {
         jump_btn = jump_btn.child(
@@ -540,6 +578,95 @@ fn with_alpha_muted(c: Hsla) -> Hsla {
     vibex_nsh_ui::with_alpha(c, 0.42)
 }
 
+fn render_history_stepper(
+    snap: &OfficeUiSnapshot,
+    doc: &OfficeDocumentSnapshot,
+    theme: OfficeTheme,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let base = theme.base;
+    let undo_disabled = !doc.can_undo || snap.busy;
+    let redo_disabled = !doc.can_redo || snap.busy;
+    let b_undo = Arc::clone(&bridge);
+    let b_redo = bridge;
+
+    let undo_fg = if undo_disabled {
+        with_alpha_muted(base.fg_muted)
+    } else {
+        base.fg_secondary
+    };
+    let redo_fg = if redo_disabled {
+        with_alpha_muted(base.fg_muted)
+    } else {
+        base.fg_secondary
+    };
+
+    let undo_tip = locale.tr(
+        "Undo (Cmd/Ctrl+Z)",
+        "撤销 (Cmd/Ctrl+Z)",
+        "復原 (Cmd/Ctrl+Z)",
+    );
+    let redo_tip = locale.tr(
+        "Redo (Cmd/Ctrl+Shift+Z / Ctrl+Y)",
+        "恢复 (Cmd/Ctrl+Shift+Z / Ctrl+Y)",
+        "重做 (Cmd/Ctrl+Shift+Z / Ctrl+Y)",
+    );
+
+    view()
+        .h(px(27.0))
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .bg(theme.sub_well_bg)
+        .border_1()
+        .border_color(base.card_border)
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .flex_shrink_0()
+        .child(
+            view().tooltip(tonal_tooltip(undo_tip, base)).child(
+                button()
+                    .disabled(undo_disabled)
+                    .on_press(move || b_undo.send(OfficeUiCommand::Undo))
+                    .size(px(22.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| {
+                        if undo_disabled {
+                            s
+                        } else {
+                            s.bg(base.surface_hover)
+                        }
+                    })
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(svg(icons::rotate_ccw()).size(px(12.5)).text_color(undo_fg)),
+            ),
+        )
+        .child(
+            view().tooltip(tonal_tooltip(redo_tip, base)).child(
+                button()
+                    .disabled(redo_disabled)
+                    .on_press(move || b_redo.send(OfficeUiCommand::Redo))
+                    .size(px(22.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| {
+                        if redo_disabled {
+                            s
+                        } else {
+                            s.bg(base.surface_hover)
+                        }
+                    })
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(svg(icons::rotate_cw()).size(px(12.5)).text_color(redo_fg)),
+            ),
+        )
+        .into_element()
+}
+
 fn render_sync_or_access_pill(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
@@ -567,6 +694,22 @@ fn render_sync_or_access_pill(
                     base,
                 )
                 .into_element()
+            } else if doc.dirty && snap.autosave_enabled {
+                button()
+                    .on_press(move || bridge.send(OfficeUiCommand::Save))
+                    .rounded(px(999.0))
+                    .flex_shrink_0()
+                    .child(status_pill(
+                        locale.tr(
+                            "Autosave pending · Save",
+                            "待自动保存 · 立即保存",
+                            "待自動儲存 · 立即儲存",
+                        ),
+                        base.info,
+                        true,
+                        base,
+                    ))
+                    .into_element()
             } else if doc.dirty {
                 button()
                     .on_press(move || bridge.send(OfficeUiCommand::Save))
@@ -579,6 +722,14 @@ fn render_sync_or_access_pill(
                         base,
                     ))
                     .into_element()
+            } else if snap.autosave_enabled {
+                status_pill(
+                    locale.tr("Auto-saved", "已自动保存", "已自動儲存"),
+                    base.success,
+                    true,
+                    base,
+                )
+                .into_element()
             } else {
                 status_pill(
                     locale.tr("Synced", "已同步", "已同步"),

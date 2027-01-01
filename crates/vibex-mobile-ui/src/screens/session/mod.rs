@@ -6715,14 +6715,26 @@ pub(crate) fn message_attachments(
                     .bg(move || crate::ui::inline_token::token_color(kind).opacity(0.12))
                     .active(|style| style.opacity(0.6))
                     .child(
-                        svg(icon_src)
-                            .size(px(13.0))
-                            .flex_shrink_0()
-                            .text_color(move || {
-                                file_icon_kind
-                                    .map(crate::ui::inline_token::FileIconKind::color)
-                                    .unwrap_or_else(|| crate::ui::inline_token::token_color(kind))
-                            }),
+                        if file_icon_kind
+                            .is_some_and(crate::ui::inline_token::FileIconKind::is_polychrome)
+                        {
+                            image(icon_src)
+                                .size(px(13.0))
+                                .flex_shrink_0()
+                                .into_element()
+                        } else {
+                            svg(icon_src)
+                                .size(px(13.0))
+                                .flex_shrink_0()
+                                .text_color(move || {
+                                    file_icon_kind
+                                        .map(crate::ui::inline_token::FileIconKind::color)
+                                        .unwrap_or_else(|| {
+                                            crate::ui::inline_token::token_color(kind)
+                                        })
+                                })
+                                .into_element()
+                        },
                     )
                     .child(
                         text(move || item.with(|item| item.label.clone()))

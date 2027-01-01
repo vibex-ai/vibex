@@ -239,6 +239,7 @@ pub(crate) fn spawn_mobile_office_controller(
         let mut state = (*bridge.latest_snapshot()).clone();
         let mut active_session: Option<OfficeSessionId> = None;
         let mut next_note_id: u32 = 1;
+        let mut reveal_serial: u64 = 0;
 
         let open_backend = Arc::clone(&office_backend);
         let open_ws = workspace_id.clone();
@@ -607,6 +608,8 @@ pub(crate) fn spawn_mobile_office_controller(
                         formula_or_raw: outline_item.and_then(|i| i.excerpt),
                         editable,
                     });
+                    reveal_serial = reveal_serial.wrapping_add(1).max(1);
+                    state.reveal_request = Some((reveal_serial, anchor));
                     push_next(&bridge, &mut state);
                 }
                 OfficeUiCommand::SelectAnchor {

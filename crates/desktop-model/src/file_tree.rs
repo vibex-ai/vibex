@@ -96,6 +96,9 @@ pub enum FileIconKind {
     Archive,
     Database,
     Spreadsheet,
+    Excel,
+    Word,
+    PowerPoint,
     Font,
     Pdf,
     Office,
@@ -1717,17 +1720,21 @@ pub fn file_icon_descriptor(name: &str, kind: FileEntryKind) -> FileIconDescript
             descriptor(FileIconKind::Archive, FileIconTone::Data)
         }
         Some("db" | "sqlite" | "sql") => descriptor(FileIconKind::Database, FileIconTone::Data),
-        Some("csv" | "ods" | "xls" | "xlsx" | "xltx" | "xlsm" | "xltm" | "xlam") => {
-            descriptor(FileIconKind::Spreadsheet, FileIconTone::Data)
+        Some("csv" | "tsv") => descriptor(FileIconKind::Spreadsheet, FileIconTone::Data),
+        Some("ods" | "xls" | "xlsx" | "xltx" | "xlsm" | "xltm" | "xlam") => {
+            descriptor(FileIconKind::Excel, FileIconTone::Data)
         }
         Some("otf" | "ttf" | "woff" | "woff2") => {
             descriptor(FileIconKind::Font, FileIconTone::Document)
         }
         Some("pdf") => descriptor(FileIconKind::Pdf, FileIconTone::Document),
-        Some(
-            "doc" | "docx" | "dotx" | "docm" | "dotm" | "ppt" | "pptx" | "potx" | "ppsx" | "pptm"
-            | "potm" | "ppsm" | "ppam" | "vsdx",
-        ) => descriptor(FileIconKind::Office, FileIconTone::Document),
+        Some("doc" | "docx" | "dotx" | "docm" | "dotm" | "odt" | "rtf") => {
+            descriptor(FileIconKind::Word, FileIconTone::Document)
+        }
+        Some("ppt" | "pptx" | "potx" | "ppsx" | "pptm" | "potm" | "ppsm" | "ppam" | "odp") => {
+            descriptor(FileIconKind::PowerPoint, FileIconTone::Document)
+        }
+        Some("vsdx") => descriptor(FileIconKind::Office, FileIconTone::Document),
         Some("emf" | "wmf") => descriptor(FileIconKind::Svg, FileIconTone::Media),
         Some("toml" | "yaml" | "yml" | "ini" | "env" | "conf") => {
             descriptor(FileIconKind::Config, FileIconTone::Config)
@@ -2206,6 +2213,18 @@ mod tests {
         );
         assert_eq!(
             file_icon_descriptor("report.xlsx", FileEntryKind::File).kind,
+            FileIconKind::Excel
+        );
+        assert_eq!(
+            file_icon_descriptor("proposal.docx", FileEntryKind::File).kind,
+            FileIconKind::Word
+        );
+        assert_eq!(
+            file_icon_descriptor("roadmap.pptx", FileEntryKind::File).kind,
+            FileIconKind::PowerPoint
+        );
+        assert_eq!(
+            file_icon_descriptor("table.csv", FileEntryKind::File).kind,
             FileIconKind::Spreadsheet
         );
         assert_eq!(

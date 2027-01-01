@@ -2965,6 +2965,7 @@ pub struct CodeWorkbench {
     /// loaded. The tree loads lazily, so a nested path can only be revealed
     /// after each directory on the way down has landed.
     pending_file_tree_reveal: Option<String>,
+    preview_tab_dragging: bool,
     preview_tab_drop_target: Option<PreviewTabDropTarget>,
     preview_pane_drop_target: Option<PreviewPaneDropTarget>,
     goto_line: Option<GotoLineOverlay>,
@@ -3263,6 +3264,7 @@ impl CodeWorkbench {
             pending_file_search_reveal: None,
             pending_file_search_directory_reveal: None,
             pending_file_tree_reveal: None,
+            preview_tab_dragging: false,
             preview_tab_drop_target: None,
             preview_pane_drop_target: None,
             goto_line: None,
@@ -4837,6 +4839,17 @@ impl CodeWorkbench {
             self.autosave_generation = self.autosave_generation.wrapping_add(1);
             self.autosave_task = None;
         }
+        let office_surfaces: Vec<Entity<OfficeSurface>> = self
+            .presentations
+            .values()
+            .filter_map(|p| match p {
+                FilePresentation::Office(surface) => Some(surface.clone()),
+                _ => None,
+            })
+            .collect();
+        for surface in office_surfaces {
+            surface.update(cx, |s, cx| s.set_autosave_config(mode, delay_ms, cx));
+        }
         cx.notify();
     }
 
@@ -4886,17 +4899,45 @@ impl CodeWorkbench {
         for path in paths {
             self.autosave_editor(path, cx);
         }
+        let office_surfaces: Vec<Entity<OfficeSurface>> = self
+            .presentations
+            .values()
+            .filter_map(|p| match p {
+                FilePresentation::Office(surface) if surface.read(cx).autosave_ready() => {
+                    Some(surface.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for surface in office_surfaces {
+            surface.update(cx, |s, cx| {
+                s.save_now(true, cx);
+            });
+        }
     }
 
     /// Hand a dirty buffer to the autosave path instead of reporting unsaved
     /// work, and remember to close its tab once the write lands.
     fn autosave_before_close(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
-        if !self.editor_autosave.writes_pending_edits()
-            || !self
-                .editors
-                .buffers
-                .get(path)
-                .is_some_and(|buffer| buffer.autosave_ready())
+        if !self.editor_autosave.writes_pending_edits() {
+            return false;
+        }
+        if let Some(FilePresentation::Office(surface)) = self.presentations.get(path) {
+            let surface = surface.clone();
+            if !surface.read(cx).autosave_ready() {
+                return false;
+            }
+            if !surface.update(cx, |s, cx| s.save_now(true, cx)) {
+                return false;
+            }
+            self.pending_close_after_save.insert(path.to_string());
+            return true;
+        }
+        if !self
+            .editors
+            .buffers
+            .get(path)
+            .is_some_and(|buffer| buffer.autosave_ready())
         {
             return false;
         }
@@ -5851,6 +5892,7 @@ impl CodeWorkbench {
         self.pending_close_after_save.clear();
         self.goto_line = None;
         self.commit_body_expanded.clear();
+        self.preview_tab_dragging = false;
         self.preview_tab_drop_target = None;
         self.preview_pane_drop_target = None;
     }
@@ -11516,7 +11558,8 @@ impl CodeWorkbench {
         surface: &Entity<OfficeSurface>,
         cx: &mut Context<Self>,
     ) {
-        let sub = cx.subscribe(surface, |_this, _emitter, event, cx| match event {
+        let watched_path = path.to_owned();
+        let sub = cx.subscribe(surface, move |this, _emitter, event, cx| match event {
             OfficeSurfaceEvent::QuoteToChat { text } => {
                 cx.emit(CodeWorkbenchEvent::InsertComposerReference {
                     text: text.clone(),
@@ -11532,6 +11575,26 @@ impl CodeWorkbench {
                     prompt: prompt.clone(),
                     auto_send: true,
                 });
+            }
+            OfficeSurfaceEvent::DirtyChanged { .. } => {
+                cx.notify();
+            }
+            OfficeSurfaceEvent::Saved {
+                workspace_id,
+                saved_path: _,
+                still_dirty,
+            } => {
+                let close_after_save = this.pending_close_after_save.remove(&watched_path);
+                if let Some(ws_id) = workspace_id.clone() {
+                    cx.emit(CodeWorkbenchEvent::FileSaved {
+                        workspace_id: ws_id,
+                        path: watched_path.clone(),
+                    });
+                }
+                if close_after_save && !still_dirty {
+                    this.close_tab(format!("file:{watched_path}"), false, cx);
+                }
+                cx.notify();
             }
         });
         self.office_subscriptions.insert(path.to_owned(), sub);
@@ -11553,14 +11616,18 @@ impl CodeWorkbench {
             let local_path = self.local_page_path(&path);
             let request_path = path.clone();
             let workspace_id = workspace.id.clone();
+            let autosave_mode = self.editor_autosave;
+            let autosave_delay_ms = self.editor_autosave_delay_ms;
             let surface = cx.new(|cx| {
-                OfficeSurface::new_with_backend(
+                let mut s = OfficeSurface::new_with_backend(
                     backend,
                     Some(workspace_id),
                     request_path,
                     local_path,
                     cx,
-                )
+                );
+                s.set_autosave_config(autosave_mode, autosave_delay_ms, cx);
+                s
             });
             self.subscribe_office_surface(&path, &surface, cx);
             self.presentations
@@ -13022,6 +13089,27 @@ impl CodeWorkbench {
     }
 
     fn activate_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if self.editor_autosave.saves_on_focus_change() {
+            let target_office_path = tab_id.strip_prefix("file:");
+            let inactive_dirty_office: Vec<Entity<OfficeSurface>> = self
+                .presentations
+                .iter()
+                .filter_map(|(path, pres)| match pres {
+                    FilePresentation::Office(surface)
+                        if Some(path.as_str()) != target_office_path
+                            && surface.read(cx).autosave_ready() =>
+                    {
+                        Some(surface.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for surface in inactive_dirty_office {
+                surface.update(cx, |s, cx| {
+                    s.save_now(true, cx);
+                });
+            }
+        }
         self.unified_new_tab_panes
             .remove(&self.preview.focused_pane_id);
         for pid in self.preview.pane_ids() {
@@ -13661,6 +13749,13 @@ impl CodeWorkbench {
         else {
             return;
         };
+        if let Some(FilePresentation::Office(surface)) = self.presentations.get(&path) {
+            let surface = surface.clone();
+            surface.update(cx, |s, cx| {
+                s.save_now(false, cx);
+            });
+            return;
+        }
         if self
             .editors
             .buffers
@@ -13768,11 +13863,20 @@ impl CodeWorkbench {
         cx.notify();
     }
 
-    fn protected_tab_ids(&self) -> BTreeSet<String> {
-        self.editors
+    fn protected_tab_ids(&self, cx: &App) -> BTreeSet<String> {
+        let mut ids: BTreeSet<String> = self
+            .editors
             .dirty_paths()
             .map(|path| format!("file:{path}"))
-            .collect()
+            .collect();
+        for (path, pres) in &self.presentations {
+            if let FilePresentation::Office(surface) = pres
+                && surface.read(cx).is_dirty()
+            {
+                ids.insert(format!("file:{path}"));
+            }
+        }
+        ids
     }
 
     pub(crate) fn close_tab(&mut self, tab_id: String, force: bool, cx: &mut Context<Self>) {
@@ -13782,7 +13886,7 @@ impl CodeWorkbench {
         let neighbor = self.adjacent_tab_id(&tab_id);
         let disposition = self
             .preview
-            .close_guarded(&tab_id, force, &self.protected_tab_ids());
+            .close_guarded(&tab_id, force, &self.protected_tab_ids(cx));
         match disposition {
             PreviewCloseDisposition::Closed => {
                 self.cleanup_closed_tab(&tab_id, force, cx);
@@ -13845,9 +13949,9 @@ impl CodeWorkbench {
         pane_id: String,
         cx: &mut Context<Self>,
     ) {
-        let outcomes = self
-            .preview
-            .close_other_tabs(&tab_id, &pane_id, &self.protected_tab_ids());
+        let outcomes =
+            self.preview
+                .close_other_tabs(&tab_id, &pane_id, &self.protected_tab_ids(cx));
         self.cleanup_closed_tabs(&outcomes, false, cx);
         if outcomes.iter().any(|(_, disposition)| {
             matches!(
@@ -13868,7 +13972,7 @@ impl CodeWorkbench {
     pub(crate) fn close_all_tabs(&mut self, pane_id: String, cx: &mut Context<Self>) {
         let outcomes = self
             .preview
-            .close_all_tabs(&pane_id, &self.protected_tab_ids());
+            .close_all_tabs(&pane_id, &self.protected_tab_ids(cx));
         self.cleanup_closed_tabs(&outcomes, false, cx);
         if outcomes.iter().any(|(_, disposition)| {
             matches!(
@@ -13907,10 +14011,9 @@ impl CodeWorkbench {
             pane_tab_ids[tab_index + 1..].to_vec()
         };
         let mut kept_protected = false;
+        let protected = self.protected_tab_ids(cx);
         for candidate in candidates {
-            let disposition =
-                self.preview
-                    .close_guarded(&candidate, false, &self.protected_tab_ids());
+            let disposition = self.preview.close_guarded(&candidate, false, &protected);
             match disposition {
                 PreviewCloseDisposition::Closed => self.cleanup_closed_tab(&candidate, false, cx),
                 PreviewCloseDisposition::Pinned | PreviewCloseDisposition::Protected => {
@@ -13937,7 +14040,17 @@ impl CodeWorkbench {
         position: PreviewSplitPosition,
         cx: &mut Context<Self>,
     ) {
-        self.split_tab_with_pruning(tab_id, pane_id, position, false, cx);
+        self.split_tab_with_pruning(tab_id, pane_id.clone(), position, false, cx);
+        if pane_tab_ids(&self.preview.root, &pane_id).is_some_and(|ids| ids.is_empty()) {
+            // When splitting the sole tab out of a pane, focus the newly
+            // vacated sibling pane so opening another file from the tree or
+            // Quick Open fills the split side-by-side instead of replacing
+            // the split tab and pruning the empty pane.
+            if self.preview.focus_pane(&pane_id) {
+                self.persist(cx);
+                cx.notify();
+            }
+        }
     }
 
     fn split_tab_with_pruning(
@@ -14280,7 +14393,7 @@ impl CodeWorkbench {
                 }
             },
             move |this, cx| {
-                let protected = this.protected_tab_ids();
+                let protected = this.protected_tab_ids(cx);
                 let removed_tab_ids = this
                     .preview
                     .tabs
@@ -14422,7 +14535,7 @@ impl CodeWorkbench {
                     }
                 },
                 move |this, cx| {
-                    let protected = this.protected_tab_ids();
+                    let protected = this.protected_tab_ids(cx);
                     for apply_path in &apply_paths {
                         let removed_tab_ids = this
                             .preview
@@ -14478,7 +14591,7 @@ impl CodeWorkbench {
                 Ok(())
             },
             move |this, cx| {
-                let protected = this.protected_tab_ids();
+                let protected = this.protected_tab_ids(cx);
                 for apply_path in &apply_paths {
                     let removed_tab_ids = this
                         .preview
@@ -14552,7 +14665,7 @@ impl CodeWorkbench {
                 }
             },
             move |this, cx| {
-                let protected = this.protected_tab_ids();
+                let protected = this.protected_tab_ids(cx);
                 for apply_path in &apply_paths {
                     let removed_tab_ids = this
                         .preview
@@ -18918,12 +19031,24 @@ impl CodeWorkbench {
                 target.pane_id == pane_id && target.region != PreviewPaneDropRegion::TabGroup
             })
             .map(|target| target.region);
+        let tab_strip_drop_pane_id = pane_id.clone();
+        let shield_drag_pane_id = pane_id.clone();
+        let shield_drop_pane_id = pane_id.clone();
+        let focus_capture_pane_id = pane_id.clone();
+        let show_content_drop_shield = cx.has_active_drag() && self.preview_tab_dragging;
         v_flex()
             .id(format!("preview-pane:{pane_id}"))
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .bg(cx.theme().background)
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                if this.preview.focused_pane_id != focus_capture_pane_id
+                    && this.preview.focus_pane(&focus_capture_pane_id)
+                {
+                    cx.notify();
+                }
+            }))
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<PreviewTabDrag>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {
@@ -18967,6 +19092,7 @@ impl CodeWorkbench {
             )
             .on_drop(cx.listener(move |this, drag: &PreviewTabDrag, _, cx| {
                 cx.stop_propagation();
+                this.preview_tab_dragging = false;
                 this.preview_tab_drop_target = None;
                 let target = this
                     .preview_pane_drop_target
@@ -19038,6 +19164,18 @@ impl CodeWorkbench {
                             }
                         },
                     ))
+                    .on_drop(cx.listener(move |this, drag: &PreviewTabDrag, _, cx| {
+                        cx.stop_propagation();
+                        this.preview_tab_dragging = false;
+                        this.preview_tab_drop_target = None;
+                        this.preview_pane_drop_target = None;
+                        if this.preview.move_to_pane(&drag.tab_id, &tab_strip_drop_pane_id) {
+                            this.sync_terminal_surface_activity(cx);
+                            this.sync_browser_surface_activity(cx);
+                            this.persist(cx);
+                        }
+                        cx.notify();
+                    }))
                     .child(
                         // The bar paints no plate of its own here: the strip's
                         // plate shows between tabs, and the selected tab takes
@@ -19485,69 +19623,178 @@ impl CodeWorkbench {
                         Some(tab_id) => self.render_tab_content(&tab_id, window, cx),
                         None => self.render_preview_empty_state(&pane_id, cx),
                     })
-                    .when_some(content_drop_region, |this, region| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .when(region == PreviewPaneDropRegion::Left, |overlay| {
-                                    overlay.child(
-                                        div()
-                                            .absolute()
-                                            .top_2()
-                                            .left_2()
-                                            .bottom_2()
-                                            .right(relative(0.5))
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(cx.theme().primary.opacity(0.45))
-                                            .bg(cx.theme().primary.opacity(0.15)),
+                    .when(
+                        show_content_drop_shield || content_drop_region.is_some(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .id(format!("preview-content-drop-shield:{pane_id}"))
+                                    .absolute()
+                                    .inset_0()
+                                    .on_drag_move(cx.listener(
+                                        move |this,
+                                              event: &DragMoveEvent<PreviewTabDrag>,
+                                              _,
+                                              cx| {
+                                            if !event.bounds.contains(&event.event.position) {
+                                                return;
+                                            }
+                                            let w = event.bounds.size.width.max(px(1.0));
+                                            let h = event.bounds.size.height.max(px(1.0));
+                                            let rel_x =
+                                                (event.event.position.x - event.bounds.origin.x)
+                                                    / w;
+                                            let rel_y =
+                                                (event.event.position.y - event.bounds.origin.y)
+                                                    / h;
+                                            let region = if rel_y >= 0.72 {
+                                                PreviewPaneDropRegion::Bottom
+                                            } else if rel_y <= 0.25 {
+                                                PreviewPaneDropRegion::Top
+                                            } else if rel_x <= 0.28 {
+                                                PreviewPaneDropRegion::Left
+                                            } else if rel_x >= 0.72 {
+                                                PreviewPaneDropRegion::Right
+                                            } else {
+                                                PreviewPaneDropRegion::Content
+                                            };
+                                            let next = PreviewPaneDropTarget {
+                                                pane_id: shield_drag_pane_id.clone(),
+                                                region,
+                                            };
+                                            if this.preview_pane_drop_target != Some(next.clone()) {
+                                                this.preview_pane_drop_target = Some(next);
+                                                this.preview_tab_drop_target = None;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .on_drop(cx.listener(
+                                        move |this, drag: &PreviewTabDrag, _, cx| {
+                                            cx.stop_propagation();
+                                            this.preview_tab_dragging = false;
+                                            this.preview_tab_drop_target = None;
+                                            let target = this
+                                                .preview_pane_drop_target
+                                                .take()
+                                                .filter(|t| t.pane_id == shield_drop_pane_id);
+                                            let region = target
+                                                .map(|t| t.region)
+                                                .unwrap_or(PreviewPaneDropRegion::Content);
+                                            match region {
+                                                PreviewPaneDropRegion::TabGroup
+                                                | PreviewPaneDropRegion::Content => {
+                                                    if this.preview.move_to_pane(
+                                                        &drag.tab_id,
+                                                        &shield_drop_pane_id,
+                                                    ) {
+                                                        this.sync_terminal_surface_activity(cx);
+                                                        this.sync_browser_surface_activity(cx);
+                                                        this.persist(cx);
+                                                    }
+                                                }
+                                                PreviewPaneDropRegion::Left
+                                                | PreviewPaneDropRegion::Right
+                                                | PreviewPaneDropRegion::Top
+                                                | PreviewPaneDropRegion::Bottom => {
+                                                    let position = match region {
+                                                        PreviewPaneDropRegion::Left => {
+                                                            PreviewSplitPosition::Left
+                                                        }
+                                                        PreviewPaneDropRegion::Right => {
+                                                            PreviewSplitPosition::Right
+                                                        }
+                                                        PreviewPaneDropRegion::Top => {
+                                                            PreviewSplitPosition::Top
+                                                        }
+                                                        PreviewPaneDropRegion::Bottom => {
+                                                            PreviewSplitPosition::Bottom
+                                                        }
+                                                        _ => PreviewSplitPosition::Right,
+                                                    };
+                                                    this.split_tab_with_pruning(
+                                                        drag.tab_id.clone(),
+                                                        shield_drop_pane_id.clone(),
+                                                        position,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .when(
+                                        content_drop_region == Some(PreviewPaneDropRegion::Left),
+                                        |overlay| {
+                                            overlay.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_2()
+                                                    .left_2()
+                                                    .bottom_2()
+                                                    .right(relative(0.5))
+                                                    .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(cx.theme().primary.opacity(0.45))
+                                                    .bg(cx.theme().primary.opacity(0.15)),
+                                            )
+                                        },
                                     )
-                                })
-                                .when(region == PreviewPaneDropRegion::Right, |overlay| {
-                                    overlay.child(
-                                        div()
-                                            .absolute()
-                                            .top_2()
-                                            .right_2()
-                                            .bottom_2()
-                                            .left(relative(0.5))
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(cx.theme().primary.opacity(0.45))
-                                            .bg(cx.theme().primary.opacity(0.15)),
+                                    .when(
+                                        content_drop_region == Some(PreviewPaneDropRegion::Right),
+                                        |overlay| {
+                                            overlay.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_2()
+                                                    .right_2()
+                                                    .bottom_2()
+                                                    .left(relative(0.5))
+                                                    .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(cx.theme().primary.opacity(0.45))
+                                                    .bg(cx.theme().primary.opacity(0.15)),
+                                            )
+                                        },
                                     )
-                                })
-                                .when(region == PreviewPaneDropRegion::Top, |overlay| {
-                                    overlay.child(
-                                        div()
-                                            .absolute()
-                                            .top_2()
-                                            .right_2()
-                                            .left_2()
-                                            .bottom(relative(0.5))
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(cx.theme().primary.opacity(0.45))
-                                            .bg(cx.theme().primary.opacity(0.15)),
+                                    .when(
+                                        content_drop_region == Some(PreviewPaneDropRegion::Top),
+                                        |overlay| {
+                                            overlay.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_2()
+                                                    .right_2()
+                                                    .left_2()
+                                                    .bottom(relative(0.5))
+                                                    .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(cx.theme().primary.opacity(0.45))
+                                                    .bg(cx.theme().primary.opacity(0.15)),
+                                            )
+                                        },
                                     )
-                                })
-                                .when(region == PreviewPaneDropRegion::Bottom, |overlay| {
-                                    overlay.child(
-                                        div()
-                                            .absolute()
-                                            .top(relative(0.5))
-                                            .right_2()
-                                            .bottom_2()
-                                            .left_2()
-                                            .rounded(px(6.0))
-                                            .border_1()
-                                            .border_color(cx.theme().primary.opacity(0.45))
-                                            .bg(cx.theme().primary.opacity(0.15)),
-                                    )
-                                }),
-                        )
-                    }),
+                                    .when(
+                                        content_drop_region == Some(PreviewPaneDropRegion::Bottom),
+                                        |overlay| {
+                                            overlay.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(relative(0.5))
+                                                    .right_2()
+                                                    .bottom_2()
+                                                    .left_2()
+                                                    .rounded(px(6.0))
+                                                    .border_1()
+                                                    .border_color(cx.theme().primary.opacity(0.45))
+                                                    .bg(cx.theme().primary.opacity(0.15)),
+                                            )
+                                        },
+                                    ),
+                            )
+                        },
+                    ),
             )
             .into_any_element()
     }
@@ -20257,11 +20504,16 @@ impl CodeWorkbench {
             && file_path
                 .as_deref()
                 .is_none_or(|path| !is_local_external_path(path));
-        let dirty = tab
-            .id
-            .strip_prefix("file:")
-            .and_then(|path| self.editors.buffers.get(path))
-            .is_some_and(|buffer| buffer.dirty);
+        let dirty = tab.id.strip_prefix("file:").is_some_and(|path| {
+            self.editors
+                .buffers
+                .get(path)
+                .is_some_and(|buffer| buffer.dirty)
+                || matches!(
+                    self.presentations.get(path),
+                    Some(FilePresentation::Office(surface)) if surface.read(cx).is_dirty()
+                )
+        });
         let select_id = tab.id.clone();
         let keyboard_select_id = tab.id.clone();
         let close_click_id = tab.id.clone();
@@ -20403,6 +20655,7 @@ impl CodeWorkbench {
             )
             .on_drag(drag_payload, move |drag, _, _, cx| {
                 let _ = drag_entity.update(cx, |this, cx| {
+                    this.preview_tab_dragging = true;
                     this.preview_tab_drop_target = None;
                     this.preview_pane_drop_target = None;
                     cx.notify();
@@ -20432,6 +20685,7 @@ impl CodeWorkbench {
             )
             .on_drop(cx.listener(move |this, drag: &PreviewTabDrag, _, cx| {
                 cx.stop_propagation();
+                this.preview_tab_dragging = false;
                 this.preview_pane_drop_target = None;
                 let target = this.preview_tab_drop_target.take();
                 if let Some(target) = target {
@@ -27633,6 +27887,7 @@ impl Render for CodeWorkbench {
         self.present_pending_note(window, cx);
         self.present_pending_warning(window, cx);
         if !cx.has_active_drag() {
+            self.preview_tab_dragging = false;
             self.preview_tab_drop_target = None;
             self.preview_pane_drop_target = None;
         }
@@ -37141,16 +37396,13 @@ fn file_tree_icon_sized<T>(
     size: gpui::Pixels,
     cx: &Context<T>,
 ) -> AnyElement {
-    file_icon(kind, cx)
-        .map(|icon| {
-            if kind == FileIconKind::Directory {
-                icon.small()
-            } else {
-                icon.size(size)
-            }
-        })
-        .when(ignored, |icon| icon.opacity(0.35))
-        .into_any_element()
+    if kind == FileIconKind::Directory {
+        return file_icon(kind, cx)
+            .small()
+            .when(ignored, |icon| icon.opacity(0.35))
+            .into_any_element();
+    }
+    crate::assets::file_icon_element(kind, size, ignored, cx)
 }
 
 fn file_tree_text_color(row: &FileExplorerRow, cx: &Context<CodeRightRail>) -> Hsla {

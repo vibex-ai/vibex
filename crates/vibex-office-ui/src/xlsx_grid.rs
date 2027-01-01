@@ -15,9 +15,9 @@ use std::sync::Arc;
 use nsh_base::{
     button,
     data_table::{
-        ColumnFixed, DataTableAlign, DataTableCell, DataTableCellPosition, DataTableCellRange,
-        DataTableColumn, DataTableRange, DataTableRows, DataTableSelection, DataTableStyles,
-        DataTableTarget, data_table,
+        ColumnFixed, DataTable, DataTableAlign, DataTableApi, DataTableCell, DataTableCellPosition,
+        DataTableCellRange, DataTableColumn, DataTableRange, DataTableRows, DataTableSelection,
+        DataTableStyles, DataTableTarget, data_table,
     },
     input,
     text_view::PartStyle,
@@ -807,6 +807,29 @@ fn mount_persistent_data_table(
     formula_draft: Signal<String>,
     bridge: Arc<OfficeBridge>,
 ) -> impl IntoElement {
+    let dt_ref = component_ref::<DataTable>();
+    let last_h_scroll_serial = signal(0_u64);
+    {
+        let table_handle = dt_ref;
+        effect(move || {
+            if let Some((serial, dx)) = effective_snap.with(|s| s.h_scroll_request)
+                && serial > last_h_scroll_serial.get_untracked()
+            {
+                last_h_scroll_serial.set(serial);
+                if let Some(api) = table_handle.api::<DataTableApi>() {
+                    let cur = api.scroll_offset();
+                    api.scroll_to_offset(
+                        Point {
+                            x: Points((cur.x.0 + dx).max(0.0)),
+                            y: cur.y,
+                        },
+                        Some(false),
+                    );
+                }
+            }
+        });
+    }
+
     let b_sel = Arc::clone(&bridge);
     let b_dbl = Arc::clone(&bridge);
     let b_rows = Arc::clone(&bridge);
@@ -822,6 +845,7 @@ fn mount_persistent_data_table(
     });
 
     data_table()
+        .component_ref(&dt_ref)
         .columns(move || {
             prepared.with(|g| g.as_ref().map(|p| p.columns.clone()).unwrap_or_default())
         })

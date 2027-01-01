@@ -191,7 +191,7 @@ Core spatial state enums projected in `OfficeUiSnapshot`:
 
 | Scope | Guaranteed Direct User Editing Capabilities in `vibex-office-ui` (`Edit` Mode) | Deferred to `Open in system app` (15% Heavy Authoring) |
 | --- | --- | --- |
-| **Shared Lifecycle** | Create blank `.docx`/`.xlsx`/`.pptx` or instantiate from `.dotx`/`.xltx`/`.potx` templates; in-document Search (`Cmd/Ctrl+F`); multi-step Undo / Redo (`Cmd/Ctrl+Z`); instant in-memory edits + explicit lossless Save (`Cmd/Ctrl+S` / header pill) / Save as / Export PDF & Markdown; pin `#N` review notes & batch-dispatch to chat | Password encryption / DRM setup, digital signature signing, print spooler page-setup wizards |
+| **Shared Lifecycle** | Create blank `.docx`/`.xlsx`/`.pptx` or instantiate from `.dotx`/`.xltx`/`.potx` templates; official polychrome `vscode-icons:file-type-{word,excel,powerpoint}` marks across File Tree, Tabs, Quick Open, Inline `@file` chips, and Office header capsule; side-by-side split-screen display with any file (code, Markdown, PDF, Terminal, Browser, or Office); in-document Search (`Cmd/Ctrl+F`); symmetrical bidirectional Undo / Redo buttons (`[ ↶ | ↷ ]`) in both top header and bottom `Edit` pod (`Cmd/Ctrl+Z`, `Shift+Cmd/Ctrl+Z`, `Ctrl+Y`); Settings-driven `EditorAutosaveMode` (`Manual`, `AfterDelay`, `OnFocusChange`, plus `autosave_before_close` and tab dirty dot) + explicit lossless Save (`Cmd/Ctrl+S` / header pill) / Save as / Export PDF & Markdown; `Ctrl/Cmd + Wheel` & trackpad pinch zoom (`50%–300%`) + `Shift + Wheel` horizontal scroll; `Cmd/Ctrl+C` selection/TSV copy; pin `#N` review notes & batch-dispatch to chat | Password encryption / DRM setup, digital signature signing, print spooler page-setup wizards |
 | **XLSX Spreadsheets** | Cell value & formula entry (`fx` bar + double-click / `F2` edit, `Enter` ↓, `Tab` →, `Del`/`Backspace` range clear) with live 484-function recalculation; bold/italic, fill color swatches (including clear), all-borders toggle, text wrap, number formats (`General`, decimal, integer, `¥`/`$` currency, `%`, ISO date); merge/unmerge ranges; freeze top row; ascending/descending range sort; auto-filter toggle; insert rows/columns; add, rename & delete worksheet tabs; 2D vertical + horizontal virtualized paging | PivotTable drag-and-drop builder, ChartEx authoring wizard, PowerQuery / external ODBC connections, VBA macros |
 | **DOCX Documents** | Multiline in-place paragraph, heading & table-cell text editing (with blur auto-commit and non-`w14:paraId` document fallback) in `AdaptiveFlow` and `PrintPages`; paragraph styles (`Normal`, `Title`, `Heading 1–3`, `Quote`); paragraph run formatting (`Bold`, `Italic`, `Underline`, `Strikethrough`) and alignment (`Left`, `Center`, `Right`); insert & delete paragraphs; add & delete table rows; fill Content Controls & toggle checkboxes (`Tab` / `Shift+Tab`); adopt proposals as native Word Tracked Changes | Mail merge wizards, equation/LaTeX visual builder, SmartArt diagram editor, multi-column DTP kerning, bibliography plugins |
 | **PPTX Presentations** | Insert, duplicate & delete slides (from Left Storyboard Island, `SlideWall`, or bottom pod); direct canvas shape drag-move, interactive 8-handle resize & `Arrow`/`Shift+Arrow` nudging (`PptxTransformShape`); target-anchored font-size stepper (`− / +`), bold/italic, text color & shape fill cycling, double-click multiline shape text editing, and `Del`/button shape deletion; insert text boxes & preset geometric shapes (`roundRect`, `rect`, `ellipse`, `rightArrow`); multiline speaker notes; `SlideWall` & `Presentation` playback | Custom animation timeline & motion-path authoring, slide master/theme designer, embedded audio/video timeline trimming, 3D models |
@@ -222,7 +222,7 @@ Core spatial state enums projected in `OfficeUiSnapshot`:
 | Concept / Control | English (`en`) | Simplified Chinese (`zh-CN`) | Traditional Chinese (`zh-TW`) |
 | --- | --- | --- | --- |
 | Three workflow modes | `Read` / `Review` / `Edit` | `阅读` / `审阅` / `编辑` | `閱讀` / `審閱` / `編輯` |
-| Sync & dirty status | `Synced` / `Unsaved · Save` / `Saving` | `已同步` / `未保存 · 点击落盘` / `正在保存` | `已同步` / `未儲存 · 點擊落盤` / `正在儲存` |
+| Sync & dirty status | `Synced` / `Auto-saved` / `Unsaved · Save` / `Autosave pending · Save` / `Saving` | `已同步` / `已自动保存` / `未保存 · 点击落盘` / `待自动保存 · 立即保存` / `正在保存` | `已同步` / `已自動儲存` / `未儲存 · 點擊落盤` / `待自動儲存 · 立即儲存` / `正在儲存` |
 | DOCX view layouts | `Reading flow` / `A4 pages` | `阅读流` / `A4 纸张` | `閱讀流` / `A4 紙張` |
 | PPTX view layouts | `Slide wall` / `Present` / `Exit show` | `分镜墙` / `放映` / `退出放映` | `分鏡牆` / `放映` / `結束放映` |
 | Review island & filters | `Review stream` (`All` / `Proposals` / `Notes`) | `审阅流`（`全部` / `待审提案` / `批注`） | `審閱流`（`全部` / `待審提案` / `註解`） |
@@ -243,7 +243,9 @@ Core spatial state enums projected in `OfficeUiSnapshot`:
 | `Cmd+Z` / `Ctrl+Z` | Stage | Undo last local edit or last adopted proposal as one atomic step |
 | `Shift+Cmd+Z` / `Ctrl+Y` | Stage | Redo |
 | `Cmd+F` / `Ctrl+F` | Stage | Toggle in-document search bar |
-| `Cmd+=`, `Cmd+-`, `Cmd+0` | Stage | Zoom in, zoom out, reset zoom to `100%` |
+| `Cmd+C` / `Ctrl+C` | Selection | Copy selected cell/multi-cell TSV range (XLSX) or selected paragraph/shape text (DOCX/PPTX) |
+| `Cmd+=`, `Cmd+-`, `Cmd+0`, `Ctrl/Cmd+Wheel`, Pinch | Stage | Smooth zoom in/out (`50%–300%`), reset zoom to `100%` |
+| `Shift+Wheel` | Stage | Horizontal scroll across XLSX columns, zoomed DOCX flow/pages, PPTX slides, and metafiles |
 | `Alt+Q` | Selection | `Quote to chat` (inserts `@path#anchor` chip into active composer) |
 | `[` / `]` | Stage | Toggle floating Left Structural Island / Right Review Stream Island |
 | `F2` | Selection | Open multiline inline text editor (DOCX/PPTX) or `fx` cell editor (XLSX) in `Edit` mode |

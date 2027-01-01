@@ -12,13 +12,15 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use futures_channel::mpsc::unbounded;
 use futures_util::StreamExt as _;
 use gpui::{
-    Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Task, WeakEntity, Window, div,
+    Bounds, Context, DispatchPhase, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent, StyleRefinement, Styled as _,
+    Task, WeakEntity, Window, canvas, div,
 };
 use vibex_backend::{BackendError, BackendFacade, MutationRequest};
 use vibex_core::{
@@ -34,6 +36,9 @@ use vibex_core::{
     ReadXlsxViewportRequest, RenderOfficePageRequest, RenderOfficeProposalDiffRequest,
     SaveOfficeDocumentRequest, SearchOfficeDocumentRequest, StepOfficeHistoryRequest,
     UnlockOfficeTemplateRequest, WorkspaceId, clamp_xlsx_viewport_dimensions,
+};
+use vibex_desktop_model::{
+    DEFAULT_EDITOR_AUTOSAVE_DELAY_MS, EditorAutosaveMode, clamp_editor_autosave_delay_ms,
 };
 use vibex_office_ui::{
     OfficeActiveSelection, OfficeBridge, OfficeContentPhase, OfficeDocxViewLayout,
@@ -54,7 +59,8 @@ const INITIAL_XLSX_ROW_WINDOW: u32 = 120;
 const INITIAL_XLSX_COL_WINDOW: u32 = 32;
 
 /// Events emitted from [`OfficeSurface`] up to `CodeWorkbench` for chat
-/// context grounding (`@path#anchor`) and targeted Agent/Bot edit prompts.
+/// context grounding (`@path#anchor`), targeted Agent/Bot edit prompts,
+/// dirty tab indicator synchronization, and Settings-driven autosave lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfficeSurfaceEvent {
     QuoteToChat {
@@ -63,6 +69,14 @@ pub enum OfficeSurfaceEvent {
     AskAgentToEdit {
         workspace_id: Option<WorkspaceId>,
         prompt: String,
+    },
+    DirtyChanged {
+        dirty: bool,
+    },
+    Saved {
+        workspace_id: Option<WorkspaceId>,
+        saved_path: String,
+        still_dirty: bool,
     },
 }
 
@@ -700,11 +714,23 @@ pub struct OfficeSurface {
     git_diff_tab: OfficeGitDiffTab,
 
     selection: Option<OfficeActiveSelection>,
+    reveal_serial: u64,
+    reveal_request: Option<(u64, String)>,
+    h_scroll_serial: u64,
+    h_scroll_request: Option<(u64, f32)>,
+    zoom_wheel_accum: f32,
     selected_proposal_id: Option<OfficeProposalId>,
     external_disk_conflict: bool,
     edit_refusal: Option<OfficeEditRefusal>,
     status_notice: Option<String>,
     busy: bool,
+
+    autosave_mode: EditorAutosaveMode,
+    autosave_delay_ms: u64,
+    autosave_generation: u64,
+    _autosave_task: Option<Task<()>>,
+    save_in_flight: bool,
+    last_emitted_dirty: bool,
 
     docx_pages_stale: bool,
     edit_in_flight: bool,
@@ -861,11 +887,22 @@ impl OfficeSurface {
             metafile_backdrop: OfficeMetafileBackdrop::Checkerboard,
             git_diff_tab: OfficeGitDiffTab::Semantic,
             selection: None,
+            reveal_serial: 0,
+            reveal_request: None,
+            h_scroll_serial: 0,
+            h_scroll_request: None,
+            zoom_wheel_accum: 0.0,
             selected_proposal_id: None,
             external_disk_conflict: false,
             edit_refusal: None,
             status_notice: None,
             busy: false,
+            autosave_mode: EditorAutosaveMode::Manual,
+            autosave_delay_ms: DEFAULT_EDITOR_AUTOSAVE_DELAY_MS,
+            autosave_generation: 0,
+            _autosave_task: None,
+            save_in_flight: false,
+            last_emitted_dirty: false,
             docx_pages_stale: false,
             edit_in_flight: false,
             queued_edit_batches: VecDeque::new(),
@@ -1092,7 +1129,105 @@ impl OfficeSurface {
         }));
     }
 
+    /// Whether the underlying Office session currently holds unsaved modifications.
+    pub fn is_dirty(&self) -> bool {
+        self.document.as_ref().is_some_and(|d| d.dirty)
+    }
+
+    /// Whether this Office session is eligible for an automatic background save
+    /// without prompting for a new file path or overwriting an external conflict.
+    pub fn autosave_ready(&self) -> bool {
+        self.mode == OfficeSurfaceMode::Workbench
+            && !self.save_in_flight
+            && !self.external_disk_conflict
+            && self.document.as_ref().is_some_and(|doc| {
+                doc.dirty
+                    && doc.access_mode.allows_in_place_save()
+                    && !doc.path.as_deref().unwrap_or("").is_empty()
+            })
+    }
+
+    /// Synchronize the user's configured `EditorAutosaveMode` and idle delay
+    /// from `CodeWorkbench` Settings.
+    pub fn set_autosave_config(
+        &mut self,
+        mode: EditorAutosaveMode,
+        delay_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let delay_ms = clamp_editor_autosave_delay_ms(delay_ms);
+        if self.autosave_mode == mode && self.autosave_delay_ms == delay_ms {
+            return;
+        }
+        self.autosave_mode = mode;
+        self.autosave_delay_ms = delay_ms;
+        if mode.idle_delay_ms(delay_ms).is_none() {
+            self.autosave_generation = self.autosave_generation.wrapping_add(1);
+            self._autosave_task = None;
+        } else if self.autosave_ready() {
+            self.schedule_autosave_if_needed(cx);
+        }
+        self.mark_dirty(cx);
+    }
+
+    /// Trigger an immediate save from `CodeWorkbench` (`Cmd/Ctrl+S`, window/tab
+    /// focus-change autosave, or `autosave_before_close`).
+    pub fn save_now(&mut self, quiet_autosave: bool, cx: &mut Context<Self>) -> bool {
+        self.autosave_generation = self.autosave_generation.wrapping_add(1);
+        self._autosave_task = None;
+        if quiet_autosave && !self.autosave_ready() {
+            return false;
+        }
+        if self.save_in_flight || self.active_session_id.is_none() {
+            return false;
+        }
+        self.save_document_internal(None, quiet_autosave, cx);
+        true
+    }
+
+    fn schedule_autosave_if_needed(&mut self, cx: &mut Context<Self>) {
+        let Some(delay_ms) = self.autosave_mode.idle_delay_ms(self.autosave_delay_ms) else {
+            return;
+        };
+        if !self.autosave_ready() {
+            return;
+        }
+        self.autosave_generation = self.autosave_generation.wrapping_add(1);
+        let generation = self.autosave_generation;
+        let timer = cx
+            .background_executor()
+            .timer(Duration::from_millis(delay_ms));
+        self._autosave_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            timer.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.autosave_generation != generation {
+                    return;
+                }
+                this._autosave_task = None;
+                if this.edit_in_flight || !this.queued_edit_batches.is_empty() {
+                    this.schedule_autosave_if_needed(cx);
+                    return;
+                }
+                if this.autosave_ready() {
+                    this.save_document_internal(None, true, cx);
+                }
+            });
+        }));
+    }
+
+    fn bump_reveal_request(&mut self, anchor: String) {
+        self.reveal_serial = self.reveal_serial.wrapping_add(1).max(1);
+        self.reveal_request = Some((self.reveal_serial, anchor));
+    }
+
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
+        let current_dirty = self.is_dirty();
+        if current_dirty != self.last_emitted_dirty {
+            self.last_emitted_dirty = current_dirty;
+            cx.emit(OfficeSurfaceEvent::DirtyChanged {
+                dirty: current_dirty,
+            });
+        }
         self.snapshot_dirty = true;
         cx.notify();
     }
@@ -1647,6 +1782,7 @@ impl OfficeSurface {
             }
             OfficeUiCommand::SelectPageOrSlide(index) => {
                 self.active_page_or_slide = index;
+                self.bump_reveal_request(format!("page:{index}"));
                 self.ensure_page_or_slide_rendered(index, cx);
                 self.mark_dirty(cx);
             }
@@ -1901,6 +2037,7 @@ impl OfficeSurface {
             formula_or_raw: outline_excerpt.clone(),
             editable,
         });
+        self.bump_reveal_request(anchor.to_owned());
         if outline_excerpt.is_none()
             && editable
             && matches!(
@@ -2175,6 +2312,7 @@ impl OfficeSurface {
                     Ok(Ok(next_doc)) => {
                         this.last_local_applied_version = Some(next_doc.doc_version.clone());
                         this.rehydrate_current_session(next_doc, cx);
+                        this.schedule_autosave_if_needed(cx);
                     }
                     Ok(Err(err)) => {
                         this.status_notice = Some(format!("{}: {}", err.code, err.message));
@@ -2599,6 +2737,8 @@ impl OfficeSurface {
                 this.mark_dirty(cx);
                 if !this.queued_edit_batches.is_empty() {
                     this.pump_next_edit_batch(cx);
+                } else {
+                    this.schedule_autosave_if_needed(cx);
                 }
             });
         })
@@ -2777,6 +2917,7 @@ impl OfficeSurface {
                 if let Ok(Ok(next_doc)) = outcome {
                     this.last_local_applied_version = Some(next_doc.doc_version.clone());
                     this.rehydrate_current_session(next_doc, cx);
+                    this.schedule_autosave_if_needed(cx);
                 }
                 this.mark_dirty(cx);
             });
@@ -2860,6 +3001,9 @@ impl OfficeSurface {
         let Some(session_id) = self.active_session_id.clone() else {
             return;
         };
+        if self.save_in_flight {
+            return;
+        }
         if target_path.is_none()
             && self
                 .document
@@ -2877,8 +3021,13 @@ impl OfficeSurface {
             None
         };
 
-        self.busy = true;
-        self.mark_dirty(cx);
+        self.autosave_generation = self.autosave_generation.wrapping_add(1);
+        self._autosave_task = None;
+        self.save_in_flight = true;
+        if !quiet_autosave {
+            self.busy = true;
+            self.mark_dirty(cx);
+        }
         let driver = self.driver.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             driver
@@ -2892,16 +3041,27 @@ impl OfficeSurface {
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
-                this.busy = false;
+                this.save_in_flight = false;
+                if !quiet_autosave {
+                    this.busy = false;
+                }
                 match outcome {
                     Ok(Ok(receipt)) => {
                         this.external_disk_conflict = false;
                         this.remember_fs_revision(receipt.fs_revision.as_deref());
-                        this.last_local_applied_version = Some(receipt.doc_version.clone());
+                        let saved_version = receipt.doc_version.clone();
+                        this.last_local_applied_version = Some(saved_version.clone());
                         if let Some(doc_arc) = this.document.as_ref() {
                             let mut next = (**doc_arc).clone();
-                            next.dirty = false;
-                            next.doc_version = receipt.doc_version;
+                            // Preserve `dirty = true` only if a newer local edit landed while
+                            // the background save was in flight.
+                            let newer_edit_pending = this.edit_in_flight
+                                || !this.queued_edit_batches.is_empty()
+                                || next.doc_version != saved_version;
+                            if !newer_edit_pending {
+                                next.dirty = false;
+                                next.doc_version = saved_version;
+                            }
                             next.fs_revision = receipt.fs_revision;
                             next.path = Some(receipt.saved_path.clone());
                             this.document = Some(PtrEqArc::new(next));
@@ -2912,7 +3072,7 @@ impl OfficeSurface {
                                 "已保存 {path}（{identical}/{total} 个未修改包条目无损保留）",
                                 "已儲存 {path}（{identical}/{total} 個未修改套件項目無損保留）",
                                 &[
-                                    ("path", receipt.saved_path),
+                                    ("path", receipt.saved_path.clone()),
                                     (
                                         "identical",
                                         receipt.verify_report.untouched_identical_parts.to_string(),
@@ -2923,6 +3083,15 @@ impl OfficeSurface {
                                     ),
                                 ],
                             ));
+                        }
+                        let still_dirty = this.is_dirty();
+                        cx.emit(OfficeSurfaceEvent::Saved {
+                            workspace_id: this.workspace_id.clone(),
+                            saved_path: receipt.saved_path,
+                            still_dirty,
+                        });
+                        if still_dirty {
+                            this.schedule_autosave_if_needed(cx);
                         }
                     }
                     Ok(Err(err)) => {
@@ -3121,10 +3290,13 @@ impl OfficeSurface {
             metafile_backdrop: self.metafile_backdrop,
             git_diff_tab: self.git_diff_tab,
             selection: self.selection.clone(),
+            reveal_request: self.reveal_request.clone(),
+            h_scroll_request: self.h_scroll_request,
             selected_proposal_id: self.selected_proposal_id.clone(),
             external_disk_conflict: self.external_disk_conflict,
             edit_refusal: self.edit_refusal.clone(),
             status_notice: self.status_notice.clone(),
+            autosave_enabled: self.autosave_mode.writes_pending_edits(),
             busy: self.busy,
         })
     }
@@ -3204,7 +3376,69 @@ impl Render for OfficeSurface {
             .as_ref()
             .map(|host| host.nsh_view.clone())
             .expect("ensure_nsh_host initializes nsh_view");
-        div().id("office-nsh-host").size_full().child(nsh_view)
+        let surface_weak = cx.weak_entity();
+        let wheel_capture_layer = canvas(
+            |bounds, window, _| bounds.intersect(&window.content_mask().bounds),
+            move |_, clipped_bounds: Bounds<Pixels>, window, _cx| {
+                let entity = surface_weak.clone();
+                window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Capture || !clipped_bounds.contains(&event.position)
+                    {
+                        return;
+                    }
+                    let zoom_mod = event.modifiers.control || event.modifiers.platform;
+                    if zoom_mod {
+                        let pct_delta = match event.delta {
+                            ScrollDelta::Lines(l) => l.y * 8.0,
+                            ScrollDelta::Pixels(p) => f32::from(p.y) * 0.25,
+                            ScrollDelta::Pages(p) => p.y * 25.0,
+                        };
+                        if pct_delta.abs() > f32::EPSILON {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.zoom_wheel_accum += pct_delta;
+                                let step = this.zoom_wheel_accum.trunc() as i32;
+                                if step != 0 {
+                                    this.zoom_wheel_accum -= step as f32;
+                                    let next =
+                                        (this.zoom_percent as i32 + step).clamp(50, 300) as u16;
+                                    if next != this.zoom_percent {
+                                        this.zoom_percent = next;
+                                        this.mark_dirty(cx);
+                                    }
+                                }
+                            });
+                        }
+                        cx.stop_propagation();
+                    } else if event.modifiers.shift
+                        && let ScrollDelta::Pixels(p) = event.delta
+                        && p.y.abs() > p.x.abs()
+                    {
+                        let dx = -f32::from(p.y);
+                        if dx.abs() > f32::EPSILON {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.h_scroll_serial = this.h_scroll_serial.wrapping_add(1).max(1);
+                                this.h_scroll_request = Some((this.h_scroll_serial, dx));
+                                this.mark_dirty(cx);
+                            });
+                        }
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        div()
+            .id("office-nsh-host")
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(nsh_view.cached(StyleRefinement::default().size_full()))
+            .child(wheel_capture_layer)
     }
 }
 

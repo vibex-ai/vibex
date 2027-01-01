@@ -39,43 +39,71 @@ pub fn render_persistent_docx_flow_stage(
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
+    let h_scroll_ref = element_ref();
+    let last_h_scroll_serial = signal(0_u64);
+    let last_revealed_serial = signal(0_u64);
+    {
+        let h_ref = h_scroll_ref;
+        effect(move || {
+            if let Some((serial, dx)) = effective_snap.with(|s| s.h_scroll_request)
+                && serial > last_h_scroll_serial.get_untracked()
+            {
+                last_h_scroll_serial.set(serial);
+                h_ref.scroll_by(Point {
+                    x: Points(dx),
+                    y: Points::ZERO,
+                });
+            }
+        });
+    }
+
     view()
         .w_full()
         .h_full()
         .bg(move || OfficeTheme::from_snapshot(&effective_snap.get()).stage_well_bg)
-        .child(scroll().w_full().h_full().child(dynamic(move || {
-            let snap = effective_snap.get();
-            let Some(doc) = snap.document.as_ref() else {
-                return view().w_full().into_element();
-            };
-            let theme = OfficeTheme::from_snapshot(&snap);
-            if snap
-                .outline
-                .as_ref()
-                .is_none_or(|o| o.docx_blocks.is_empty())
-            {
-                return render_print_pages_inner(
-                    &snap,
-                    doc,
-                    inline_edit_open,
-                    inline_edit_draft,
-                    ai_popover_open,
-                    note_popover_open,
-                    theme,
-                    Arc::clone(&bridge),
-                );
-            }
-            render_adaptive_flow_inner(
-                &snap,
-                doc,
-                inline_edit_open,
-                inline_edit_draft,
-                ai_popover_open,
-                note_popover_open,
-                theme,
-                Arc::clone(&bridge),
-            )
-        })))
+        .child(
+            scroll().w_full().h_full().child(
+                scroll()
+                    .horizontal()
+                    .element_ref(&h_scroll_ref)
+                    .w_full()
+                    .child(dynamic(move || {
+                        let snap = effective_snap.get();
+                        let Some(doc) = snap.document.as_ref() else {
+                            return view().w_full().into_element();
+                        };
+                        let theme = OfficeTheme::from_snapshot(&snap);
+                        if snap
+                            .outline
+                            .as_ref()
+                            .is_none_or(|o| o.docx_blocks.is_empty())
+                        {
+                            return render_print_pages_inner(
+                                &snap,
+                                doc,
+                                inline_edit_open,
+                                inline_edit_draft,
+                                ai_popover_open,
+                                note_popover_open,
+                                last_revealed_serial,
+                                theme,
+                                Arc::clone(&bridge),
+                            );
+                        }
+                        render_adaptive_flow_inner(
+                            &snap,
+                            doc,
+                            inline_edit_open,
+                            inline_edit_draft,
+                            ai_popover_open,
+                            note_popover_open,
+                            last_revealed_serial,
+                            theme,
+                            Arc::clone(&bridge),
+                        )
+                    })),
+            ),
+        )
         .into_element()
 }
 
@@ -87,6 +115,24 @@ pub fn render_persistent_docx_pages_stage(
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
+    let h_scroll_ref = element_ref();
+    let last_h_scroll_serial = signal(0_u64);
+    let last_revealed_serial = signal(0_u64);
+    {
+        let h_ref = h_scroll_ref;
+        effect(move || {
+            if let Some((serial, dx)) = effective_snap.with(|s| s.h_scroll_request)
+                && serial > last_h_scroll_serial.get_untracked()
+            {
+                last_h_scroll_serial.set(serial);
+                h_ref.scroll_by(Point {
+                    x: Points(dx),
+                    y: Points::ZERO,
+                });
+            }
+        });
+    }
+
     let b_header = Arc::clone(&bridge);
     view()
         .w_full()
@@ -139,24 +185,61 @@ pub fn render_persistent_docx_pages_stage(
             }
             view().into_element()
         }))
-        .child(scroll().flex_1().w_full().child(dynamic(move || {
-            let snap = effective_snap.get();
-            let Some(doc) = snap.document.as_ref() else {
-                return view().w_full().into_element();
-            };
-            let theme = OfficeTheme::from_snapshot(&snap);
-            render_print_pages_inner(
-                &snap,
-                doc,
-                inline_edit_open,
-                inline_edit_draft,
-                ai_popover_open,
-                note_popover_open,
-                theme,
-                Arc::clone(&bridge),
-            )
-        })))
+        .child(
+            scroll().flex_1().w_full().child(
+                scroll()
+                    .horizontal()
+                    .element_ref(&h_scroll_ref)
+                    .w_full()
+                    .child(dynamic(move || {
+                        let snap = effective_snap.get();
+                        let Some(doc) = snap.document.as_ref() else {
+                            return view().w_full().into_element();
+                        };
+                        let theme = OfficeTheme::from_snapshot(&snap);
+                        render_print_pages_inner(
+                            &snap,
+                            doc,
+                            inline_edit_open,
+                            inline_edit_draft,
+                            ai_popover_open,
+                            note_popover_open,
+                            last_revealed_serial,
+                            theme,
+                            Arc::clone(&bridge),
+                        )
+                    })),
+            ),
+        )
         .into_element()
+}
+
+fn attach_reveal_if_targeted(
+    wrapper: View,
+    pending_reveal: Option<(u64, &str)>,
+    matches_target: bool,
+    last_revealed_serial: Signal<u64>,
+    alignment: ScrollAlignment,
+) -> View {
+    if !matches_target {
+        return wrapper;
+    }
+    let Some((serial, _)) = pending_reveal else {
+        return wrapper;
+    };
+    let target_ref = element_ref();
+    wrapper
+        .element_ref(&target_ref)
+        .on_layout(move |_: &Bounds<Points>| {
+            if last_revealed_serial.get_untracked() < serial {
+                last_revealed_serial.set(serial);
+                target_ref.reveal(
+                    RevealOptions::default()
+                        .vertical(alignment)
+                        .horizontal(ScrollAlignment::Nearest),
+                );
+            }
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -167,17 +250,23 @@ fn render_adaptive_flow_inner(
     inline_edit_draft: Signal<String>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
+    last_revealed_serial: Signal<u64>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let base = theme.base;
-    let scale = (snap.zoom_percent.clamp(60, 220) as f32) / 100.0;
+    let scale = (snap.zoom_percent.clamp(50, 300) as f32) / 100.0;
     let col_width = if snap.compact_mode {
-        (340.0 * scale).clamp(280.0, 620.0)
+        (340.0 * scale).clamp(240.0, 960.0)
     } else {
-        (680.0 * scale).clamp(440.0, 1020.0)
+        (680.0 * scale).clamp(380.0, 1800.0)
     };
+    let pending_reveal: Option<(u64, &str)> = snap
+        .reveal_request
+        .as_ref()
+        .filter(|(s, _)| *s > last_revealed_serial.get_untracked())
+        .map(|(s, a)| (*s, a.as_str()));
     let left_pad = if snap.navigator_open && !snap.compact_mode {
         NAVIGATOR_WIDTH_PX + 28.0
     } else {
@@ -192,11 +281,7 @@ fn render_adaptive_flow_inner(
     let mode = snap.effective_interaction_mode();
     let can_edit = mode == OfficeInteractionMode::Edit && doc.access_mode.allows_in_place_save();
 
-    let mut doc_col = view()
-        .w_full()
-        .max_w(px(col_width))
-        .flex_col()
-        .gap(px(10.0));
+    let mut doc_col = view().w(px(col_width)).flex_col().gap(px(10.0));
 
     if let OfficeFormatSummary::Docx(summary) = &doc.summary {
         let mut meta_parts = Vec::new();
@@ -275,6 +360,8 @@ fn render_adaptive_flow_inner(
                         inline_edit_draft,
                         ai_popover_open,
                         note_popover_open,
+                        pending_reveal,
+                        last_revealed_serial,
                         theme,
                         Arc::clone(&bridge),
                     ));
@@ -289,6 +376,8 @@ fn render_adaptive_flow_inner(
                         inline_edit_draft,
                         ai_popover_open,
                         note_popover_open,
+                        pending_reveal,
+                        last_revealed_serial,
                         theme,
                         Arc::clone(&bridge),
                     ));
@@ -298,7 +387,7 @@ fn render_adaptive_flow_inner(
     }
 
     view()
-        .w_full()
+        .min_w(relative(1.0))
         .pt(px(34.0))
         .pb(px(FLOATING_BOTTOM_CLEARANCE_PX + 28.0))
         .pl(px(left_pad))
@@ -326,17 +415,20 @@ fn render_flow_paragraph_block(
     inline_edit_draft: Signal<String>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
+    pending_reveal: Option<(u64, &str)>,
+    last_revealed_serial: Signal<u64>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let base = theme.base;
-    let scale = (snap.zoom_percent.clamp(60, 220) as f32) / 100.0;
+    let scale = (snap.zoom_percent.clamp(50, 300) as f32) / 100.0;
 
     let is_selected = snap.selection.as_ref().is_some_and(|s| s.anchor == anchor);
     let has_pending = snap.anchor_has_pending_proposal(anchor);
     let note_num = snap.review_note_number_for_anchor(anchor);
     let is_inline_editing = is_selected && can_edit && inline_edit_open.get();
+    let is_reveal_target = pending_reveal.is_some_and(|(_, target)| target == anchor);
 
     let (font_px, weight, top_space) = match heading_level {
         Some(1) => (21.0 * scale, FontWeight::BOLD, 12.0),
@@ -354,7 +446,13 @@ fn render_flow_paragraph_block(
         ),
     };
 
-    let mut wrapper = view().w_full().pt(px(top_space)).relative();
+    let mut wrapper = attach_reveal_if_targeted(
+        view().w_full().pt(px(top_space)).relative(),
+        pending_reveal,
+        is_reveal_target,
+        last_revealed_serial,
+        ScrollAlignment::Center,
+    );
 
     if is_inline_editing {
         let orig_text = para_text.to_owned();
@@ -589,12 +687,26 @@ fn render_flow_table_block(
     inline_edit_draft: Signal<String>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
+    pending_reveal: Option<(u64, &str)>,
+    last_revealed_serial: Signal<u64>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let base = theme.base;
-    let scale = (snap.zoom_percent.clamp(60, 220) as f32) / 100.0;
+    let scale = (snap.zoom_percent.clamp(50, 300) as f32) / 100.0;
+
+    let is_table_reveal_target = pending_reveal.is_some_and(|(_, target)| {
+        if target == table_anchor {
+            return true;
+        }
+        rows.iter().enumerate().any(|(r_idx, row)| {
+            row.iter().enumerate().any(|(c_idx, cell)| {
+                cell.para_anchor.as_deref() == Some(target)
+                    || target == format!("{table_anchor}:r{r_idx}c{c_idx}")
+            })
+        })
+    });
 
     let selected_cell: Option<(&str, bool, Option<usize>)> =
         snap.selection.as_ref().and_then(|sel| {
@@ -618,7 +730,13 @@ fn render_flow_table_block(
             None
         });
 
-    let mut wrapper = view().w_full().py(px(8.0)).relative();
+    let mut wrapper = attach_reveal_if_targeted(
+        view().w_full().py(px(8.0)).relative(),
+        pending_reveal,
+        is_table_reveal_target,
+        last_revealed_serial,
+        ScrollAlignment::Center,
+    );
 
     let mut table_card = view()
         .w_full()
@@ -1183,6 +1301,7 @@ fn render_print_pages_inner(
     inline_edit_draft: Signal<String>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
+    last_revealed_serial: Signal<u64>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -1191,10 +1310,15 @@ fn render_print_pages_inner(
     let scale = (snap.zoom_percent.clamp(50, 300) as f32) / 100.0;
     let can_edit = snap.effective_interaction_mode() == OfficeInteractionMode::Edit
         && doc.access_mode.allows_in_place_save();
+    let pending_reveal: Option<(u64, &str)> = snap
+        .reveal_request
+        .as_ref()
+        .filter(|(s, _)| *s > last_revealed_serial.get_untracked())
+        .map(|(s, a)| (*s, a.as_str()));
 
     if snap.rendered_pages.is_empty() {
         return view()
-            .w_full()
+            .min_w(relative(1.0))
             .p(px(24.0))
             .child(empty_state(
                 icons::file_text(),
@@ -1211,7 +1335,7 @@ fn render_print_pages_inner(
     }
 
     let mut pages_stack = view()
-        .w_full()
+        .min_w(relative(1.0))
         .pt(px(24.0))
         .pb(px(FLOATING_BOTTOM_CLEARANCE_PX + 20.0))
         .px(px(20.0))
@@ -1312,11 +1436,20 @@ fn render_print_pages_inner(
         }
     }
 
+    let any_hitbox_matches_reveal = pending_reveal.is_some_and(|(_, target)| {
+        snap.rendered_pages
+            .iter()
+            .any(|p| p.interactive_boxes.iter().any(|b| b.anchor == target))
+    });
+
     for page in snap.rendered_pages.iter() {
         pages_stack = pages_stack.child(render_docx_page_card(
             snap,
             page,
             scale,
+            pending_reveal,
+            any_hitbox_matches_reveal,
+            last_revealed_serial,
             theme,
             Arc::clone(&bridge),
         ));
@@ -1325,10 +1458,14 @@ fn render_print_pages_inner(
     pages_stack.into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_docx_page_card(
     snap: &OfficeUiSnapshot,
     page: &OfficeRenderedPageEntry,
     scale: f32,
+    pending_reveal: Option<(u64, &str)>,
+    any_hitbox_matches_reveal: bool,
+    last_revealed_serial: Signal<u64>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -1368,6 +1505,8 @@ fn render_docx_page_card(
             hit,
             px_to_display_x,
             px_to_display_y,
+            pending_reveal,
+            last_revealed_serial,
             theme,
             Arc::clone(&bridge),
         ));
@@ -1376,28 +1515,43 @@ fn render_docx_page_card(
     let page_num = page.index + 1;
     let b_focus = bridge;
     let idx = page.index;
-    view()
-        .flex_col()
-        .items_center()
-        .gap(px(6.0))
-        .on_press(move |_: &PressEvent| {
-            b_focus.send(OfficeUiCommand::SelectPageOrSlide(idx));
-        })
-        .child(card)
-        .child(
-            text(format!("{page_num}"))
-                .text_size(px(11.0))
-                .tabular_nums()
-                .text_color(base.fg_muted),
-        )
-        .into_element()
+    let is_page_reveal = pending_reveal.is_some_and(|(_, target)| {
+        target == format!("page:{idx}")
+            || (!any_hitbox_matches_reveal
+                && !target.starts_with("page:")
+                && idx == snap.active_page_or_slide)
+    });
+    attach_reveal_if_targeted(
+        view()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .on_press(move |_: &PressEvent| {
+                b_focus.send(OfficeUiCommand::SelectPageOrSlide(idx));
+            })
+            .child(card)
+            .child(
+                text(format!("{page_num}"))
+                    .text_size(px(11.0))
+                    .tabular_nums()
+                    .text_color(base.fg_muted),
+            ),
+        pending_reveal,
+        is_page_reveal,
+        last_revealed_serial,
+        ScrollAlignment::Start,
+    )
+    .into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_hit_box_overlay(
     snap: &OfficeUiSnapshot,
     hit: &OfficeHitBox,
     scale_x: f32,
     scale_y: f32,
+    pending_reveal: Option<(u64, &str)>,
+    last_revealed_serial: Signal<u64>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -1479,6 +1633,24 @@ pub(crate) fn render_hit_box_overlay(
                     base.canvas_bg,
                 )),
         );
+    }
+
+    let is_hit_reveal = pending_reveal.is_some_and(|(_, target)| target == hit.anchor);
+    if is_hit_reveal && let Some((serial, _)) = pending_reveal {
+        let hit_ref = element_ref();
+        return btn
+            .element_ref(&hit_ref)
+            .on_layout(move |_: &Bounds<Points>| {
+                if last_revealed_serial.get_untracked() < serial {
+                    last_revealed_serial.set(serial);
+                    hit_ref.reveal(
+                        RevealOptions::default()
+                            .vertical(ScrollAlignment::Center)
+                            .horizontal(ScrollAlignment::Nearest),
+                    );
+                }
+            })
+            .into_element();
     }
 
     btn.into_element()

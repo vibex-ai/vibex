@@ -333,6 +333,11 @@ pub fn typed_chip(
             .size(px(18.0))
             .flex_shrink_0()
             .into_element()
+    } else if file_icon_kind.is_some_and(super::inline_token::FileIconKind::is_polychrome) {
+        image(icon_src)
+            .size(px(13.0))
+            .flex_shrink_0()
+            .into_element()
     } else {
         svg(icon_src)
             .size(px(13.0))

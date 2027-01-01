@@ -49,7 +49,7 @@ use vibex_ui::{
     },
 };
 
-use crate::assets::{agent_brand_icon, file_icon};
+use crate::assets::agent_brand_icon;
 use crate::file_hover_preview::{
     FILE_HOVER_CLOSE_DELAY, FILE_HOVER_OPEN_DELAY, FileHoverTarget, resolve_file_hover_anchor,
 };
@@ -544,7 +544,7 @@ pub(super) fn inline_token_icon(
             .into_any_element(),
         InlineTokenKind::File => {
             if let Some(file_kind) = file_icon_kind {
-                file_icon(file_kind, cx).size(size).into_any_element()
+                crate::assets::file_icon_element(file_kind, size, false, cx)
             } else {
                 Icon::default()
                     .path("icons/vibex/file-text.svg")

@@ -1227,6 +1227,8 @@ impl VibexWorkbench {
                 crate::office_surface::OfficeSurfaceEvent::AskAgentToEdit { prompt, .. } => {
                     this.append_text_to_active_bot_composer(prompt, cx);
                 }
+                crate::office_surface::OfficeSurfaceEvent::DirtyChanged { .. }
+                | crate::office_surface::OfficeSurfaceEvent::Saved { .. } => {}
             });
             self.bot_shell.stage_manager.docked_office_sub = Some(sub);
             self.bot_shell.stage_manager.docked_office =

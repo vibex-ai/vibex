@@ -274,7 +274,7 @@ pub(super) fn header(
                         .flex_none()
                         .opacity(0.75)
                         .group_hover(HOVER_GROUP, |style| style.opacity(1.0))
-                        .child(crate::assets::file_icon(kind, cx).size_3p5()),
+                        .child(crate::assets::file_icon_element(kind, px(14.0), false, cx)),
                 )
         })
         .child(div().min_w_0().truncate().child(target));

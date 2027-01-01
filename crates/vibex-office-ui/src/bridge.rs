@@ -305,10 +305,13 @@ pub struct OfficeUiSnapshot {
     pub git_diff_tab: OfficeGitDiffTab,
 
     pub selection: Option<OfficeActiveSelection>,
+    pub reveal_request: Option<(u64, String)>,
+    pub h_scroll_request: Option<(u64, f32)>,
     pub selected_proposal_id: Option<OfficeProposalId>,
     pub external_disk_conflict: bool,
     pub edit_refusal: Option<OfficeEditRefusal>,
     pub status_notice: Option<String>,
+    pub autosave_enabled: bool,
     pub busy: bool,
 }
 
@@ -354,10 +357,13 @@ impl Default for OfficeUiSnapshot {
             metafile_backdrop: OfficeMetafileBackdrop::Checkerboard,
             git_diff_tab: OfficeGitDiffTab::Semantic,
             selection: None,
+            reveal_request: None,
+            h_scroll_request: None,
             selected_proposal_id: None,
             external_disk_conflict: false,
             edit_refusal: None,
             status_notice: None,
+            autosave_enabled: false,
             busy: false,
         }
     }

@@ -33,7 +33,7 @@ use vibex_ui::file_preview::{
     slice_preview_text,
 };
 
-use crate::assets::file_icon;
+use crate::assets::file_icon_element;
 use crate::locale::{self, ResolvedLocale};
 
 /// Pointer dwell before opening a file hover preview popover.
@@ -601,7 +601,7 @@ pub fn render_file_hover_preview_card(
                 .flex_1()
                 .items_center()
                 .gap_2()
-                .child(file_icon(file_kind, cx).size(px(15.0)))
+                .child(file_icon_element(file_kind, px(15.0), false, cx))
                 .child(
                     div()
                         .flex_none()
@@ -1037,7 +1037,7 @@ fn render_folder_body(
                 .on_click(move |_, window, cx| {
                     on_open(entry_path.clone(), None, window, cx);
                 })
-                .child(file_icon(kind, cx).size(px(14.0)))
+                .child(file_icon_element(kind, px(14.0), false, cx))
                 .child(
                     div()
                         .min_w_0()

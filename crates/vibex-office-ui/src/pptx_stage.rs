@@ -39,29 +39,54 @@ pub fn render_persistent_pptx_single_stage(
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
+    let h_scroll_ref = element_ref();
+    let last_h_scroll_serial = signal(0_u64);
+    {
+        let h_ref = h_scroll_ref;
+        effect(move || {
+            if let Some((serial, dx)) = effective_snap.with(|s| s.h_scroll_request)
+                && serial > last_h_scroll_serial.get_untracked()
+            {
+                last_h_scroll_serial.set(serial);
+                h_ref.scroll_by(Point {
+                    x: Points(dx),
+                    y: Points::ZERO,
+                });
+            }
+        });
+    }
+
     view()
         .w_full()
         .h_full()
         .bg(move || OfficeTheme::from_snapshot(&effective_snap.get()).stage_well_bg)
-        .child(scroll().w_full().h_full().child(dynamic(move || {
-            let snap = effective_snap.get();
-            let Some(doc) = snap.document.as_ref() else {
-                return view().w_full().into_element();
-            };
-            let theme = OfficeTheme::from_snapshot(&snap);
-            render_single_slide_inner(
-                &snap,
-                doc,
-                inline_edit_open,
-                inline_edit_draft,
-                notes_editing,
-                notes_draft,
-                ai_popover_open,
-                note_popover_open,
-                theme,
-                Arc::clone(&bridge),
-            )
-        })))
+        .child(
+            scroll().w_full().h_full().child(
+                scroll()
+                    .horizontal()
+                    .element_ref(&h_scroll_ref)
+                    .w_full()
+                    .child(dynamic(move || {
+                        let snap = effective_snap.get();
+                        let Some(doc) = snap.document.as_ref() else {
+                            return view().w_full().into_element();
+                        };
+                        let theme = OfficeTheme::from_snapshot(&snap);
+                        render_single_slide_inner(
+                            &snap,
+                            doc,
+                            inline_edit_open,
+                            inline_edit_draft,
+                            notes_editing,
+                            notes_draft,
+                            ai_popover_open,
+                            note_popover_open,
+                            theme,
+                            Arc::clone(&bridge),
+                        )
+                    })),
+            ),
+        )
         .into_element()
 }
 
@@ -69,6 +94,7 @@ pub fn render_persistent_pptx_wall_stage(
     effective_snap: Memo<Arc<OfficeUiSnapshot>>,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
+    let last_revealed_serial = signal(0_u64);
     view()
         .w_full()
         .h_full()
@@ -79,7 +105,7 @@ pub fn render_persistent_pptx_wall_stage(
                 return view().w_full().into_element();
             };
             let theme = OfficeTheme::from_snapshot(&snap);
-            render_slide_wall_inner(&snap, doc, theme, Arc::clone(&bridge))
+            render_slide_wall_inner(&snap, doc, last_revealed_serial, theme, Arc::clone(&bridge))
         })))
         .into_element()
 }
@@ -258,7 +284,7 @@ fn render_single_slide_inner(
 
     // Constant 42 px top headroom so selecting/deselecting shapes causes 0 px jump!
     let mut stage_stack = view()
-        .w_full()
+        .min_w(relative(1.0))
         .pt(px(42.0))
         .pb(px(FLOATING_BOTTOM_CLEARANCE_PX + 20.0))
         .pl(px(left_pad))
@@ -1119,6 +1145,7 @@ fn render_floating_speaker_notes_card(
 fn render_slide_wall_inner(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
+    last_revealed_serial: Signal<u64>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -1126,6 +1153,11 @@ fn render_slide_wall_inner(
     let base = theme.base;
     let can_edit = snap.effective_interaction_mode() == OfficeInteractionMode::Edit
         && doc.access_mode.allows_in_place_save();
+    let pending_reveal: Option<(u64, &str)> = snap
+        .reveal_request
+        .as_ref()
+        .filter(|(s, _)| *s > last_revealed_serial.get_untracked())
+        .map(|(s, a)| (*s, a.as_str()));
 
     let left_pad = if snap.navigator_open && !snap.compact_mode {
         NAVIGATOR_WIDTH_PX + 28.0
@@ -1167,7 +1199,7 @@ fn render_slide_wall_inner(
                     )
                 });
             let b_open = Arc::clone(&bridge);
-            grid = grid.child(render_wall_card(
+            let card_el = render_wall_card(
                 idx + 1,
                 title,
                 thumb,
@@ -1181,7 +1213,30 @@ fn render_slide_wall_inner(
                         OfficePptxViewLayout::SingleSlide,
                     ));
                 },
-            ));
+            );
+            let matches_reveal = pending_reveal.is_some_and(|(_, target)| {
+                target == format!("page:{idx}") || target.starts_with(&anchor)
+            });
+            if matches_reveal && let Some((serial, _)) = pending_reveal {
+                let card_ref = element_ref();
+                grid = grid.child(
+                    view()
+                        .element_ref(&card_ref)
+                        .on_layout(move |_: &Bounds<Points>| {
+                            if last_revealed_serial.get_untracked() < serial {
+                                last_revealed_serial.set(serial);
+                                card_ref.reveal(
+                                    RevealOptions::default()
+                                        .vertical(ScrollAlignment::Center)
+                                        .horizontal(ScrollAlignment::Nearest),
+                                );
+                            }
+                        })
+                        .child(card_el),
+                );
+            } else {
+                grid = grid.child(card_el);
+            }
         }
 
         if can_edit {

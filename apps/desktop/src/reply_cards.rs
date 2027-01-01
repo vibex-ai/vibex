@@ -45,7 +45,6 @@ use vibex_ui::reply_cards::{
 };
 use vibex_ui::ui_surface::{compute_table_column_weights, display_text_width};
 
-use crate::assets::file_icon;
 use crate::locale::{self, ResolvedLocale};
 use crate::markdown::{
     MarkdownLinkKind, inline_code_highlight_enabled, inline_code_tint_colors, markdown_link_kind,
@@ -3686,7 +3685,7 @@ fn render_files_card(
                         h_flex()
                             .items_center()
                             .gap_1p5()
-                            .child(file_icon(kind, cx).size(px(14.0)))
+                            .child(crate::assets::file_icon_element(kind, px(14.0), false, cx))
                             .child(
                                 div()
                                     .min_w_0()

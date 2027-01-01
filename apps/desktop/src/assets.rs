@@ -977,6 +977,9 @@ static FILE_INTEGRATION_ASSETS: &[(&str, &[u8])] = &[
     bundled_icon_asset!("file-symlink.svg"),
     bundled_icon_asset!("file-spreadsheet.svg"),
     bundled_icon_asset!("file-text.svg"),
+    bundled_icon_asset!("file-type-excel.svg"),
+    bundled_icon_asset!("file-type-powerpoint.svg"),
+    bundled_icon_asset!("file-type-word.svg"),
     bundled_icon_asset!("file-type.svg"),
     bundled_icon_asset!("file-video-camera.svg"),
     bundled_icon_asset!("rectangle-outline.svg"),
@@ -2829,14 +2832,16 @@ pub(crate) fn file_icon(kind: FileIconKind, cx: &App) -> Icon {
             "right-rail-file-icon-code"
         }
         FileIconKind::Config => "right-rail-file-icon-config",
-        FileIconKind::Database | FileIconKind::Spreadsheet => "right-rail-file-icon-data",
+        FileIconKind::Database | FileIconKind::Spreadsheet | FileIconKind::Excel => {
+            "right-rail-file-icon-data"
+        }
         FileIconKind::Directory => "right-rail-file-icon-directory",
         FileIconKind::Font => "right-rail-file-icon-font",
         FileIconKind::Image | FileIconKind::Svg => "right-rail-file-icon-image",
         FileIconKind::Json => "right-rail-file-icon-json",
         FileIconKind::Lock => "right-rail-file-icon-lock",
-        FileIconKind::Markdown => "right-rail-file-icon-markdown",
-        FileIconKind::Markup => "right-rail-file-icon-markup",
+        FileIconKind::Markdown | FileIconKind::Word => "right-rail-file-icon-markdown",
+        FileIconKind::Markup | FileIconKind::PowerPoint => "right-rail-file-icon-markup",
         FileIconKind::JavaScript | FileIconKind::Script => "right-rail-file-icon-script",
         FileIconKind::Secret => "right-rail-file-icon-secret",
         FileIconKind::Style => "right-rail-file-icon-style",
@@ -2864,7 +2869,9 @@ pub(crate) fn file_icon(kind: FileIconKind, cx: &App) -> Icon {
         }
         FileIconKind::Archive => Icon::default().path("icons/vibex/file-archive.svg"),
         FileIconKind::Database => Icon::default().path("icons/vibex/database.svg"),
-        FileIconKind::Spreadsheet => Icon::default().path("icons/vibex/file-spreadsheet.svg"),
+        FileIconKind::Spreadsheet | FileIconKind::Excel => {
+            Icon::default().path("icons/vibex/file-spreadsheet.svg")
+        }
         FileIconKind::Style => Icon::default().path("icons/vibex/hash.svg"),
         FileIconKind::Audio => Icon::default().path("icons/vibex/audio-lines.svg"),
         FileIconKind::Video => Icon::default().path("icons/vibex/file-video-camera.svg"),
@@ -2874,12 +2881,52 @@ pub(crate) fn file_icon(kind: FileIconKind, cx: &App) -> Icon {
         FileIconKind::Secret => Icon::default().path("icons/vibex/file-key.svg"),
         FileIconKind::Font => Icon::default().path("icons/vibex/file-type.svg"),
         FileIconKind::Pdf
+        | FileIconKind::Word
+        | FileIconKind::PowerPoint
         | FileIconKind::Office
         | FileIconKind::Text
         | FileIconKind::File
         | FileIconKind::Other => Icon::default().path("icons/vibex/file-text.svg"),
     };
     icon.text_color(crate::theme::semantic_color(token, cx.theme().is_dark()))
+}
+
+pub(crate) fn polychrome_file_icon_path(kind: FileIconKind) -> Option<&'static str> {
+    match kind {
+        FileIconKind::Word => Some("icons/vibex/file-type-word.svg"),
+        FileIconKind::Excel => Some("icons/vibex/file-type-excel.svg"),
+        FileIconKind::PowerPoint => Some("icons/vibex/file-type-powerpoint.svg"),
+        _ => None,
+    }
+}
+
+/// Renders a [`FileIconKind`] at `size`, preserving authored polychrome SVG
+/// artwork (`vscode-icons:file-type-{word,excel,powerpoint}`) while tinting
+/// monochrome glyphs with semantic file-type theme tokens.
+pub(crate) fn file_icon_element(
+    kind: FileIconKind,
+    size: Pixels,
+    ignored: bool,
+    cx: &App,
+) -> AnyElement {
+    use gpui::{ParentElement as _, prelude::FluentBuilder as _};
+
+    if let Some(asset_path) = polychrome_file_icon_path(kind) {
+        let el = exact_size_polychrome_svg(asset_path, size, 32);
+        if ignored {
+            return gpui::div()
+                .size(size)
+                .flex_none()
+                .opacity(0.35)
+                .child(el)
+                .into_any_element();
+        }
+        return el;
+    }
+    file_icon(kind, cx)
+        .size(size)
+        .when(ignored, |icon| icon.opacity(0.35))
+        .into_any_element()
 }
 
 impl AssetSource for VibexAssets {

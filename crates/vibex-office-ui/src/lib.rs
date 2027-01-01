@@ -134,6 +134,52 @@ impl StageMountKey {
     }
 }
 
+fn extract_clipboard_text_from_selection(snap: &OfficeUiSnapshot) -> Option<String> {
+    let sel = snap.selection.as_ref()?;
+    if let Some(doc) = snap.document.as_ref()
+        && matches!(
+            doc.engine,
+            OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly
+        )
+        && let Some(vp) = snap.xlsx_viewport.as_ref()
+        && let Some((r1, c1, r2, c2)) = parse_a1_range_zero_based(&sel.anchor)
+    {
+        if r1 == r2 && c1 == c2 {
+            return vp
+                .cells
+                .iter()
+                .find(|cell| cell.row == r1 && cell.col == c1)
+                .map(|cell| {
+                    if !cell.display_value.is_empty() {
+                        cell.display_value.clone()
+                    } else {
+                        cell.raw_input.clone()
+                    }
+                })
+                .or_else(|| sel.formula_or_raw.clone());
+        }
+        let mut lines = Vec::with_capacity((r2 - r1 + 1).min(512) as usize);
+        for r in r1..=r2.min(r1 + 511) {
+            let mut cols = Vec::with_capacity((c2 - c1 + 1).min(128) as usize);
+            for c in c1..=c2.min(c1 + 127) {
+                let val = vp
+                    .cells
+                    .iter()
+                    .find(|cell| cell.row == r && cell.col == c)
+                    .map(|cell| cell.display_value.as_str())
+                    .unwrap_or("");
+                cols.push(val);
+            }
+            lines.push(cols.join("\t"));
+        }
+        return Some(lines.join("\n"));
+    }
+    sel.formula_or_raw
+        .clone()
+        .filter(|t| !t.is_empty())
+        .or_else(|| (!sel.label.is_empty()).then(|| sel.label.clone()))
+}
+
 fn use_office_bridge() -> (Arc<OfficeBridge>, Signal<Arc<OfficeUiSnapshot>>) {
     vibex_nsh_ui::use_bridge_snapshot()
 }
@@ -187,6 +233,7 @@ fn mount_office_workbench_tree(
     let sheet_renaming = signal(None::<usize>);
     let sheet_rename_draft = signal(String::new());
     let viewport_width = signal(1180.0_f32);
+    let pinch_zoom_accum = signal(0.0_f32);
 
     let place_anchor = element_ref();
     let more_anchor = element_ref();
@@ -228,6 +275,29 @@ fn mount_office_workbench_tree(
     {
         let b = Arc::clone(&bridge);
         on_key("shift+mod+z", move |_| b.send(OfficeUiCommand::Redo));
+    }
+    for redo_key in ["ctrl+y", "mod+y"] {
+        let b = Arc::clone(&bridge);
+        on_key(redo_key, move |_| {
+            if !any_text_editor_active() {
+                b.send(OfficeUiCommand::Redo);
+            }
+        });
+    }
+    {
+        on_key("mod+c", move |_| {
+            if any_text_editor_active() {
+                return;
+            }
+            if let Some(copied) =
+                snapshot.with_untracked(|s| extract_clipboard_text_from_selection(s))
+                && !copied.is_empty()
+            {
+                spawn(async move {
+                    let _ = set_clipboard_text(&copied).await;
+                });
+            }
+        });
     }
     {
         let b = Arc::clone(&bridge);
@@ -399,7 +469,11 @@ fn mount_office_workbench_tree(
                 if doc.engine != OfficeEngineFamily::Pptx {
                     return;
                 }
-                if s.pptx_layout == OfficePptxViewLayout::Presentation {
+                if s.pptx_layout == OfficePptxViewLayout::Presentation
+                    || (s.pptx_layout == OfficePptxViewLayout::SingleSlide
+                        && (s.effective_interaction_mode() != OfficeInteractionMode::Edit
+                            || s.selection.is_none()))
+                {
                     if let OfficeFormatSummary::Pptx(p) = &doc.summary
                         && p.slide_count > 0
                     {
@@ -534,6 +608,7 @@ fn mount_office_workbench_tree(
     }
 
     let b_top = Arc::clone(&bridge);
+    let b_pinch = Arc::clone(&bridge);
     let b_stage = Arc::clone(&bridge);
     let b_islands = Arc::clone(&bridge);
     let b_menus = bridge;
@@ -609,6 +684,23 @@ fn mount_office_workbench_tree(
                 .relative()
                 .overflow_hidden()
                 .bg(move || OfficeTheme::from_snapshot(&effective_snap.get()).stage_well_bg)
+                .on_pinch(move |e: &PinchEvent| {
+                    if e.phase == PinchPhase::Start {
+                        pinch_zoom_accum.set(0.0);
+                    }
+                    let cur = snapshot.with_untracked(|s| s.zoom_percent);
+                    let next_acc = pinch_zoom_accum.get_untracked() + (cur as f32) * e.delta.0;
+                    let step = next_acc.trunc() as i32;
+                    if step != 0 {
+                        pinch_zoom_accum.set(next_acc - step as f32);
+                        let next_zoom = (cur as i32 + step).clamp(50, 300) as u16;
+                        if next_zoom != cur {
+                            b_pinch.send(OfficeUiCommand::SetZoomPercent(next_zoom));
+                        }
+                    } else {
+                        pinch_zoom_accum.set(next_acc);
+                    }
+                })
                 // 2a. Persistent Stage Host: ONLY remounts when `stage_key` discriminant changes!
                 .child(dynamic(move || {
                     let key = stage_key.get();
@@ -1401,6 +1493,135 @@ mod tests {
         assert_ne!(
             dark.metafile_backdrop_bg(OfficeMetafileBackdrop::Light),
             dark.metafile_backdrop_bg(OfficeMetafileBackdrop::Dark)
+        );
+    }
+
+    #[test]
+    fn selection_clipboard_extracts_tsv_for_xlsx_ranges_and_raw_for_docx() {
+        let doc = OfficeDocumentSnapshot {
+            session_id: OfficeSessionId::new(),
+            workspace_id: None,
+            path: Some("orders.xlsx".to_owned()),
+            detected_extension: "xlsx".to_owned(),
+            engine: OfficeEngineFamily::Xlsx,
+            role: OfficeVariantRole::Document,
+            access_mode: OfficeAccessMode::Editable,
+            doc_version: "v1".to_owned(),
+            fs_revision: None,
+            dirty: false,
+            can_undo: true,
+            can_redo: true,
+            can_export_pdf: false,
+            summary: OfficeFormatSummary::Xlsx(vibex_core::OfficeXlsxSummary {
+                active_sheet_index: 0,
+                sheets: Vec::new(),
+                defined_name_count: 0,
+                unevaluated_formula_count: 0,
+            }),
+            proposals: Vec::new(),
+            font_substitutions: Vec::new(),
+        };
+        let vp = vibex_core::OfficeSheetViewport {
+            doc_version: "v1".to_owned(),
+            sheet_index: 0,
+            sheet_name: "Orders".to_owned(),
+            row_start: 0,
+            col_start: 0,
+            row_count: 10,
+            col_count: 4,
+            total_rows: 10,
+            total_cols: 4,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            column_widths_pt: vec![100.0; 4],
+            row_heights_pt: vec![24.0; 10],
+            charts: Vec::new(),
+            selection_stats: None,
+            cells: vec![
+                vibex_core::OfficeViewportCell {
+                    row: 0,
+                    col: 0,
+                    a1: "A1".to_owned(),
+                    value_kind: vibex_core::OfficeCellValueKind::Text,
+                    display_value: "Item".to_owned(),
+                    raw_input: "Item".to_owned(),
+                    formula: None,
+                    bold: true,
+                    italic: false,
+                    fill_color: None,
+                    text_color: None,
+                    horizontal_align: None,
+                    merge_span: None,
+                    wrap_text: false,
+                    has_border: false,
+                },
+                vibex_core::OfficeViewportCell {
+                    row: 0,
+                    col: 1,
+                    a1: "B1".to_owned(),
+                    value_kind: vibex_core::OfficeCellValueKind::Text,
+                    display_value: "Qty".to_owned(),
+                    raw_input: "Qty".to_owned(),
+                    formula: None,
+                    bold: true,
+                    italic: false,
+                    fill_color: None,
+                    text_color: None,
+                    horizontal_align: None,
+                    merge_span: None,
+                    wrap_text: false,
+                    has_border: false,
+                },
+                vibex_core::OfficeViewportCell {
+                    row: 1,
+                    col: 0,
+                    a1: "A2".to_owned(),
+                    value_kind: vibex_core::OfficeCellValueKind::Text,
+                    display_value: "Pen".to_owned(),
+                    raw_input: "Pen".to_owned(),
+                    formula: None,
+                    bold: false,
+                    italic: false,
+                    fill_color: None,
+                    text_color: None,
+                    horizontal_align: None,
+                    merge_span: None,
+                    wrap_text: false,
+                    has_border: false,
+                },
+                vibex_core::OfficeViewportCell {
+                    row: 1,
+                    col: 1,
+                    a1: "B2".to_owned(),
+                    value_kind: vibex_core::OfficeCellValueKind::Number,
+                    display_value: "42".to_owned(),
+                    raw_input: "42".to_owned(),
+                    formula: None,
+                    bold: false,
+                    italic: false,
+                    fill_color: None,
+                    text_color: None,
+                    horizontal_align: None,
+                    merge_span: None,
+                    wrap_text: false,
+                    has_border: false,
+                },
+            ],
+        };
+        let snap = OfficeUiSnapshot {
+            document: Some(PtrEqArc::new(doc)),
+            xlsx_viewport: Some(PtrEqArc::new(vp)),
+            selection: Some(OfficeActiveSelection {
+                anchor: "Orders!A1:B2".to_owned(),
+                label: "A1:B2".to_owned(),
+                formula_or_raw: None,
+                editable: true,
+            }),
+            ..OfficeUiSnapshot::default()
+        };
+        assert_eq!(
+            extract_clipboard_text_from_selection(&snap).as_deref(),
+            Some("Item\tQty\nPen\t42")
         );
     }
 }

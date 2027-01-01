@@ -57,10 +57,17 @@ pub enum FileGlyph {
     Style,
     Image,
     Data,
+    Excel,
+    Word,
+    PowerPoint,
     Archive,
 }
 
 impl FileGlyph {
+    fn is_polychrome(self) -> bool {
+        matches!(self, Self::Excel | Self::Word | Self::PowerPoint)
+    }
+
     fn icon(self) -> ImageSrc {
         match self {
             Self::Text => icon!("file-text"),
@@ -71,6 +78,9 @@ impl FileGlyph {
             Self::Style => icon!("hash"),
             Self::Image => icon!("image"),
             Self::Data => icon!("braces"),
+            Self::Excel => crate::ui::inline_token::FileIconKind::Excel.icon(),
+            Self::Word => crate::ui::inline_token::FileIconKind::Word.icon(),
+            Self::PowerPoint => crate::ui::inline_token::FileIconKind::PowerPoint.icon(),
             Self::Archive => icon!("package"),
         }
     }
@@ -621,13 +631,20 @@ fn file_row(
                     },
                 )),
         )
-        .child(
+        .child(if !directory && row.icon.is_polychrome() {
+            image(icon)
+                .size(px(theme::ICON_SM))
+                .flex_shrink_0()
+                .opacity(if ignored { 0.35 } else { 1.0 })
+                .into_element()
+        } else {
             svg(icon)
                 .size(px(theme::ICON_SM))
                 .flex_shrink_0()
                 .text_color(color)
-                .opacity(if ignored { 0.35 } else { 1.0 }),
-        )
+                .opacity(if ignored { 0.35 } else { 1.0 })
+                .into_element()
+        })
         .child(
             text(row.name)
                 .flex_1()
