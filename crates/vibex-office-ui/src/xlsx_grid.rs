@@ -9,20 +9,24 @@
 //! keyboard navigation (`Enter` commits & steps down, `Tab` commits & steps
 //! right, `F2`/double-click edits, `Delete`/`Backspace` clears range).
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nsh_base::{
     button,
     data_table::{
-        ColumnFixed, DataTable, DataTableAlign, DataTableApi, DataTableCell, DataTableCellPosition,
-        DataTableCellRange, DataTableColumn, DataTableRange, DataTableRows, DataTableSelection,
-        DataTableStyles, DataTableTarget, data_table,
+        ColumnFixed, DataTable, DataTableAlign, DataTableApi, DataTableCell, DataTableCellClass,
+        DataTableCellPosition, DataTableCellRange, DataTableColumn, DataTableEvent, DataTableRange,
+        DataTableRows, DataTableSelection, DataTableStyles, DataTableTarget, data_table,
     },
     input,
     text_view::PartStyle,
 };
 use nsh_core::{
+    Cursor,
     element::{Style, StyleRefinement},
     prelude::*,
 };
@@ -37,18 +41,30 @@ use crate::{
         parse_a1_cell_zero_based, parse_a1_range_zero_based,
     },
     docx_stage::{flow_review_badge, mini_bar_btn},
-    theme::{FLOATING_BOTTOM_CLEARANCE_PX, FORMULA_BAR_HEIGHT_PX, OfficeTheme},
+    theme::{
+        FLOATING_BOTTOM_CLEARANCE_PX, FORMULA_BAR_HEIGHT_PX, NAVIGATOR_WIDTH_PX, OfficeTheme,
+        REVIEW_DRAWER_WIDTH_PX,
+    },
 };
+
+const HEADER_HEIGHT_PX: f32 = 26.0;
+const HANDLE_HALF_HIT_PX: f32 = 5.0;
+const MIN_COL_WIDTH_PX: f32 = 32.0;
+const MAX_COL_WIDTH_PX: f32 = 1200.0;
+const FIT_COL_PADDING_PX: f32 = 20.0;
+const LIVE_RESIZE_FRAME_MS: u64 = 16;
+const DOUBLE_TAP_MS: u64 = 400;
+const RESIZE_MOVE_SLOP_PX: f32 = 3.0;
 
 fn part_style(build: impl FnOnce(StyleRefinement) -> StyleRefinement) -> PartStyle {
     PartStyle(Style::from(build(StyleRefinement::default())))
 }
 
 #[derive(Clone)]
-struct CellVisualStyle {
+struct CellBadgeStyle {
+    is_numeric: bool,
     bold: bool,
     italic: bool,
-    is_numeric: bool,
     fill_color: Option<Hsla>,
     text_color: Option<Hsla>,
     has_pending: bool,
@@ -67,14 +83,18 @@ struct PreparedViewportGrid {
     col_count: u32,
     total_rows: u32,
     total_cols: u32,
+    frozen_cols: u32,
+    zoom_scale: f32,
     row_h: f32,
     font_pt: f32,
     editable_doc: bool,
     can_edit: bool,
     columns: Vec<DataTableColumn>,
+    badge_cols: Vec<bool>,
+    cell_classes: Vec<DataTableCellClass>,
     rows: DataTableRows,
     cell_meta: Arc<CellMetaMap>,
-    style_map: Arc<HashMap<(u32, u32), CellVisualStyle>>,
+    badge_map: Arc<HashMap<(u32, u32), CellBadgeStyle>>,
 }
 
 impl PartialEq for PreparedViewportGrid {
@@ -85,12 +105,17 @@ impl PartialEq for PreparedViewportGrid {
             && self.row_count_window == other.row_count_window
             && self.col_count == other.col_count
             && self.total_rows == other.total_rows
+            && self.total_cols == other.total_cols
+            && self.frozen_cols == other.frozen_cols
+            && (self.zoom_scale - other.zoom_scale).abs() < 0.001
             && (self.row_h - other.row_h).abs() < 0.01
             && (self.font_pt - other.font_pt).abs() < 0.01
             && self.editable_doc == other.editable_doc
             && self.can_edit == other.can_edit
+            && self.badge_cols == other.badge_cols
+            && self.cell_classes == other.cell_classes
             && Arc::ptr_eq(&self.cell_meta, &other.cell_meta)
-            && Arc::ptr_eq(&self.style_map, &other.style_map)
+            && Arc::ptr_eq(&self.badge_map, &other.badge_map)
     }
 }
 
@@ -109,8 +134,8 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
 
     let mut cell_lookup: HashMap<(u32, u32), &vibex_core::OfficeViewportCell> =
         HashMap::with_capacity(vp.cells.len());
-    let mut style_map: HashMap<(u32, u32), CellVisualStyle> =
-        HashMap::with_capacity(vp.cells.len());
+    let mut badge_map: HashMap<(u32, u32), CellBadgeStyle> = HashMap::new();
+    let mut badge_cols = vec![false; col_count as usize];
     let mut meta_map: HashMap<(u32, u32), (String, Option<String>)> =
         HashMap::with_capacity(vp.cells.len());
     let mut numeric_votes = vec![0usize; col_count as usize];
@@ -144,10 +169,32 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
                 }
             }
         }
+    }
+
+    let is_numeric_cols: Vec<bool> = (0..col_count as usize)
+        .map(|lc| non_empty_votes[lc] > 0 && numeric_votes[lc] * 2 >= non_empty_votes[lc])
+        .collect();
+
+    let mut cell_classes: Vec<DataTableCellClass> = Vec::new();
+    for cell in &vp.cells {
+        if cell.row < vp.row_start || cell.col < vp.col_start {
+            continue;
+        }
+        let lr = cell.row - vp.row_start;
+        let lc = cell.col - vp.col_start;
+        if lr >= row_count_window || lc >= col_count {
+            continue;
+        }
+
         let a1 = format!("{}{}", col_index_to_letters(cell.col), cell.row + 1);
         let full_anchor = format!("{}!{a1}", vp.sheet_name);
         let has_pending = snap.anchor_has_pending_proposal(&full_anchor);
         let note_num = snap.review_note_number_for_anchor(&full_anchor);
+
+        if has_pending || note_num.is_some() {
+            badge_cols[lc as usize] = true;
+        }
+
         let fill_hsla = cell
             .fill_color
             .as_deref()
@@ -157,26 +204,106 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
             .as_deref()
             .and_then(|hex| parse_hex_color(hex, base.dark, false));
 
-        if cell.bold
+        if has_pending
+            || note_num.is_some()
+            || cell.bold
             || cell.italic
-            || cell.value_kind == OfficeCellValueKind::Number
             || fill_hsla.is_some()
             || fg_hsla.is_some()
-            || has_pending
-            || note_num.is_some()
+            || cell.value_kind == OfficeCellValueKind::Number
         {
-            style_map.insert(
-                (cell.row, cell.col),
-                CellVisualStyle {
-                    bold: cell.bold,
-                    italic: cell.italic,
-                    is_numeric: cell.value_kind == OfficeCellValueKind::Number,
-                    fill_color: fill_hsla,
-                    text_color: fg_hsla,
-                    has_pending,
-                    note_num,
-                },
-            );
+            // Keep rich style metadata available for any cell inside a badge column.
+            if has_pending || note_num.is_some() {
+                badge_map.insert(
+                    (cell.row, cell.col),
+                    CellBadgeStyle {
+                        is_numeric: cell.value_kind == OfficeCellValueKind::Number,
+                        bold: cell.bold,
+                        italic: cell.italic,
+                        fill_color: fill_hsla,
+                        text_color: fg_hsla,
+                        has_pending,
+                        note_num,
+                    },
+                );
+            }
+        }
+
+        // Build zero-custom-renderer native Tailwind classes for cell typography & fill!
+        let mut cls_parts: Vec<String> = Vec::new();
+        if cell.bold {
+            cls_parts.push("font-semibold".to_owned());
+        }
+        if cell.italic {
+            cls_parts.push("italic".to_owned());
+        }
+        if cell.value_kind == OfficeCellValueKind::Number && !is_numeric_cols[lc as usize] {
+            cls_parts.push("tabular-nums".to_owned());
+            cls_parts.push("text-right".to_owned());
+        }
+        if let Some(fill_cls) = cell
+            .fill_color
+            .as_deref()
+            .and_then(|hex| format_tailwind_hex_class(hex, base.dark, true))
+        {
+            cls_parts.push(fill_cls);
+        }
+        if let Some(fg_cls) = cell
+            .text_color
+            .as_deref()
+            .and_then(|hex| format_tailwind_hex_class(hex, base.dark, false))
+        {
+            cls_parts.push(fg_cls);
+        }
+        if !cls_parts.is_empty() {
+            let mut entry = DataTableCellClass::default();
+            entry.row = cell.row;
+            entry.column = lc;
+            entry.class = SharedString::from(cls_parts.join(" "));
+            cell_classes.push(entry);
+        }
+    }
+    // Second pass: if a column was promoted to `badge_cols` due to a proposal/note badge on
+    // another row, populate `badge_map` for styled sibling cells in that same column too.
+    if badge_cols.iter().any(|&b| b) {
+        for cell in &vp.cells {
+            if cell.col < vp.col_start {
+                continue;
+            }
+            let lc = (cell.col - vp.col_start) as usize;
+            if lc >= badge_cols.len() || !badge_cols[lc] {
+                continue;
+            }
+            if badge_map.contains_key(&(cell.row, cell.col)) {
+                continue;
+            }
+            let fill_hsla = cell
+                .fill_color
+                .as_deref()
+                .and_then(|hex| parse_hex_color(hex, base.dark, true));
+            let fg_hsla = cell
+                .text_color
+                .as_deref()
+                .and_then(|hex| parse_hex_color(hex, base.dark, false));
+            if cell.bold
+                || cell.italic
+                || cell.value_kind == OfficeCellValueKind::Number
+                || fill_hsla.is_some()
+                || fg_hsla.is_some()
+            {
+                badge_map.insert(
+                    (cell.row, cell.col),
+                    CellBadgeStyle {
+                        is_numeric: cell.value_kind == OfficeCellValueKind::Number,
+                        bold: cell.bold,
+                        italic: cell.italic,
+                        fill_color: fill_hsla,
+                        text_color: fg_hsla,
+                        has_pending: false,
+                        note_num: None,
+                    },
+                );
+            }
         }
     }
 
@@ -193,21 +320,31 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
             .copied()
             .unwrap_or(104.0)
             * zoom_scale)
-            .clamp(56.0, 440.0);
-        let is_numeric_col = non_empty_votes[lc as usize] > 0
-            && numeric_votes[lc as usize] * 2 >= non_empty_votes[lc as usize];
+            .clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX);
+        let is_numeric_col = is_numeric_cols[lc as usize];
+        let has_badge = badge_cols[lc as usize];
 
         let mut col_def = DataTableColumn::default();
         col_def.key = SharedString::from(key.clone());
         col_def.title = Some(SharedString::from(col_letter));
         col_def.width = Some(Points(width_pt));
-        col_def.min_width = Some(Points(48.0));
+        col_def.min_width = Some(Points(MIN_COL_WIDTH_PX));
+        col_def.max_width = Some(Points(MAX_COL_WIDTH_PX));
+        col_def.fit_padding = Some(Points(FIT_COL_PADDING_PX));
         col_def.align = if is_numeric_col {
             DataTableAlign::End
         } else {
             DataTableAlign::Start
         };
         col_def.movable = Some(false);
+        col_def.resizable = Some(false);
+        if !has_badge {
+            col_def.cell_class = Some(SharedString::from(if is_numeric_col {
+                "px-2 tabular-nums"
+            } else {
+                "px-2"
+            }));
+        }
         if abs_col < vp.frozen_cols {
             col_def.fixed = ColumnFixed::Left;
         }
@@ -236,14 +373,18 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         col_count,
         total_rows,
         total_cols,
+        frozen_cols: vp.frozen_cols,
+        zoom_scale,
         row_h,
         font_pt,
         editable_doc,
         can_edit,
         columns,
+        badge_cols,
+        cell_classes,
         rows: rows_builder,
         cell_meta: Arc::new(meta_map),
-        style_map: Arc::new(style_map),
+        badge_map: Arc::new(badge_map),
     })
 }
 
@@ -259,7 +400,8 @@ fn build_spreadsheet_styles(theme: OfficeTheme) -> DataTableStyles {
             .border_color(base.card_border)
     }));
     styles.header_cell = Some(part_style(|s| {
-        s.bg(theme.sub_well_bg)
+        s.px(px(8.0))
+            .bg(theme.sub_well_bg)
             .border_r_1()
             .border_color(base.divider_border)
             .text_color(base.fg_secondary)
@@ -292,6 +434,7 @@ fn build_spreadsheet_styles(theme: OfficeTheme) -> DataTableStyles {
         s.border_r_1()
             .border_b_1()
             .border_color(base.divider_border)
+            .text_color(base.fg)
     }));
     styles.cell_selected = Some(part_style(|s| {
         s.bg(active_cell_tint).border_2().border_color(base.primary)
@@ -300,9 +443,6 @@ fn build_spreadsheet_styles(theme: OfficeTheme) -> DataTableStyles {
     styles.row_selected = Some(part_style(|s| s.bg(theme.selection_wash)));
     styles.selection_fill = Some(part_style(|s| s.bg(theme.selection_wash)));
     styles.selection_outline = Some(part_style(|s| s.border_2().border_color(base.primary)));
-    styles.resize_handle = Some(part_style(|s| {
-        s.bg(vibex_nsh_ui::with_alpha(base.primary, 0.36))
-    }));
     styles.fixed_edge = Some(part_style(|s| s.bg(base.card_border)));
     styles
 }
@@ -360,6 +500,22 @@ pub fn render_persistent_xlsx_stage(
         .w_full()
         .h_full()
         .flex_col()
+        .pl(move || {
+            let s = effective_snap.get();
+            Length::from(px(if s.navigator_open && !s.compact_mode {
+                NAVIGATOR_WIDTH_PX + 24.0
+            } else {
+                0.0
+            }))
+        })
+        .pr(move || {
+            let s = effective_snap.get();
+            Length::from(px(if s.review_drawer_open && !s.compact_mode {
+                REVIEW_DRAWER_WIDTH_PX + 24.0
+            } else {
+                0.0
+            }))
+        })
         .bg(move || {
             OfficeTheme::from_snapshot(&effective_snap.get())
                 .base
@@ -800,6 +956,147 @@ fn render_chart_strip(snap: &OfficeUiSnapshot, bridge: Arc<OfficeBridge>) -> Any
     chart_strip.into_element()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ActiveColResize {
+    lc: usize,
+    abs_col: u32,
+    start_w: f32,
+    current_w: f32,
+    moved: bool,
+}
+
+struct DragResizeSession {
+    lc: usize,
+    abs_col: u32,
+    start_w: f32,
+    last_applied_w: f32,
+    pending_w: Option<f32>,
+    last_apply_at: Option<nsh_core::time::Instant>,
+    moved: bool,
+}
+
+/// Computes the exact trailing border X coordinate (in `DataTable` local points)
+/// for column index `lc` (`0..widths.len()`), matching `DataTable`'s fixed and
+/// scrolling header regions pixel-for-pixel.
+pub fn compute_column_boundary_x(
+    lc: usize,
+    lead_width: f32,
+    frozen_local_cols: usize,
+    widths: &[f32],
+    scroll_x: f32,
+) -> Option<f32> {
+    if lc >= widths.len() {
+        return None;
+    }
+    let fixed_n = frozen_local_cols.min(widths.len());
+    if lc < fixed_n {
+        let sum: f32 = widths[..=lc].iter().copied().sum();
+        Some(lead_width + sum)
+    } else {
+        let fixed_w: f32 = widths[..fixed_n].iter().copied().sum();
+        let scroll_sum: f32 = widths[fixed_n..=lc].iter().copied().sum();
+        Some(lead_width + fixed_w + scroll_sum - scroll_x)
+    }
+}
+
+/// Computes the exact X coordinate of the live 1:1 cursor-tracking column resize
+/// guide line from the un-throttled `current_w` of the active column, invariant
+/// to intermediate frame-paced `live_col_widths[lc]` flushes.
+pub fn compute_resize_guide_x(
+    lc: usize,
+    current_w: f32,
+    lead_width: f32,
+    frozen_local_cols: usize,
+    widths: &[f32],
+    scroll_x: f32,
+) -> Option<f32> {
+    if lc >= widths.len() {
+        return None;
+    }
+    let fixed_n = frozen_local_cols.min(widths.len());
+    if lc < fixed_n {
+        let prefix: f32 = widths[..lc].iter().copied().sum();
+        Some(lead_width + prefix + current_w)
+    } else {
+        let fixed_w: f32 = widths[..fixed_n].iter().copied().sum();
+        let prefix: f32 = widths[fixed_n..lc].iter().copied().sum();
+        Some(lead_width + fixed_w + prefix + current_w - scroll_x)
+    }
+}
+
+fn compute_lead_width(total_rows: u32, font_pt: f32) -> f32 {
+    let digits = (total_rows.max(1).ilog10() as usize) + 1;
+    let css = format!("{font_pt}px system-ui");
+    let digit = measure_text(&css, "0000000000").0 / 10.0;
+    (digit * digits as f32).max(40.0)
+}
+
+fn apply_live_column_width(
+    dt_ref: &ComponentRef<DataTable>,
+    live_col_widths: Signal<Vec<f32>>,
+    lc: usize,
+    abs_col: u32,
+    width: f32,
+) {
+    let clamped = width.clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX);
+    if let Some(api) = dt_ref.api::<DataTableApi>() {
+        api.set_column_width(format!("c{abs_col}"), Points(clamped));
+    }
+    live_col_widths.update(|widths| {
+        if let Some(slot) = widths.get_mut(lc) {
+            *slot = clamped;
+        }
+    });
+}
+
+fn maybe_request_shifted_columns(
+    range: DataTableRange,
+    prepared: Memo<Option<PreparedViewportGrid>>,
+    bridge: &OfficeBridge,
+) {
+    let Some((sheet_index, row_start, col_start, row_count_window, col_count, total_cols)) =
+        prepared.with_untracked(|g| {
+            g.as_ref().map(|p| {
+                (
+                    p.sheet_index,
+                    p.row_start,
+                    p.col_start,
+                    p.row_count_window,
+                    p.col_count,
+                    p.total_cols,
+                )
+            })
+        })
+    else {
+        return;
+    };
+    if range.end + 3 >= col_count && col_start + col_count < total_cols {
+        let next_col_start = (col_start + range.start).saturating_sub(4);
+        if next_col_start != col_start {
+            let (clamped_rows, clamped_cols) =
+                clamp_xlsx_viewport_dimensions(row_count_window, col_count);
+            bridge.send(OfficeUiCommand::SheetViewportChanged {
+                sheet_index,
+                row_start,
+                col_start: next_col_start,
+                row_count: clamped_rows,
+                col_count: clamped_cols,
+            });
+        }
+    } else if range.start <= 1 && col_start > 0 {
+        let next_col_start = col_start.saturating_sub(col_count / 2);
+        let (clamped_rows, clamped_cols) =
+            clamp_xlsx_viewport_dimensions(row_count_window, col_count);
+        bridge.send(OfficeUiCommand::SheetViewportChanged {
+            sheet_index,
+            row_start,
+            col_start: next_col_start,
+            row_count: clamped_rows,
+            col_count: clamped_cols,
+        });
+    }
+}
+
 fn mount_persistent_data_table(
     effective_snap: Memo<Arc<OfficeUiSnapshot>>,
     prepared: Memo<Option<PreparedViewportGrid>>,
@@ -809,6 +1106,13 @@ fn mount_persistent_data_table(
 ) -> impl IntoElement {
     let dt_ref = component_ref::<DataTable>();
     let last_h_scroll_serial = signal(0_u64);
+    let user_col_widths_pt = signal(HashMap::<(usize, u32), f32>::new());
+    let live_col_widths = signal(Vec::<f32>::new());
+    let scroll_x = signal(0.0_f32);
+    let table_total_w = signal(0.0_f32);
+    let active_resize = signal(None::<ActiveColResize>);
+    let hovered_divider = signal(None::<usize>);
+
     {
         let table_handle = dt_ref;
         effect(move || {
@@ -830,10 +1134,153 @@ fn mount_persistent_data_table(
         });
     }
 
+    // Stable single Renderer instance shared across snapshots ONLY for columns
+    // carrying AI Proposal (`P`) or Review Note (`#N`) badges; all standard
+    // spreadsheet columns stay on DataTable's zero-relayout native leaf-Text path.
+    let badge_cell_renderer = Renderer::new(move |cell: &DataTableCell| {
+        let snap = effective_snap.get_untracked();
+        let theme = OfficeTheme::from_snapshot(&snap);
+        let base = theme.base;
+        let (col_start, font_pt, row_h, badge_arc) = prepared.with_untracked(|g| {
+            if let Some(p) = g.as_ref() {
+                (
+                    p.col_start,
+                    p.font_pt,
+                    p.row_h,
+                    Some(Arc::clone(&p.badge_map)),
+                )
+            } else {
+                (0, 12.0, 27.0, None)
+            }
+        });
+        let abs_col = col_start + cell.column;
+        let vis = badge_arc.as_ref().and_then(|m| m.get(&(cell.row, abs_col)));
+
+        let mut box_el = view()
+            .w_full()
+            .h_full()
+            .px(px(8.0))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0));
+
+        if vis.is_some_and(|v| v.is_numeric) {
+            box_el = box_el.justify_end();
+        }
+        if let Some(bg) = vis.and_then(|v| {
+            if v.has_pending {
+                Some(theme.proposal_wash)
+            } else {
+                v.fill_color
+            }
+        }) && !cell.selected
+        {
+            box_el = box_el.bg(bg);
+        }
+
+        let mut txt = text(cell.text.clone())
+            .flex_1()
+            .min_w(px(0.0))
+            .number_of_lines(1)
+            .line_height(nsh_core::LineHeight::from(px(row_h)))
+            .text_size(px(font_pt))
+            .text_color(vis.and_then(|v| v.text_color).unwrap_or(base.fg))
+            .truncate();
+        if let Some(v) = vis {
+            if v.bold {
+                txt = txt.font_weight(FontWeight::SEMIBOLD);
+            }
+            if v.italic {
+                txt = txt.italic();
+            }
+            if v.is_numeric {
+                txt = txt.tabular_nums().text_right();
+            }
+        }
+        box_el = box_el.child(txt);
+
+        if let Some(v) = vis {
+            if v.has_pending {
+                box_el = box_el.child(flow_review_badge("P", base.primary, base.primary_fg));
+            } else if let Some(n) = v.note_num {
+                box_el = box_el.child(flow_review_badge(
+                    &format!("#{n}"),
+                    base.warning,
+                    base.canvas_bg,
+                ));
+            }
+        }
+
+        box_el
+    });
+
+    let columns_memo = computed(move || {
+        let overrides = user_col_widths_pt.get();
+        let badge_renderer = badge_cell_renderer.clone();
+        prepared.with(|g_opt| {
+            let Some(p) = g_opt.as_ref() else {
+                return Vec::new();
+            };
+            p.columns
+                .iter()
+                .enumerate()
+                .map(|(lc, col)| {
+                    let mut c = col.clone();
+                    let abs_col = p.col_start + lc as u32;
+                    if let Some(&base_pt) = overrides.get(&(p.sheet_index, abs_col)) {
+                        c.width = Some(Points(
+                            (base_pt * p.zoom_scale).clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX),
+                        ));
+                    }
+                    if p.badge_cols.get(lc).copied().unwrap_or(false) {
+                        c.render_cell = Some(badge_renderer.clone());
+                    }
+                    c
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+
+    // Keep `live_col_widths` synchronized whenever `columns_memo` updates
+    // (initial mount, sheet switch, viewport scroll shift, or zoom change).
+    {
+        effect(move || {
+            let next_widths: Vec<f32> = columns_memo.with(|cols| {
+                cols.iter()
+                    .map(|c| c.width.map_or(104.0, |w| w.0))
+                    .collect()
+            });
+            if active_resize.with_untracked(Option::is_none) {
+                live_col_widths.set(next_widths);
+            }
+        });
+    }
+
+    let lead_width_memo = computed(move || {
+        prepared.with(|g| {
+            g.as_ref()
+                .map_or(40.0, |p| compute_lead_width(p.total_rows, p.font_pt))
+        })
+    });
+
+    let frozen_local_memo = computed(move || {
+        prepared.with(|g| {
+            g.as_ref().map_or(0usize, |p| {
+                p.frozen_cols.saturating_sub(p.col_start) as usize
+            })
+        })
+    });
+
+    let handle_slots_memo = computed(move || {
+        let count = prepared.with(|g| g.as_ref().map_or(0usize, |p| p.col_count as usize));
+        (0..count).collect::<Vec<usize>>()
+    });
+
     let b_sel = Arc::clone(&bridge);
     let b_dbl = Arc::clone(&bridge);
     let b_rows = Arc::clone(&bridge);
-    let b_cols = bridge;
+    let b_cols = Arc::clone(&bridge);
+    let b_cols_after_resize = bridge;
 
     let controlled_selection = computed(move || {
         let snap = effective_snap.get();
@@ -844,11 +1291,9 @@ fn mount_persistent_data_table(
         })
     });
 
-    data_table()
+    let table_el = data_table()
         .component_ref(&dt_ref)
-        .columns(move || {
-            prepared.with(|g| g.as_ref().map(|p| p.columns.clone()).unwrap_or_default())
-        })
+        .columns(move || columns_memo.get())
         .data(move || {
             prepared.with(|g| {
                 g.as_ref()
@@ -856,87 +1301,34 @@ fn mount_persistent_data_table(
                     .unwrap_or_else(|| DataTableRows::new(0))
             })
         })
+        .cell_classes(move || {
+            prepared.with(|g| {
+                g.as_ref()
+                    .map(|p| p.cell_classes.clone())
+                    .unwrap_or_default()
+            })
+        })
         .row_count(move || prepared.with(|g| g.as_ref().map(|p| p.total_rows)))
         .data_start(move || prepared.with(|g| g.as_ref().map_or(0, |p| p.row_start)))
         .row_height(move || Points(prepared.with(|g| g.as_ref().map_or(27.0, |p| p.row_h))))
-        .header_height(Some(Points(26.0)))
+        .header_height(Some(Points(HEADER_HEIGHT_PX)))
         .row_header(Some(true))
         .cell_selectable(true)
         .cell_range_selectable(true)
         .selection(move || controlled_selection.get())
         .movable_columns(false)
-        .resizable_columns(true)
+        .resizable_columns(false)
         .font_size(move || Points(prepared.with(|g| g.as_ref().map_or(12.0, |p| p.font_pt))))
         .styles(move || {
             let snap = effective_snap.get();
             build_spreadsheet_styles(OfficeTheme::from_snapshot(&snap))
         })
-        .render_cell(move |cell: &DataTableCell| {
-            let snap = effective_snap.get_untracked();
-            let theme = OfficeTheme::from_snapshot(&snap);
-            let base = theme.base;
-            let (col_start, font_pt, style_arc) = prepared.with_untracked(|g| {
-                if let Some(p) = g.as_ref() {
-                    (p.col_start, p.font_pt, Some(Arc::clone(&p.style_map)))
-                } else {
-                    (0, 12.0, None)
-                }
-            });
-            let abs_col = col_start + cell.column;
-            let vis = style_arc.as_ref().and_then(|m| m.get(&(cell.row, abs_col)));
-
-            let mut box_el = view()
-                .w_full()
-                .h_full()
-                .px(px(8.0))
-                .flex_row()
-                .items_center()
-                .gap(px(4.0));
-
-            if vis.is_some_and(|v| v.is_numeric) {
-                box_el = box_el.justify_end();
-            }
-            if let Some(bg) = vis.and_then(|v| {
-                if v.has_pending {
-                    Some(theme.proposal_wash)
-                } else {
-                    v.fill_color
-                }
-            }) && !cell.selected
+        .on_scroll(move |ev: &DataTableEvent| {
+            if let DataTableEvent::Scroll(offset, _, _) = ev
+                && (scroll_x.get_untracked() - offset.x.0).abs() > 0.01
             {
-                box_el = box_el.bg(bg);
+                scroll_x.set(offset.x.0);
             }
-
-            let mut txt = text(cell.text.clone())
-                .text_size(px(font_pt))
-                .text_color(vis.and_then(|v| v.text_color).unwrap_or(base.fg))
-                .truncate();
-            if let Some(v) = vis {
-                if v.bold {
-                    txt = txt.font_weight(FontWeight::SEMIBOLD);
-                }
-                if v.italic {
-                    txt = txt.italic();
-                }
-                if v.is_numeric {
-                    txt = txt.tabular_nums();
-                }
-            }
-            box_el = box_el.child(txt);
-
-            if let Some(v) = vis {
-                if v.has_pending {
-                    box_el = box_el.child(flow_review_badge("P", base.primary, base.primary_fg));
-                } else if let Some(n) = v.note_num {
-                    box_el = box_el.child(flow_review_badge(
-                        &format!("#{n}"),
-                        base.warning,
-                        base.canvas_bg,
-                    ));
-                }
-            }
-
-            box_el
         })
         .on_selection_change(move |sel: &Option<DataTableSelection>| {
             let Some(sel) = sel else {
@@ -1096,59 +1488,472 @@ fn mount_persistent_data_table(
             }
         })
         .on_visible_columns_change(move |range: &DataTableRange| {
-            let Some((sheet_index, row_start, col_start, row_count_window, col_count, total_cols)) =
-                prepared.with_untracked(|g| {
-                    g.as_ref().map(|p| {
-                        (
-                            p.sheet_index,
-                            p.row_start,
-                            p.col_start,
-                            p.row_count_window,
-                            p.col_count,
-                            p.total_cols,
-                        )
-                    })
-                })
-            else {
+            // Never swap the column window mid-resize drag (which would shift
+            // `col_start` and interrupt active column resize tracking).
+            if active_resize.with_untracked(Option::is_some) {
                 return;
-            };
-            if range.end + 3 >= col_count && col_start + col_count < total_cols {
-                let next_col_start = (col_start + range.start).saturating_sub(4);
-                if next_col_start != col_start {
-                    let (clamped_rows, clamped_cols) =
-                        clamp_xlsx_viewport_dimensions(row_count_window, col_count);
-                    b_cols.send(OfficeUiCommand::SheetViewportChanged {
-                        sheet_index,
-                        row_start,
-                        col_start: next_col_start,
-                        row_count: clamped_rows,
-                        col_count: clamped_cols,
-                    });
-                }
-            } else if range.start <= 1 && col_start > 0 {
-                let next_col_start = col_start.saturating_sub(col_count / 2);
-                let (clamped_rows, clamped_cols) =
-                    clamp_xlsx_viewport_dimensions(row_count_window, col_count);
-                b_cols.send(OfficeUiCommand::SheetViewportChanged {
-                    sheet_index,
-                    row_start,
-                    col_start: next_col_start,
-                    row_count: clamped_rows,
-                    col_count: clamped_cols,
-                });
             }
+            maybe_request_shifted_columns(*range, prepared, &b_cols);
         })
         .w_full()
+        .h_full();
+
+    // Shared drag state & double-tap tracker across centered header divider handles.
+    let drag_session: Rc<RefCell<Option<DragResizeSession>>> = Rc::new(RefCell::new(None));
+    let trailing_timer: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
+    let last_divider_tap: Rc<Cell<Option<(u32, nsh_core::time::Instant)>>> =
+        Rc::new(Cell::new(None));
+    {
+        let timer_cleanup = Rc::clone(&trailing_timer);
+        cleanup(move || {
+            timer_cleanup.borrow_mut().take();
+        });
+    }
+
+    let header_resize_overlay = view()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(HEADER_HEIGHT_PX))
+        .overflow_hidden()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(each(
+            handle_slots_memo,
+            |&lc: &usize| lc,
+            move |lc_sig, _| {
+                let lc = lc_sig.get_untracked();
+                let bx_memo = computed(move || {
+                    let lead = lead_width_memo.get();
+                    let frozen_local = frozen_local_memo.get();
+                    let sx = scroll_x.get();
+                    live_col_widths.with(|widths| {
+                        compute_column_boundary_x(lc, lead, frozen_local, widths, sx)
+                    })
+                });
+                let hidden_memo = computed(move || {
+                    if active_resize.with(|a| a.is_some_and(|r| r.lc == lc)) {
+                        return false;
+                    }
+                    let Some(bx) = bx_memo.get() else {
+                        return true;
+                    };
+                    let lead = lead_width_memo.get();
+                    let frozen_local = frozen_local_memo.get();
+                    let fixed_w: f32 = live_col_widths.with(|widths| {
+                        let n = frozen_local.min(widths.len());
+                        widths[..n].iter().copied().sum()
+                    });
+                    if lc >= frozen_local && bx < lead + fixed_w - 1.0 {
+                        return true;
+                    }
+                    let tw = table_total_w.get();
+                    tw > 0.0 && bx > tw + HANDLE_HALF_HIT_PX
+                });
+                let highlighted_memo = computed(move || {
+                    hovered_divider.get() == Some(lc)
+                        || active_resize.with(|a| a.is_some_and(|r| r.lc == lc))
+                });
+
+                let ds_grant = Rc::clone(&drag_session);
+                let ds_move = Rc::clone(&drag_session);
+                let ds_release = Rc::clone(&drag_session);
+                let ds_cancel = Rc::clone(&drag_session);
+
+                let tt_grant = Rc::clone(&trailing_timer);
+                let tt_move = Rc::clone(&trailing_timer);
+                let tt_release = Rc::clone(&trailing_timer);
+                let tt_cancel = Rc::clone(&trailing_timer);
+
+                let tap_release = Rc::clone(&last_divider_tap);
+                let b_after = Arc::clone(&b_cols_after_resize);
+                let dt_move = dt_ref;
+                let dt_release = dt_ref;
+                let dt_cancel = dt_ref;
+
+                view()
+                    .role(AccessibilityRole::Splitter)
+                    .label(move || {
+                        let (col_start, locale) = prepared.with(|g| {
+                            let cs = g.as_ref().map_or(0, |p| p.col_start);
+                            let loc = effective_snap.with(|s| s.locale);
+                            (cs, loc)
+                        });
+                        let col_ltr = col_index_to_letters(col_start + lc as u32);
+                        SharedString::from(locale.tr_fmt(
+                            "Resize column {col}",
+                            "调整列 {col} 宽度",
+                            "調整欄 {col} 寬度",
+                            &[("col", col_ltr)],
+                        ))
+                    })
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(HANDLE_HALF_HIT_PX * 2.0))
+                    .left(move || {
+                        Length::from(px(bx_memo.get().unwrap_or(-100.0) - HANDLE_HALF_HIT_PX))
+                    })
+                    .style_when(move || hidden_memo.get(), |s| s.hidden())
+                    .cursor(Cursor::ColResize)
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_enter(move |_: &MouseEvent| {
+                        hovered_divider.set(Some(lc));
+                    })
+                    .on_mouse_leave(move |_: &MouseEvent| {
+                        if hovered_divider.get_untracked() == Some(lc) {
+                            hovered_divider.set(None);
+                        }
+                    })
+                    .claim_touches(TouchClaim::on_start())
+                    .keep_touches(true)
+                    .on_responder_grant(move |_: &ResponderEvent| {
+                        tt_grant.borrow_mut().take();
+                        let start_w = live_col_widths
+                            .with_untracked(|w| w.get(lc).copied())
+                            .unwrap_or(104.0);
+                        let col_start =
+                            prepared.with_untracked(|g| g.as_ref().map_or(0, |p| p.col_start));
+                        let abs_col = col_start + lc as u32;
+                        *ds_grant.borrow_mut() = Some(DragResizeSession {
+                            lc,
+                            abs_col,
+                            start_w,
+                            last_applied_w: start_w,
+                            pending_w: None,
+                            last_apply_at: None,
+                            moved: false,
+                        });
+                        active_resize.set(Some(ActiveColResize {
+                            lc,
+                            abs_col,
+                            start_w,
+                            current_w: start_w,
+                            moved: false,
+                        }));
+                    })
+                    .on_responder_move(move |e: &ResponderEvent| {
+                        let dx = e.gesture.delta.x.0;
+                        let now = nsh_core::time::now();
+                        let mut apply_now: Option<(u32, f32)> = None;
+                        let mut schedule_trailing = false;
+                        {
+                            let mut borrow = ds_move.borrow_mut();
+                            let Some(sess) = borrow.as_mut() else {
+                                return;
+                            };
+                            if sess.lc != lc {
+                                return;
+                            }
+                            let target_w =
+                                (sess.start_w + dx).clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX);
+                            sess.moved |= dx.abs() > RESIZE_MOVE_SLOP_PX;
+                            // 1. Update 1:1 cursor-locked guide line & width pill immediately (O(1)).
+                            active_resize.set(Some(ActiveColResize {
+                                lc,
+                                abs_col: sess.abs_col,
+                                start_w: sess.start_w,
+                                current_w: target_w,
+                                moved: sess.moved,
+                            }));
+
+                            // 2. Frame-pace DataTable column relayout to 60 fps (16 ms) so
+                            // high-frequency 500–1000 Hz pointer packets never stall the engine.
+                            if sess.moved && (target_w - sess.last_applied_w).abs() >= 0.5 {
+                                let ready = sess.last_apply_at.is_none_or(|t| {
+                                    now.duration_since(t)
+                                        >= Duration::from_millis(LIVE_RESIZE_FRAME_MS)
+                                });
+                                if ready {
+                                    sess.last_applied_w = target_w;
+                                    sess.last_apply_at = Some(now);
+                                    sess.pending_w = None;
+                                    apply_now = Some((sess.abs_col, target_w));
+                                } else {
+                                    sess.pending_w = Some(target_w);
+                                    schedule_trailing = tt_move.borrow().is_none();
+                                }
+                            }
+                        }
+                        if let Some((abs_col, w)) = apply_now {
+                            tt_move.borrow_mut().take();
+                            apply_live_column_width(&dt_move, live_col_widths, lc, abs_col, w);
+                        } else if schedule_trailing {
+                            let ds_timer = Rc::clone(&ds_move);
+                            let tt_timer = Rc::clone(&tt_move);
+                            let dt_timer = dt_move;
+                            let task = set_timeout(
+                                Duration::from_millis(LIVE_RESIZE_FRAME_MS),
+                                move || {
+                                    tt_timer.borrow_mut().take();
+                                    let pending = {
+                                        let mut borrow = ds_timer.borrow_mut();
+                                        borrow.as_mut().and_then(|sess| {
+                                            let w = sess.pending_w.take()?;
+                                            sess.last_applied_w = w;
+                                            sess.last_apply_at = Some(nsh_core::time::now());
+                                            Some((sess.lc, sess.abs_col, w))
+                                        })
+                                    };
+                                    if let Some((slot_lc, abs_col, w)) = pending {
+                                        apply_live_column_width(
+                                            &dt_timer,
+                                            live_col_widths,
+                                            slot_lc,
+                                            abs_col,
+                                            w,
+                                        );
+                                    }
+                                },
+                            );
+                            *tt_move.borrow_mut() = Some(task);
+                        }
+                    })
+                    .on_responder_release(move |e: &ResponderEvent| {
+                        tt_release.borrow_mut().take();
+                        let Some(sess) = ds_release.borrow_mut().take() else {
+                            active_resize.set(None);
+                            return;
+                        };
+                        active_resize.set(None);
+                        let dx = e.gesture.delta.x.0;
+                        let now = nsh_core::time::now();
+
+                        if !sess.moved && dx.abs() <= RESIZE_MOVE_SLOP_PX {
+                            let prev = tap_release.take();
+                            if let Some((prev_col, at)) = prev
+                                && prev_col == sess.abs_col
+                                && now.duration_since(at) < Duration::from_millis(DOUBLE_TAP_MS)
+                            {
+                                if let Some(api) = dt_release.api::<DataTableApi>()
+                                    && let Ok(fitted) = api.fit_column(format!("c{}", sess.abs_col))
+                                {
+                                    let w = fitted.0.clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX);
+                                    if (w - fitted.0).abs() > 0.5 {
+                                        api.set_column_width(
+                                            format!("c{}", sess.abs_col),
+                                            Points(w),
+                                        );
+                                    }
+                                    live_col_widths.update(|widths| {
+                                        if let Some(slot) = widths.get_mut(sess.lc) {
+                                            *slot = w;
+                                        }
+                                    });
+                                    if let Some((sheet_index, zoom_scale)) = prepared
+                                        .with_untracked(|g| {
+                                            g.as_ref().map(|p| (p.sheet_index, p.zoom_scale))
+                                        })
+                                    {
+                                        user_col_widths_pt.update(|map| {
+                                            map.insert(
+                                                (sheet_index, sess.abs_col),
+                                                w / zoom_scale.max(0.1),
+                                            );
+                                        });
+                                    }
+                                }
+                            } else {
+                                tap_release.set(Some((sess.abs_col, now)));
+                            }
+                            return;
+                        }
+
+                        tap_release.set(None);
+                        let final_w = (sess.start_w + dx).clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX);
+                        apply_live_column_width(
+                            &dt_release,
+                            live_col_widths,
+                            sess.lc,
+                            sess.abs_col,
+                            final_w,
+                        );
+                        if let Some((sheet_index, zoom_scale)) = prepared
+                            .with_untracked(|g| g.as_ref().map(|p| (p.sheet_index, p.zoom_scale)))
+                        {
+                            user_col_widths_pt.update(|map| {
+                                map.insert(
+                                    (sheet_index, sess.abs_col),
+                                    final_w / zoom_scale.max(0.1),
+                                );
+                            });
+                        }
+                        if let Some(api) = dt_release.api::<DataTableApi>() {
+                            maybe_request_shifted_columns(
+                                api.visible_columns(),
+                                prepared,
+                                &b_after,
+                            );
+                        }
+                    })
+                    .on_responder_terminate(move |_: &ResponderEvent| {
+                        tt_cancel.borrow_mut().take();
+                        let prev = ds_cancel.borrow_mut().take();
+                        active_resize.set(None);
+                        if let Some(sess) = prev {
+                            apply_live_column_width(
+                                &dt_cancel,
+                                live_col_widths,
+                                sess.lc,
+                                sess.abs_col,
+                                sess.start_w,
+                            );
+                        }
+                    })
+                    .child(
+                        view()
+                            .w(px(2.0))
+                            .h(px(14.0))
+                            .rounded(px(1.0))
+                            .pointer_events(PointerEvents::None)
+                            .bg(move || {
+                                if highlighted_memo.get() {
+                                    OfficeTheme::from_snapshot(&effective_snap.get())
+                                        .base
+                                        .primary
+                                } else {
+                                    vibex_nsh_ui::with_alpha(
+                                        OfficeTheme::from_snapshot(&effective_snap.get())
+                                            .base
+                                            .primary,
+                                        0.0,
+                                    )
+                                }
+                            }),
+                    )
+            },
+        ));
+
+    // Full-height 1:1 cursor-locked column resize guide line & live width pill.
+    let guide_x_memo = computed(move || {
+        let r = active_resize.get()?;
+        if !r.moved {
+            return None;
+        }
+        let lead = lead_width_memo.get();
+        let frozen_local = frozen_local_memo.get();
+        let sx = scroll_x.get();
+        live_col_widths.with(|widths| {
+            compute_resize_guide_x(r.lc, r.current_w, lead, frozen_local, widths, sx)
+        })
+    });
+
+    let active_resize_guide_overlay = when(
+        move || guide_x_memo.get().is_some(),
+        move || {
+            view()
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    view()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(1.5))
+                        .left(move || Length::from(px(guide_x_memo.get().unwrap_or(0.0) - 0.75)))
+                        .bg(move || {
+                            OfficeTheme::from_snapshot(&effective_snap.get())
+                                .base
+                                .primary
+                        }),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(3.0))
+                        .left(move || {
+                            let gx = guide_x_memo.get().unwrap_or(0.0);
+                            let tw = table_total_w.get();
+                            let pill_x = if tw > 96.0 && gx + 84.0 > tw {
+                                (gx - 82.0).max(4.0)
+                            } else {
+                                gx + 6.0
+                            };
+                            Length::from(px(pill_x))
+                        })
+                        .h(px(20.0))
+                        .px(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(move || OfficeTheme::from_snapshot(&effective_snap.get()).island_bg)
+                        .border_1()
+                        .border_color(move || {
+                            OfficeTheme::from_snapshot(&effective_snap.get())
+                                .base
+                                .primary
+                        })
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(move || {
+                                active_resize
+                                    .get()
+                                    .map(|r| {
+                                        format!(
+                                            "{} · {} px",
+                                            col_index_to_letters(r.abs_col),
+                                            r.current_w.round() as i32
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tabular_nums()
+                            .text_color(move || {
+                                OfficeTheme::from_snapshot(&effective_snap.get())
+                                    .base
+                                    .primary
+                            }),
+                        ),
+                )
+        },
+    );
+
+    view()
+        .relative()
+        .w_full()
         .h_full()
+        .on_layout(move |b: &Bounds<Points>| {
+            if b.size.width.0 > 0.0 && (table_total_w.get_untracked() - b.size.width.0).abs() > 0.5
+            {
+                table_total_w.set(b.size.width.0);
+            }
+        })
+        .child(table_el)
+        .child(header_resize_overlay)
+        .child(active_resize_guide_overlay)
 }
 
-fn parse_hex_color(raw: &str, dark_theme: bool, is_fill: bool) -> Option<Hsla> {
+fn sanitize_hex6(raw: &str) -> Option<u32> {
     let hex = raw.trim().trim_start_matches('#');
     let rgb_str = if hex.len() == 8 { &hex[2..] } else { hex };
     if rgb_str.len() != 6 {
         return None;
     }
-    let val = u32::from_str_radix(rgb_str, 16).ok()?;
+    u32::from_str_radix(rgb_str, 16).ok()
+}
+
+fn format_tailwind_hex_class(raw: &str, dark_theme: bool, is_fill: bool) -> Option<String> {
+    let val = sanitize_hex6(raw)?;
+    if is_fill {
+        if dark_theme {
+            Some(format!("bg-[#{val:06x}]/25"))
+        } else {
+            Some(format!("bg-[#{val:06x}]"))
+        }
+    } else if dark_theme && val == 0x000000 {
+        None
+    } else {
+        Some(format!("text-[#{val:06x}]"))
+    }
+}
+
+fn parse_hex_color(raw: &str, dark_theme: bool, is_fill: bool) -> Option<Hsla> {
+    let val = sanitize_hex6(raw)?;
     let c: Hsla = rgb(val).into();
     if is_fill && dark_theme {
         Some(vibex_nsh_ui::with_alpha(c, 0.24))
@@ -1170,4 +1975,217 @@ pub fn col_index_to_letters(mut index: u32) -> String {
         index = (index / 26) - 1;
     }
     chars.into_iter().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use vibex_core::{
+        OfficeAccessMode, OfficeDocumentSnapshot, OfficeEngineFamily, OfficeFormatSummary,
+        OfficeProposalChangeHunk, OfficeProposalId, OfficeProposalStatus, OfficeProposalSummary,
+        OfficeSessionId, OfficeVariantRole, OfficeViewportCell, OfficeXlsxSummary,
+    };
+
+    use super::*;
+    use crate::bridge::{OfficeReviewNote, PtrEqArc};
+
+    fn sample_cell(
+        row: u32,
+        col: u32,
+        kind: OfficeCellValueKind,
+        text: &str,
+    ) -> OfficeViewportCell {
+        OfficeViewportCell {
+            row,
+            col,
+            a1: format!("{}{}", col_index_to_letters(col), row + 1),
+            value_kind: kind,
+            display_value: text.to_owned(),
+            raw_input: text.to_owned(),
+            formula: None,
+            bold: false,
+            italic: false,
+            fill_color: None,
+            text_color: None,
+            horizontal_align: None,
+            merge_span: None,
+            wrap_text: false,
+            has_border: false,
+        }
+    }
+
+    fn sample_doc(proposals: Vec<OfficeProposalSummary>) -> OfficeDocumentSnapshot {
+        OfficeDocumentSnapshot {
+            session_id: OfficeSessionId::new(),
+            workspace_id: None,
+            path: Some("orders.xlsx".to_owned()),
+            detected_extension: "xlsx".to_owned(),
+            engine: OfficeEngineFamily::Xlsx,
+            role: OfficeVariantRole::Document,
+            access_mode: OfficeAccessMode::Editable,
+            doc_version: "v1".to_owned(),
+            fs_revision: None,
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
+            can_export_pdf: false,
+            summary: OfficeFormatSummary::Xlsx(OfficeXlsxSummary {
+                active_sheet_index: 0,
+                sheets: Vec::new(),
+                defined_name_count: 0,
+                unevaluated_formula_count: 0,
+            }),
+            proposals,
+            font_substitutions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn column_boundary_and_resize_guide_match_fixed_and_scrolled_geometry() {
+        let widths = [100.0_f32, 120.0, 80.0, 150.0];
+        // No frozen columns, scrolled horizontally by 35 px, lead row-header = 40 px.
+        assert_eq!(
+            compute_column_boundary_x(0, 40.0, 0, &widths, 35.0),
+            Some(105.0)
+        );
+        assert_eq!(
+            compute_column_boundary_x(1, 40.0, 0, &widths, 35.0),
+            Some(225.0)
+        );
+        assert_eq!(compute_column_boundary_x(4, 40.0, 0, &widths, 35.0), None);
+
+        // 1 frozen column (`A` = 100 px stays fixed at 140 px regardless of `scroll_x`).
+        assert_eq!(
+            compute_column_boundary_x(0, 40.0, 1, &widths, 50.0),
+            Some(140.0)
+        );
+        assert_eq!(
+            compute_column_boundary_x(1, 40.0, 1, &widths, 50.0),
+            Some(210.0)
+        );
+
+        // Live 1:1 cursor guide X for column 1 dragged to `current_w = 195.0` MUST remain
+        // identical before and after the 60 fps frame-paced flush into `widths[1]`.
+        let before_flush = [100.0_f32, 120.0, 80.0, 150.0];
+        let after_flush = [100.0_f32, 195.0, 80.0, 150.0];
+        let gx_before = compute_resize_guide_x(1, 195.0, 40.0, 1, &before_flush, 50.0);
+        let gx_after = compute_resize_guide_x(1, 195.0, 40.0, 1, &after_flush, 50.0);
+        assert_eq!(gx_before, Some(285.0));
+        assert_eq!(gx_after, Some(285.0));
+    }
+
+    #[test]
+    fn styled_sheets_without_review_badges_stay_on_native_zero_renderer_fast_path() {
+        let mut header_a = sample_cell(0, 0, OfficeCellValueKind::Text, "Order ID");
+        header_a.bold = true;
+        header_a.fill_color = Some("#E2E8F0".to_owned());
+
+        let mut header_b = sample_cell(0, 1, OfficeCellValueKind::Text, "Amount");
+        header_b.bold = true;
+        header_b.fill_color = Some("FFE2E8F0".to_owned());
+
+        let row1_a = sample_cell(1, 0, OfficeCellValueKind::Text, "ORD-001");
+        let row1_b = sample_cell(1, 1, OfficeCellValueKind::Number, "1280.50");
+        let row2_b = sample_cell(2, 1, OfficeCellValueKind::Number, "940.00");
+
+        let vp = OfficeSheetViewport {
+            doc_version: "v1".to_owned(),
+            sheet_index: 0,
+            sheet_name: "Orders".to_owned(),
+            row_start: 0,
+            col_start: 0,
+            row_count: 10,
+            col_count: 2,
+            total_rows: 100,
+            total_cols: 2,
+            frozen_rows: 1,
+            frozen_cols: 0,
+            column_widths_pt: vec![120.0, 100.0],
+            row_heights_pt: vec![24.0; 10],
+            charts: Vec::new(),
+            selection_stats: None,
+            cells: vec![header_a, header_b, row1_a, row1_b, row2_b],
+        };
+
+        let snap = OfficeUiSnapshot {
+            dark_mode: true,
+            document: Some(PtrEqArc::new(sample_doc(Vec::new()))),
+            xlsx_viewport: Some(PtrEqArc::new(vp)),
+            ..OfficeUiSnapshot::default()
+        };
+
+        let grid = prepare_grid_from_snapshot(&snap).expect("prepared grid");
+        // Neither column has AI proposals or review notes -> zero custom cell renderers!
+        assert_eq!(grid.badge_cols, vec![false, false]);
+        assert_eq!(grid.columns[0].cell_class.as_deref(), Some("px-2"));
+        assert_eq!(
+            grid.columns[1].cell_class.as_deref(),
+            Some("px-2 tabular-nums")
+        );
+        assert_eq!(grid.columns[1].align, DataTableAlign::End);
+        // Only the 2 bold/filled header cells need per-cell class overrides; plain numeric
+        // cells in column B inherit `tabular-nums` from column B's `cell_class`.
+        assert_eq!(grid.cell_classes.len(), 2);
+        assert!(grid.cell_classes[0].class.contains("font-semibold"));
+        assert!(grid.cell_classes[0].class.contains("bg-[#e2e8f0]/25"));
+    }
+
+    #[test]
+    fn review_note_promotes_only_its_own_column_to_badge_renderer() {
+        let vp = OfficeSheetViewport {
+            doc_version: "v1".to_owned(),
+            sheet_index: 0,
+            sheet_name: "Orders".to_owned(),
+            row_start: 0,
+            col_start: 0,
+            row_count: 5,
+            col_count: 3,
+            total_rows: 5,
+            total_cols: 3,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            column_widths_pt: vec![100.0; 3],
+            row_heights_pt: vec![24.0; 5],
+            charts: Vec::new(),
+            selection_stats: None,
+            cells: vec![
+                sample_cell(0, 0, OfficeCellValueKind::Text, "A1"),
+                sample_cell(0, 1, OfficeCellValueKind::Text, "B1"),
+                sample_cell(0, 2, OfficeCellValueKind::Text, "C1"),
+            ],
+        };
+        let proposal = OfficeProposalSummary {
+            proposal_id: OfficeProposalId::new(),
+            author: "Agent".to_owned(),
+            note: Some("Update B1".to_owned()),
+            status: OfficeProposalStatus::Pending,
+            base_version: "v1".to_owned(),
+            hunks: vec![OfficeProposalChangeHunk {
+                anchor: "Orders!B1".to_owned(),
+                before_excerpt: "B1".to_owned(),
+                after_excerpt: "B1-updated".to_owned(),
+            }],
+            recalculated_cells: 0,
+            verify_report: None,
+        };
+        let note = OfficeReviewNote {
+            id: 1,
+            anchor: "Orders!B1".to_owned(),
+            target_label: "B1".to_owned(),
+            text: "Verify".to_owned(),
+            page_or_slide: None,
+            sheet_index: Some(0),
+        };
+        let snap = OfficeUiSnapshot {
+            document: Some(PtrEqArc::new(sample_doc(vec![proposal]))),
+            xlsx_viewport: Some(PtrEqArc::new(vp)),
+            review_notes: PtrEqArc::from_arc(Arc::from(vec![note])),
+            ..OfficeUiSnapshot::default()
+        };
+
+        let grid = prepare_grid_from_snapshot(&snap).expect("prepared grid");
+        assert_eq!(grid.badge_cols, vec![false, true, false]);
+        assert_eq!(grid.columns[0].cell_class.as_deref(), Some("px-2"));
+        assert!(grid.columns[1].cell_class.is_none());
+        assert_eq!(grid.columns[2].cell_class.as_deref(), Some("px-2"));
+    }
 }
