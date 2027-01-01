@@ -317,10 +317,8 @@ impl Render for ProjectPopoutCornerTrigger {
                 el.child(
                     div()
                         .rounded_md()
-                        .bg(theme.popover.opacity(0.94))
-                        .border_1()
-                        .border_color(theme.border.opacity(0.85))
-                        .when(theme.shadow, |card| card.shadow_sm())
+                        .bg(theme.secondary)
+                        .overflow_hidden()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             Button::new(ElementId::Name(
@@ -378,6 +376,7 @@ pub(crate) struct SessionPopoutWindow {
     workbench: WeakEntity<VibexWorkbench>,
     target: SessionPopoutTarget,
     always_on_top: bool,
+    closing: bool,
     window_title: String,
     focus_handle: FocusHandle,
     bot_nsh_state: Option<BotPopoutNshState>,
@@ -418,6 +417,7 @@ impl SessionPopoutWindow {
             workbench: workbench.downgrade(),
             target,
             always_on_top: false,
+            closing: false,
             window_title,
             focus_handle,
             bot_nsh_state,
@@ -431,6 +431,11 @@ impl SessionPopoutWindow {
     }
 
     fn request_dock_back(&mut self, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        cx.notify();
         let target = self.target.clone();
         let workbench = self.workbench.clone();
         // Defer so `SessionPopoutWindow` and its `Window` borrow finish
@@ -453,6 +458,12 @@ impl Render for SessionPopoutWindow {
                 .bg(cx.theme().background)
                 .into_any_element();
         };
+        if self.closing || !workbench.read(cx).session_popouts.is_open(&self.target) {
+            return v_flex()
+                .size_full()
+                .bg(cx.theme().background)
+                .into_any_element();
+        }
 
         let header = workbench.read(cx).resolve_popout_header_meta(&self.target);
         let desired_os_title = format!("{} — Vibex", header.title);
@@ -986,6 +997,8 @@ impl VibexWorkbench {
         let task = cx.spawn(async move |this, cx| {
             let opened = open_window.await;
             let host_view = host_slot.borrow_mut().take();
+            let mut handle_to_activate: Option<AnyWindowHandle> = None;
+            let mut handle_to_remove: Option<AnyWindowHandle> = None;
             let _ = this.update(cx, |wb, cx| {
                 wb.session_popouts.opening.remove(&target_key);
                 match (opened, host_view) {
@@ -998,20 +1011,30 @@ impl VibexWorkbench {
                                 host_view,
                             },
                         );
-                        let _ = any_handle.update(cx, |_, window, _| window.activate_window());
-                        cx.activate(true);
+                        handle_to_activate = Some(any_handle);
                     }
                     (Err(error), _) => {
                         eprintln!("failed to open Vibex session pop-out window: {error}");
                         wb.session_popouts.active_targets.remove(&target_key);
                     }
                     (Ok(handle), None) => {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        handle_to_remove = Some(handle.into());
                         wb.session_popouts.active_targets.remove(&target_key);
                     }
                 }
                 wb.sync_agent_streaming_surface_visibility();
                 cx.notify();
+            });
+            // Perform OS window activation/removal strictly outside `VibexWorkbench`'s
+            // entity borrow so synchronous platform activation callbacks never re-enter
+            // `VibexWorkbench::update`.
+            cx.update(|cx| {
+                if let Some(handle) = handle_to_activate {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    cx.activate(true);
+                } else if let Some(handle) = handle_to_remove {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
             });
         });
         self.session_popouts.opening.insert(target, task);
@@ -1024,22 +1047,32 @@ impl VibexWorkbench {
         target: &SessionPopoutTarget,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(entry) = self.session_popouts.windows.get(target) else {
+        let Some(handle) = self
+            .session_popouts
+            .windows
+            .get(target)
+            .map(|entry| entry.handle)
+        else {
             return false;
         };
-        let handle = entry.handle;
-        if handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-        {
-            cx.activate(true);
-            return true;
+        if !cx.windows().contains(&handle) {
+            // Stale window handle: drop it cleanly so a fresh window can open.
+            self.session_popouts.windows.remove(target);
+            self.session_popouts.active_targets.remove(target);
+            self.sync_agent_streaming_surface_visibility();
+            return false;
         }
-        // Stale window handle: drop it cleanly so a fresh window can open.
-        self.session_popouts.windows.remove(target);
-        self.session_popouts.active_targets.remove(target);
-        self.sync_agent_streaming_surface_visibility();
-        false
+        // Defer activation until `VibexWorkbench`'s lease ends so synchronous
+        // main-window deactivation callbacks never re-enter `VibexWorkbench`.
+        cx.defer(move |cx| {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                cx.activate(true);
+            }
+        });
+        true
     }
 
     /// Closes the pop-out window for `target`, brings the main Vibex window to
@@ -1052,25 +1085,53 @@ impl VibexWorkbench {
     ) {
         self.session_popouts.opening.remove(target);
         self.session_popouts.active_targets.remove(target);
-        if let Some(entry) = self.session_popouts.windows.remove(target) {
-            self.remove_session_popout_window(entry.handle, cx);
-        }
+        let popout_handle = self
+            .session_popouts
+            .windows
+            .remove(target)
+            .map(|entry| entry.handle);
         if let SessionPopoutTarget::ProjectSession(sid) = target {
             self.prepare_project_session_for_window_handoff(sid, cx);
         }
         self.sync_agent_streaming_surface_visibility();
         self.focus_popout_target_in_main_window(target, cx);
-        if self.window_handle.is_some() {
-            self.activate_workbench_window(cx);
-        } else {
-            let target_restore = target.clone();
-            let _ = crate::system_tray::restore_main_window_and_run(cx, move |workbench, _, cx| {
-                workbench.update(cx, |wb, cx| {
-                    wb.focus_popout_target_in_main_window(&target_restore, cx);
-                });
-            });
-        }
         cx.notify();
+
+        let closing_guard = self.session_popouts.closing_window_id.clone();
+        let main_handle = self.window_handle;
+        let target_restore = target.clone();
+        let weak_workbench = cx.weak_entity();
+        // Run OS window close + main-window activation/restore strictly after
+        // `VibexWorkbench`'s borrow ends: removing or activating a window can
+        // synchronously fire `observe_window_activation` (which updates
+        // `VibexWorkbench`), and `restore_main_window_and_run` runs inline when
+        // the window is already visible.
+        cx.defer(move |cx| {
+            if let Some(handle) = popout_handle {
+                closing_guard.set(Some(handle.window_id()));
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                closing_guard.set(None);
+            }
+            if let Some(handle) = main_handle
+                && handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok()
+            {
+                cx.activate(true);
+            } else {
+                if let Some(wb) = weak_workbench.upgrade() {
+                    wb.update(cx, |wb, _| {
+                        wb.window_handle = None;
+                    });
+                }
+                let _ =
+                    crate::system_tray::restore_main_window_and_run(cx, move |workbench, _, cx| {
+                        workbench.update(cx, |wb, cx| {
+                            wb.focus_popout_target_in_main_window(&target_restore, cx);
+                        });
+                    });
+            }
+        });
     }
 
     /// Handles an OS-initiated close of a session pop-out window. Releases the
@@ -1102,16 +1163,24 @@ impl VibexWorkbench {
     pub(crate) fn close_all_session_popouts(&mut self, cx: &mut Context<Self>) {
         self.session_popouts.opening.clear();
         self.session_popouts.active_targets.clear();
-        let entries: Vec<PopoutWindowEntry> = self
+        let handles: Vec<AnyWindowHandle> = self
             .session_popouts
             .windows
             .drain()
-            .map(|(_, entry)| entry)
+            .map(|(_, entry)| entry.handle)
             .collect();
-        for entry in entries {
-            self.remove_session_popout_window(entry.handle, cx);
-        }
         self.sync_agent_streaming_surface_visibility();
+        if handles.is_empty() {
+            return;
+        }
+        let closing_guard = self.session_popouts.closing_window_id.clone();
+        cx.defer(move |cx| {
+            for handle in handles {
+                closing_guard.set(Some(handle.window_id()));
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                closing_guard.set(None);
+            }
+        });
     }
 
     /// Re-targets a popped-out Direct Bot window when the user switches topics
@@ -1133,14 +1202,6 @@ impl VibexWorkbench {
         }
         self.session_popouts
             .rekey_bot_direct_topic(old_target, next_target, cx);
-    }
-
-    fn remove_session_popout_window(&self, handle: AnyWindowHandle, cx: &mut Context<Self>) {
-        self.session_popouts
-            .closing_window_id
-            .set(Some(handle.window_id()));
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
-        self.session_popouts.closing_window_id.set(None);
     }
 
     fn focus_popout_target_in_main_window(
