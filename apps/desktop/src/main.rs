@@ -657,6 +657,10 @@ fn run(raw_arguments: Vec<String>) {
             gpui_tokio::init(cx);
             vibex_remote_client::install_background_runtime(gpui_tokio::Tokio::handle(cx));
             gpui_component::init(cx);
+            gpui_base::TooltipDefaults::new()
+                .with_show_delay(std::time::Duration::from_millis(600))
+                .with_grace_period(std::time::Duration::ZERO)
+                .install(cx);
             // Linux windows suppress OS popup hosts in `platform::bounded_text`
             // so popovers render inside the main scene without Wayland/X11
             // surface artifacts. Tell gpui-base as well so menus and dropdowns

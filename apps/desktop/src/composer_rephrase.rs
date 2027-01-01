@@ -1585,21 +1585,32 @@ impl VibexWorkbench {
                 .as_ref()
                 .is_some_and(|rephrase| rephrase.open);
         let panel = open.then(|| self.render_rephrase_panel(&target, &scope, cx));
+        let rephrase_glyph = if let Some(path) =
+            crate::plugin_theme_visuals::themed_icon_path("composer_sparkle", cx.theme().is_dark())
+        {
+            composer_instrument_glyph(Icon::default().path(path), COMPOSER_SURFACE_GLYPH_SIZE, ink)
+        } else {
+            let icon_t = if ready {
+                motion::icon_hover_t(&hover_key)
+            } else {
+                0.0
+            };
+            composer_instrument_glyph(
+                crate::animated_icon::AnimatedIcon::new(
+                    crate::animated_icon::AnimatedIconKind::WandSparkles,
+                    icon_t,
+                ),
+                COMPOSER_SURFACE_GLYPH_SIZE,
+                ink,
+            )
+        };
         let trigger = Button::new(rephrase_element_id("composer-rephrase", &scope))
             .ghost()
             .compact()
             .size(px(seat))
             .rounded(px(seat / 2.0))
             .p(px(0.0))
-            .child(composer_instrument_glyph(
-                crate::plugin_theme_visuals::themed_icon(
-                    "composer_sparkle",
-                    cx.theme().is_dark(),
-                    || Icon::default().path(COMPOSER_REPHRASE_ICON),
-                ),
-                COMPOSER_SURFACE_GLYPH_SIZE,
-                ink,
-            ))
+            .child(rephrase_glyph)
             .tooltip(locale::text(
                 "Rephrase prompt with Helper AI",
                 "用辅助 AI 改写提示词",

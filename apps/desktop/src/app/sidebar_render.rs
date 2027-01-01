@@ -1049,14 +1049,23 @@ impl VibexWorkbench {
                         h_flex()
                             .items_center()
                             .gap_1()
-                            .child(
+                            .child(crate::animated_icon::hover_icon_wrapper(
+                                "sidebar-toolbar-icon:more",
+                                cx.entity_id(),
                                 Button::new("sidebar-toolbar-more")
                                     .small()
                                     .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
-                                    .icon(IconName::Ellipsis)
+                                    .p(px(0.0))
+                                    .child(
+                                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                                            crate::animated_icon::AnimatedIconKind::Ellipsis,
+                                            "sidebar-toolbar-icon:more",
+                                        )
+                                        .size(px(14.0)),
+                                    )
                                     .tooltip(locale::text("More", "更多", "更多"))
                                     .dropdown_menu(move |menu, window, cx| {
                                         Self::build_sidebar_toolbar_more_menu(
@@ -1068,7 +1077,7 @@ impl VibexWorkbench {
                                         )
                                     })
                                     .anchor(gpui::Anchor::TopRight),
-                            )
+                            ))
                             .child(
                                 // The Provider column puts its filter beside
                                 // the section it narrows; the same control
@@ -1078,37 +1087,68 @@ impl VibexWorkbench {
                                 // several postures, and the funnel stays lit
                                 // while the column is narrowed so the list
                                 // never looks shorter for no reason.
-                                self.render_sidebar_session_filter_popover(
-                                    session_filter_state,
-                                    cx,
+                                crate::animated_icon::hover_icon_wrapper(
+                                    "sidebar-toolbar-icon:filter",
+                                    cx.entity_id(),
+                                    self.render_sidebar_session_filter_popover(
+                                        session_filter_state,
+                                        cx,
+                                    ),
                                 ),
                             )
-                            .child(
+                            .child(crate::animated_icon::hover_icon_wrapper(
+                                "sidebar-toolbar-icon:collapse-all",
+                                cx.entity_id(),
                                 Button::new("sidebar-collapse-all")
                                     .small()
                                     .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
-                                    .icon(if collapse_is_restore {
-                                        sidebar_icon("icons/vibex/chevrons-left-right.svg")
-                                    } else {
-                                        sidebar_icon("icons/vibex/chevrons-right-left.svg")
-                                    })
+                                    .p(px(0.0))
+                                    .child(
+                                        crate::animated_icon::AnimatedIcon::new(
+                                            if collapse_is_restore {
+                                                crate::animated_icon::AnimatedIconKind::ChevronsLeftRight
+                                            } else {
+                                                crate::animated_icon::AnimatedIconKind::ChevronsRightLeft
+                                            },
+                                            if collapse_disabled {
+                                                0.0
+                                            } else {
+                                                motion::icon_hover_t(
+                                                    "sidebar-toolbar-icon:collapse-all",
+                                                )
+                                            },
+                                        )
+                                        .size(px(14.0)),
+                                    )
                                     .tooltip(collapse_label)
                                     .disabled(collapse_disabled)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_collapse_all_projects_for_toolbar(cx)
                                     })),
-                            )
-                            .child(
+                            ))
+                            .child(crate::animated_icon::hover_icon_wrapper(
+                                "sidebar-toolbar-icon:locate",
+                                cx.entity_id(),
                                 Button::new("sidebar-locate-session")
                                     .small()
                                     .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
-                                    .icon(sidebar_icon("icons/vibex/crosshair.svg"))
+                                    .p(px(0.0))
+                                    .child(if cx.reduce_motion() || self.selected_session_id.is_none() {
+                                        sidebar_icon("icons/vibex/crosshair.svg").into_any_element()
+                                    } else {
+                                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                                            crate::animated_icon::AnimatedIconKind::Crosshair,
+                                            "sidebar-toolbar-icon:locate",
+                                        )
+                                        .size(px(14.0))
+                                        .into_any_element()
+                                    })
                                     .tooltip(locale::text(
                                         "Locate Current Session",
                                         "定位当前会话",
@@ -1118,16 +1158,31 @@ impl VibexWorkbench {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.locate_selected_session(window, cx)
                                     })),
-                            )
+                            ))
                             .when(!is_grouped_mode, |this| {
-                                this.child(
+                                this.child(crate::animated_icon::hover_icon_wrapper(
+                                    "sidebar-toolbar-icon:new-project",
+                                    cx.entity_id(),
                                     Button::new("sidebar-new-project")
                                         .small()
                                         .with_variant(sidebar_ghost_variant(cx))
                                         .compact()
                                         .w(px(28.0))
                                         .h(px(28.0))
-                                        .icon(IconName::Plus)
+                                        .p(px(0.0))
+                                        .child(
+                                            crate::animated_icon::AnimatedIcon::new(
+                                                crate::animated_icon::AnimatedIconKind::Plus,
+                                                if new_project_disabled {
+                                                    0.0
+                                                } else {
+                                                    motion::icon_hover_t(
+                                                        "sidebar-toolbar-icon:new-project",
+                                                    )
+                                                },
+                                            )
+                                            .size(px(14.0)),
+                                        )
                                         .tooltip(strings.sidebar_new_project)
                                         .disabled(new_project_disabled)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1144,7 +1199,7 @@ impl VibexWorkbench {
                                                 this.open_new_project_session(window, cx);
                                             }
                                         })),
-                                )
+                                ))
                             }),
                     ),
             )

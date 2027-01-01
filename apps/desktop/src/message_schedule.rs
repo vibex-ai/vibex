@@ -833,6 +833,11 @@ impl VibexWorkbench {
                 self.message_schedule_popover_id(&target)
             )
         });
+        let sized_icon_t = if enabled {
+            sized_hover_key.as_deref().map_or(0.0, motion::icon_hover_t)
+        } else {
+            0.0
+        };
         let sized_ink = size.map(|_| {
             composer_instrument_ink(
                 sized_hover_key.as_deref().map_or(0.0, motion::hover_t),
@@ -850,7 +855,10 @@ impl VibexWorkbench {
                         .size(px(size))
                         .p(px(0.0))
                         .child(composer_instrument_glyph(
-                            Icon::default().path(CLOCK_ICON),
+                            crate::animated_icon::AnimatedIcon::new(
+                                crate::animated_icon::AnimatedIconKind::Clock,
+                                sized_icon_t,
+                            ),
                             glyph,
                             ink,
                         ))

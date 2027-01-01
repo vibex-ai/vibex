@@ -443,7 +443,14 @@ impl VibexWorkbench {
             .flex()
             .justify_center()
             .on_hover(cx.listener(|this, hovered, _, cx| {
+                motion::set_hover(
+                    "activity-rail-icon:projects",
+                    *hovered,
+                    cx.reduce_motion(),
+                    cx.entity_id(),
+                );
                 this.handle_sidebar_hover(SidebarHoverSource::RailProjects, *hovered, cx);
+                cx.notify();
             }))
             .child(
                 Button::new("activity-rail-projects")
@@ -455,7 +462,13 @@ impl VibexWorkbench {
                     .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
                     .selected(projects_selected)
                     .tooltip(projects_tip)
-                    .child(sidebar_icon("icons/vibex/message-square.svg").size(px(17.0)))
+                    .child(
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            crate::animated_icon::AnimatedIconKind::MessageSquare,
+                            "activity-rail-icon:projects",
+                        )
+                        .size(px(17.0)),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.activate_projects_domain_from_rail(cx);
                     })),
@@ -484,7 +497,14 @@ impl VibexWorkbench {
                 .flex()
                 .justify_center()
                 .on_hover(cx.listener(|this, hovered, _, cx| {
+                    motion::set_hover(
+                        "activity-rail-icon:bots",
+                        *hovered,
+                        cx.reduce_motion(),
+                        cx.entity_id(),
+                    );
                     this.handle_sidebar_hover(SidebarHoverSource::RailBots, *hovered, cx);
+                    cx.notify();
                 }))
                 .child(
                     div()
@@ -500,7 +520,11 @@ impl VibexWorkbench {
                                 .selected(bots_selected)
                                 .tooltip(bots_tip)
                                 .child(
-                                    sidebar_icon("icons/vibex/bot-circle-fill.svg").size(px(16.0)),
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::BotCircleFill,
+                                        "activity-rail-icon:bots",
+                                    )
+                                    .size(px(16.0)),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.activate_bots_domain_from_rail(cx);
@@ -523,7 +547,9 @@ impl VibexWorkbench {
 
         let mut top_stack = v_flex().w_full().items_center().gap(px(5.0));
         if show_new_session {
-            top_stack = top_stack.child(
+            top_stack = top_stack.child(crate::animated_icon::hover_icon_wrapper(
+                "activity-rail-icon:new-session",
+                cx.entity_id(),
                 Button::new("activity-rail-new-session")
                     .small()
                     .with_variant(btn_variant)
@@ -532,7 +558,13 @@ impl VibexWorkbench {
                     .px_0()
                     .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
                     .tooltip(new_label)
-                    .child(Icon::new(IconName::Plus).size(px(17.0)))
+                    .child(
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            crate::animated_icon::AnimatedIconKind::Plus,
+                            "activity-rail-icon:new-session",
+                        )
+                        .size(px(17.0)),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.ui_state.bot_sidebar.enabled && this.bot_shell.bot_mode {
                             this.open_create_bot_for_sidebar_target(cx);
@@ -544,7 +576,7 @@ impl VibexWorkbench {
                             this.open_new_session(None, window, cx);
                         }
                     })),
-            );
+            ));
         }
 
         match self.ui_state.workbench.sidebar_mode_tab_order {
@@ -581,7 +613,8 @@ impl VibexWorkbench {
 
         for (visible_index, item) in page_items {
             let menu_entity = cx.weak_entity();
-            let (btn_id, label_str, selected, icon_el, badge_count, badge_color): (
+            let (btn_id, hover_key, label_str, selected, icon_el, badge_count, badge_color): (
+                &'static str,
                 &'static str,
                 &'static str,
                 bool,
@@ -595,47 +628,73 @@ impl VibexWorkbench {
                     } else {
                         0
                     };
+                    let hover_key = "activity-rail-icon:config-center";
                     (
                         "activity-rail-config-center",
+                        hover_key,
                         strings.sidebar_providers,
                         management_selected,
-                        sidebar_icon("icons/vibex/extensions.svg")
-                            .size(px(17.0))
-                            .into_any_element(),
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            crate::animated_icon::AnimatedIconKind::Extensions,
+                            hover_key,
+                        )
+                        .size(px(17.0))
+                        .into_any_element(),
                         count,
                         cx.theme().success,
                     )
                 }
-                SidebarTopNavItem::UsageStatistics => (
-                    "activity-rail-usage",
-                    locale::text("Usage Statistics", "用量统计", "用量統計"),
-                    usage_selected,
-                    sidebar_icon("icons/vibex/speedometer.svg")
+                SidebarTopNavItem::UsageStatistics => {
+                    let hover_key = "activity-rail-icon:usage";
+                    (
+                        "activity-rail-usage",
+                        hover_key,
+                        locale::text("Usage Statistics", "用量统计", "用量統計"),
+                        usage_selected,
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            crate::animated_icon::AnimatedIconKind::Speedometer,
+                            hover_key,
+                        )
                         .size(px(17.0))
                         .into_any_element(),
-                    0,
-                    cx.theme().primary,
-                ),
-                SidebarTopNavItem::RepoHub => (
-                    "activity-rail-repo-hub",
-                    locale::text("Repo Hub", "仓库中心", "倉庫中心"),
-                    forge_selected,
-                    sidebar_icon("icons/vibex/git-branch.svg")
+                        0,
+                        cx.theme().primary,
+                    )
+                }
+                SidebarTopNavItem::RepoHub => {
+                    let hover_key = "activity-rail-icon:repo-hub";
+                    (
+                        "activity-rail-repo-hub",
+                        hover_key,
+                        locale::text("Repo Hub", "仓库中心", "倉庫中心"),
+                        forge_selected,
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            crate::animated_icon::AnimatedIconKind::GitBranch,
+                            hover_key,
+                        )
                         .size(px(17.0))
                         .into_any_element(),
-                    0,
-                    cx.theme().primary,
-                ),
-                SidebarTopNavItem::Workflows => (
-                    "activity-rail-workflows",
-                    locale::text("Workflows", "工作流", "工作流"),
-                    workflows_selected,
-                    sidebar_icon("icons/vibex/workflow.svg")
+                        0,
+                        cx.theme().primary,
+                    )
+                }
+                SidebarTopNavItem::Workflows => {
+                    let hover_key = "activity-rail-icon:workflows";
+                    (
+                        "activity-rail-workflows",
+                        hover_key,
+                        locale::text("Workflows", "工作流", "工作流"),
+                        workflows_selected,
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            crate::animated_icon::AnimatedIconKind::Workflow,
+                            hover_key,
+                        )
                         .size(px(17.0))
                         .into_any_element(),
-                    self.workflow_running_count,
-                    cx.theme().primary,
-                ),
+                        self.workflow_running_count,
+                        cx.theme().primary,
+                    )
+                }
                 SidebarTopNavItem::NewSession => continue,
             };
 
@@ -665,6 +724,7 @@ impl VibexWorkbench {
                 div()
                     .id(SharedString::from(format!("{btn_id}-slot")))
                     .relative()
+                    .on_hover(motion::hover_listener(cx.entity_id(), hover_key))
                     .context_menu(move |menu, window, cx| {
                         Self::build_sidebar_top_nav_menu(
                             menu,
@@ -705,7 +765,9 @@ impl VibexWorkbench {
         let bottom_stack = v_flex().items_center().gap(px(5.0)).child(
             div()
                 .relative()
-                .child(
+                .child(crate::animated_icon::hover_icon_wrapper(
+                    "activity-rail-icon:settings",
+                    cx.entity_id(),
                     Button::new("activity-rail-settings")
                         .small()
                         .with_variant(btn_variant)
@@ -714,11 +776,17 @@ impl VibexWorkbench {
                         .px_0()
                         .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
                         .tooltip(strings.open_settings)
-                        .child(Icon::new(IconName::Settings).size(px(17.0)))
+                        .child(
+                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                crate::animated_icon::AnimatedIconKind::Settings,
+                                "activity-rail-icon:settings",
+                            )
+                            .size(px(17.0)),
+                        )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_settings(window, cx);
                         })),
-                )
+                ))
                 .when(show_update_dot, |this| {
                     this.child(
                         div()

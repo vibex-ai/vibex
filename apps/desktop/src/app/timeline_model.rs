@@ -1446,8 +1446,31 @@ pub(in crate::app) fn composer_instrument_ink(hover: f32, rest: f32, cx: &App) -
 /// glyph at three quarters of the button and tints it with the button's own
 /// foreground — which a ghost button keeps unchanged under the pointer — so the
 /// mark is a child that carries the fade's ink itself.
-pub(in crate::app) fn composer_instrument_glyph(icon: Icon, size: f32, ink: Hsla) -> AnyElement {
-    icon.size(px(size)).text_color(ink).into_any_element()
+/// A glyph that [`composer_instrument_glyph`] can size and tint for a Composer
+/// instrument seat — either a static kit [`Icon`] or a hover-animated
+/// [`crate::animated_icon::AnimatedIcon`].
+pub(in crate::app) trait ComposerGlyphSource {
+    fn into_composer_glyph(self, size: f32, ink: Hsla) -> AnyElement;
+}
+
+impl ComposerGlyphSource for Icon {
+    fn into_composer_glyph(self, size: f32, ink: Hsla) -> AnyElement {
+        self.size(px(size)).text_color(ink).into_any_element()
+    }
+}
+
+impl ComposerGlyphSource for crate::animated_icon::AnimatedIcon {
+    fn into_composer_glyph(self, size: f32, ink: Hsla) -> AnyElement {
+        self.size(px(size)).text_color(ink).into_any_element()
+    }
+}
+
+pub(in crate::app) fn composer_instrument_glyph(
+    icon: impl ComposerGlyphSource,
+    size: f32,
+    ink: Hsla,
+) -> AnyElement {
+    icon.into_composer_glyph(size, ink)
 }
 
 /// Wraps one Composer instrument in the element that carries its hover fade.

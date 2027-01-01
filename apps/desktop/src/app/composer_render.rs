@@ -822,11 +822,18 @@ impl VibexWorkbench {
         // rest, the foreground's own ink while the wrapper reports hover. The
         // wrapper is what listens, because the tooltip below owns the button's
         // one hover listener.
+        let terminal_hover_key = COMPOSER_TERMINAL_HOVER_KEY;
+        let terminal_disabled = self.agent_action_pending || self.view_session_id.is_none();
         let ink = composer_instrument_ink(
-            motion::hover_t(COMPOSER_TERMINAL_HOVER_KEY),
+            motion::hover_t(terminal_hover_key),
             COMPOSER_FOOTER_INSTRUMENT_REST_INK,
             cx,
         );
+        let terminal_icon_t = if terminal_disabled {
+            0.0
+        } else {
+            motion::icon_hover_t(terminal_hover_key)
+        };
         composer_instrument_hover_target(
             COMPOSER_TERMINAL_HOVER_KEY,
             cx.entity_id(),
@@ -841,7 +848,10 @@ impl VibexWorkbench {
                 // sized twin for the same rule.
                 .p(px(0.0))
                 .child(composer_instrument_glyph(
-                    Icon::new(IconName::SquareTerminal),
+                    crate::animated_icon::AnimatedIcon::new(
+                        crate::animated_icon::AnimatedIconKind::SquareTerminal,
+                        terminal_icon_t,
+                    ),
                     glyph,
                     ink,
                 ))

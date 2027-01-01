@@ -9751,6 +9751,8 @@ impl VibexWorkbench {
         let toggle_identity = identity.clone();
         let button_identity = identity.clone();
         let dismiss_identity = identity.clone();
+        let plan_expand_key = format!("composer-plan-icon:expand:{}", session_id.as_str());
+        let plan_dismiss_key = format!("composer-plan-icon:dismiss:{}", session_id.as_str());
         let summary = h_flex()
             .id("composer-plan-summary")
             .w_full()
@@ -9825,17 +9827,26 @@ impl VibexWorkbench {
                     })
                     .child(progress_label),
             )
-            .child(
+            .child(crate::animated_icon::hover_icon_wrapper(
+                plan_expand_key.clone(),
+                cx.entity_id(),
                 Button::new("toggle-composer-plan-expanded")
                     .xsmall()
                     .ghost()
                     .compact()
                     .size(px(28.0))
-                    .icon(if expanded {
-                        IconName::Minimize
-                    } else {
-                        IconName::Maximize
-                    })
+                    .p(px(0.0))
+                    .child(
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            if expanded {
+                                crate::animated_icon::AnimatedIconKind::Minimize
+                            } else {
+                                crate::animated_icon::AnimatedIconKind::Maximize
+                            },
+                            &plan_expand_key,
+                        )
+                        .size(px(12.0)),
+                    )
                     .tooltip(if expanded {
                         locale::text("Collapse plan", "折叠计划", "摺疊計劃")
                     } else {
@@ -9855,14 +9866,23 @@ impl VibexWorkbench {
                             cx.notify();
                         }
                     })),
-            )
-            .child(
+            ))
+            .child(crate::animated_icon::hover_icon_wrapper(
+                plan_dismiss_key.clone(),
+                cx.entity_id(),
                 Button::new("dismiss-composer-plan")
                     .xsmall()
                     .ghost()
                     .compact()
                     .size(px(28.0))
-                    .icon(IconName::Close)
+                    .p(px(0.0))
+                    .child(
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            crate::animated_icon::AnimatedIconKind::Close,
+                            &plan_dismiss_key,
+                        )
+                        .size(px(12.0)),
+                    )
                     .tooltip(locale::text("Close plan", "关闭计划", "關閉計劃"))
                     .on_click(cx.listener({
                         let plan_session_id = Some(session_id.clone());
@@ -9879,7 +9899,7 @@ impl VibexWorkbench {
                             cx.notify();
                         }
                     })),
-            )
+            ))
             .when(!expanded, |this| {
                 this.tooltip(move |window, cx| {
                     Tooltip::element({
@@ -11163,16 +11183,24 @@ impl VibexWorkbench {
         // ink under it. Both densities share one fade key per control, so a
         // draft that flips density under the pointer keeps the highlight it had
         // instead of losing it with the rebuilt button.
+        let attach_hover_key = COMPOSER_ATTACH_HOVER_KEY;
         let attach_ink = composer_instrument_ink(
-            motion::hover_t(COMPOSER_ATTACH_HOVER_KEY),
+            motion::hover_t(attach_hover_key),
             COMPOSER_ROW_INSTRUMENT_REST_INK,
             cx,
         );
+        let attach_icon_t = if self.agent_action_pending {
+            0.0
+        } else {
+            motion::icon_hover_t(attach_hover_key)
+        };
+        let expand_hover_key = COMPOSER_EXPAND_HOVER_KEY;
         let expand_ink = composer_instrument_ink(
-            motion::hover_t(COMPOSER_EXPAND_HOVER_KEY),
+            motion::hover_t(expand_hover_key),
             COMPOSER_ROW_INSTRUMENT_REST_INK,
             cx,
         );
+        let expand_icon_t = motion::icon_hover_t(expand_hover_key);
         // The surface's height glides to the height its content asks for. The
         // decision above commits the final layout at once — the caret and the
         // draft survive — while the box the reader sees sweeps between the
@@ -12211,8 +12239,10 @@ impl VibexWorkbench {
                                                         COMPOSER_SLIM_ROW_CONTROL_SIZE / 2.0,
                                                     ))
                                                     .child(composer_instrument_glyph(
-                                                        Icon::default()
-                                                            .path("icons/vibex/paperclip.svg"),
+                                                        crate::animated_icon::AnimatedIcon::new(
+                                                            crate::animated_icon::AnimatedIconKind::Paperclip,
+                                                            attach_icon_t,
+                                                        ),
                                                         COMPOSER_SURFACE_GLYPH_SIZE,
                                                         attach_ink,
                                                     ))
@@ -12247,11 +12277,14 @@ impl VibexWorkbench {
                                                         COMPOSER_SLIM_ROW_CONTROL_SIZE / 2.0,
                                                     ))
                                                     .child(composer_instrument_glyph(
-                                                        if self.composer_expanded {
-                                                            Icon::new(IconName::Minimize)
-                                                        } else {
-                                                            Icon::new(IconName::Maximize)
-                                                        },
+                                                        crate::animated_icon::AnimatedIcon::new(
+                                                            if self.composer_expanded {
+                                                                crate::animated_icon::AnimatedIconKind::Minimize
+                                                            } else {
+                                                                crate::animated_icon::AnimatedIconKind::Maximize
+                                                            },
+                                                            expand_icon_t,
+                                                        ),
                                                         COMPOSER_SURFACE_GLYPH_SIZE,
                                                         expand_ink,
                                                     ))
@@ -12309,11 +12342,14 @@ impl VibexWorkbench {
                                                     .size(px(COMPOSER_TRAILING_CONTROL_SIZE))
                                                     .p(px(0.0))
                                                     .child(composer_instrument_glyph(
-                                                        if self.composer_expanded {
-                                                            Icon::new(IconName::Minimize)
-                                                        } else {
-                                                            Icon::new(IconName::Maximize)
-                                                        },
+                                                        crate::animated_icon::AnimatedIcon::new(
+                                                            if self.composer_expanded {
+                                                                crate::animated_icon::AnimatedIconKind::Minimize
+                                                            } else {
+                                                                crate::animated_icon::AnimatedIconKind::Maximize
+                                                            },
+                                                            expand_icon_t,
+                                                        ),
                                                         COMPOSER_SURFACE_GLYPH_SIZE,
                                                         expand_ink,
                                                     ))
@@ -12389,8 +12425,10 @@ impl VibexWorkbench {
                                                     .size(px(primary_action_size))
                                                     .rounded(px(primary_action_size / 2.0))
                                                     .child(composer_instrument_glyph(
-                                                        Icon::default()
-                                                            .path("icons/vibex/paperclip.svg"),
+                                                        crate::animated_icon::AnimatedIcon::new(
+                                                            crate::animated_icon::AnimatedIconKind::Paperclip,
+                                                            attach_icon_t,
+                                                        ),
                                                         COMPOSER_SURFACE_GLYPH_SIZE,
                                                         attach_ink,
                                                     ))

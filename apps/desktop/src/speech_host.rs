@@ -12,7 +12,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, SharedString, Task, div, px};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, StyledExt as _,
+    ActiveTheme as _, Disableable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     notification::NotificationType,
@@ -34,7 +34,6 @@ use super::{
 use crate::hint_layer::{self, hint_notification};
 
 const COMPOSER_SPEECH_HOVER_KEY: &str = "composer-speech-hover:";
-const COMPOSER_SPEECH_ICON: &str = "icons/vibex/audio-lines.svg";
 
 /// Workbench-owned reactive mirror of [`vibex_speech::SpeechService`].
 #[derive(Default)]
@@ -1063,7 +1062,14 @@ impl VibexWorkbench {
                     .rounded(px(seat / 2.0))
                     .p(px(0.0))
                     .child(composer_instrument_glyph(
-                        Icon::default().path(COMPOSER_SPEECH_ICON),
+                        crate::animated_icon::AnimatedIcon::new(
+                            crate::animated_icon::AnimatedIconKind::AudioLines,
+                            if ready {
+                                motion::icon_hover_t(&hover_key)
+                            } else {
+                                0.0
+                            },
+                        ),
                         COMPOSER_SURFACE_GLYPH_SIZE,
                         ink,
                     ))

@@ -3921,51 +3921,85 @@ impl VibexWorkbench {
                         continue;
                     }
                     let button = match activity {
-                        RightRailActivity::Editor => {
-                            right_rail_activity_button("activity-preview", activity.icon())
+                        RightRailActivity::Editor => crate::animated_icon::hover_icon_wrapper(
+                            "right-rail-icon:editor",
+                            cx.entity_id(),
+                            Button::new("activity-preview")
+                                .ghost()
+                                .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+                                .p(px(0.0))
+                                .child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::SidebarRight {
+                                            open: preview_open,
+                                        },
+                                        "right-rail-icon:editor",
+                                    )
+                                    .size(px(16.0)),
+                                )
                                 .tooltip(if preview_open {
                                     locale::text("Collapse editor", "收起编辑器", "收起編輯器")
                                 } else {
                                     locale::text("Open editor", "打开编辑器", "開啟編輯器")
                                 })
                                 .selected(preview_open)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
-                                .into_any_element()
-                        }
-                        RightRailActivity::Files => right_rail_activity_button(
-                            "activity-files",
-                            right_rail_mode_icon(RightRailMode::Files),
-                        )
-                        .tooltip(locale::text("Files", "文件", "檔案"))
-                        .selected(
-                            panel_open
-                                && !self.child_agent_panel_active
-                                && !self.computer_panel_active
-                                && !self.phone_panel.active
-                                && self.plugin_slots.active_right_rail.is_none()
-                                && active_mode == RightRailMode::Files,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_right_rail_mode(RightRailMode::Files, cx)
-                        }))
-                        .into_any_element(),
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
+                        ),
+                        RightRailActivity::Files => crate::animated_icon::hover_icon_wrapper(
+                            "right-rail-icon:files",
+                            cx.entity_id(),
+                            Button::new("activity-files")
+                                .ghost()
+                                .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+                                .p(px(0.0))
+                                .child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::Folder,
+                                        "right-rail-icon:files",
+                                    )
+                                    .size(px(16.0)),
+                                )
+                                .tooltip(locale::text("Files", "文件", "檔案"))
+                                .selected(
+                                    panel_open
+                                        && !self.child_agent_panel_active
+                                        && !self.computer_panel_active
+                                        && !self.phone_panel.active
+                                        && self.plugin_slots.active_right_rail.is_none()
+                                        && active_mode == RightRailMode::Files,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_right_rail_mode(RightRailMode::Files, cx)
+                                })),
+                        ),
                         RightRailActivity::Git => {
-                            let git = right_rail_activity_button(
-                                "activity-git",
-                                right_rail_mode_icon(RightRailMode::Git),
-                            )
-                            .tooltip("Git")
-                            .selected(
-                                panel_open
-                                    && !self.child_agent_panel_active
-                                    && !self.computer_panel_active
-                                    && !self.phone_panel.active
-                                    && self.plugin_slots.active_right_rail.is_none()
-                                    && active_mode == RightRailMode::Git,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_right_rail_mode(RightRailMode::Git, cx)
-                            }));
+                            let git = crate::animated_icon::hover_icon_wrapper(
+                                "right-rail-icon:git",
+                                cx.entity_id(),
+                                Button::new("activity-git")
+                                    .ghost()
+                                    .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+                                    .p(px(0.0))
+                                    .child(
+                                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                                            crate::animated_icon::AnimatedIconKind::GitBranch,
+                                            "right-rail-icon:git",
+                                        )
+                                        .size(px(16.0)),
+                                    )
+                                    .tooltip("Git")
+                                    .selected(
+                                        panel_open
+                                            && !self.child_agent_panel_active
+                                            && !self.computer_panel_active
+                                            && !self.phone_panel.active
+                                            && self.plugin_slots.active_right_rail.is_none()
+                                            && active_mode == RightRailMode::Git,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_right_rail_mode(RightRailMode::Git, cx)
+                                    })),
+                            );
                             div()
                                 .relative()
                                 .child(git)
@@ -3974,39 +4008,60 @@ impl VibexWorkbench {
                                 })
                                 .into_any_element()
                         }
-                        RightRailActivity::ChildAgents => right_rail_activity_button(
-                            "activity-child-agents",
-                            Icon::new(IconName::Bot),
-                        )
-                        .tooltip(locale::text(
-                            "Child Agent timelines",
-                            "子 Agent 时间线",
-                            "子 Agent 時間線",
-                        ))
-                        .selected(panel_open && self.child_agent_panel_active)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_child_agent_panel(cx)))
-                        .into_any_element(),
+                        RightRailActivity::ChildAgents => crate::animated_icon::hover_icon_wrapper(
+                            "right-rail-icon:child-agents",
+                            cx.entity_id(),
+                            Button::new("activity-child-agents")
+                                .ghost()
+                                .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+                                .p(px(0.0))
+                                .child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::Bot,
+                                        "right-rail-icon:child-agents",
+                                    )
+                                    .size(px(16.0)),
+                                )
+                                .tooltip(locale::text(
+                                    "Child Agent timelines",
+                                    "子 Agent 时间线",
+                                    "子 Agent 時間線",
+                                ))
+                                .selected(panel_open && self.child_agent_panel_active)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_child_agent_panel(cx)),
+                                ),
+                        ),
                         RightRailActivity::SideChat => {
                             let menu_entity = cx.weak_entity();
                             let delete_side_chat_id = side_chat_session_id.clone();
                             div()
                                 .id("activity-side-chat-wrap")
+                                .on_hover(motion::hover_listener(
+                                    cx.entity_id(),
+                                    "right-rail-icon:side-chat",
+                                ))
                                 .child(
-                                    right_rail_activity_button(
-                                        "activity-side-chat",
-                                        RightRailActivity::SideChat.icon(),
-                                    )
-                                    .tooltip(if side_chat_active {
-                                        locale::text("Collapse side chat", "收起侧聊", "收起側聊")
-                                    } else {
-                                        locale::text("Side Chat", "侧聊", "側聊")
-                                    })
-                                    .selected(side_chat_active)
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
+                                    Button::new("activity-side-chat")
+                                        .ghost()
+                                        .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+                                        .p(px(0.0))
+                                        .child(
+                                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                crate::animated_icon::AnimatedIconKind::MessageSquare,
+                                                "right-rail-icon:side-chat",
+                                            )
+                                            .size(px(16.0)),
+                                        )
+                                        .tooltip(if side_chat_active {
+                                            locale::text("Collapse side chat", "收起侧聊", "收起側聊")
+                                        } else {
+                                            locale::text("Side Chat", "侧聊", "側聊")
+                                        })
+                                        .selected(side_chat_active)
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_side_chat_for_selected(window, cx)
-                                        },
-                                    )),
+                                        })),
                                 )
                                 .context_menu(move |menu, _, _| {
                                     let toggle_entity = menu_entity.clone();
@@ -4050,38 +4105,62 @@ impl VibexWorkbench {
                                 })
                                 .into_any_element()
                         }
-                        RightRailActivity::Computer => right_rail_activity_button(
-                            "activity-computer",
-                            RightRailActivity::Computer.icon(),
-                        )
-                        .tooltip(if panel_open && self.computer_panel_active {
-                            locale::text(
-                                "Collapse computer preview",
-                                "收起电脑控制预览",
-                                "收起電腦控制預覽",
-                            )
-                        } else {
-                            locale::text("Computer preview", "电脑控制预览", "電腦控制預覽")
-                        })
-                        .selected(panel_open && self.computer_panel_active)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_computer_rail_panel(cx)))
-                        .into_any_element(),
-                        RightRailActivity::Phone => right_rail_activity_button(
-                            "activity-phone",
-                            RightRailActivity::Phone.icon(),
-                        )
-                        .tooltip(if panel_open && self.phone_panel.active {
-                            locale::text(
-                                "Collapse phone preview",
-                                "收起手机控制预览",
-                                "收起手機控制預覽",
-                            )
-                        } else {
-                            locale::text("Phone preview", "手机控制预览", "手機控制預覽")
-                        })
-                        .selected(panel_open && self.phone_panel.active)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_phone_rail_panel(cx)))
-                        .into_any_element(),
+                        RightRailActivity::Computer => crate::animated_icon::hover_icon_wrapper(
+                            "right-rail-icon:computer",
+                            cx.entity_id(),
+                            Button::new("activity-computer")
+                                .ghost()
+                                .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+                                .p(px(0.0))
+                                .child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::Monitor,
+                                        "right-rail-icon:computer",
+                                    )
+                                    .size(px(16.0)),
+                                )
+                                .tooltip(if panel_open && self.computer_panel_active {
+                                    locale::text(
+                                        "Collapse computer preview",
+                                        "收起电脑控制预览",
+                                        "收起電腦控制預覽",
+                                    )
+                                } else {
+                                    locale::text("Computer preview", "电脑控制预览", "電腦控制預覽")
+                                })
+                                .selected(panel_open && self.computer_panel_active)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_computer_rail_panel(cx)
+                                })),
+                        ),
+                        RightRailActivity::Phone => crate::animated_icon::hover_icon_wrapper(
+                            "right-rail-icon:phone",
+                            cx.entity_id(),
+                            Button::new("activity-phone")
+                                .ghost()
+                                .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+                                .p(px(0.0))
+                                .child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::Smartphone,
+                                        "right-rail-icon:phone",
+                                    )
+                                    .size(px(16.0)),
+                                )
+                                .tooltip(if panel_open && self.phone_panel.active {
+                                    locale::text(
+                                        "Collapse phone preview",
+                                        "收起手机控制预览",
+                                        "收起手機控制預覽",
+                                    )
+                                } else {
+                                    locale::text("Phone preview", "手机控制预览", "手機控制預覽")
+                                })
+                                .selected(panel_open && self.phone_panel.active)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_phone_rail_panel(cx)),
+                                ),
+                        ),
                     };
                     (
                         SharedString::from(format!("right-rail-activity-slot-{}", activity.id())),
@@ -11377,7 +11456,21 @@ impl VibexWorkbench {
         };
         // One glyph in both states: the rail beside it already shows whether the
         // sidebar is open, and the tooltip names the action.
-        let sidebar_toggle_icon = Icon::default().path("icons/vibex/sidebar-left.svg");
+        let sidebar_toggle_icon: AnyElement = if cx.reduce_motion() {
+            Icon::default()
+                .path("icons/vibex/sidebar-left.svg")
+                .size(px(TITLE_BAR_CONTROL_ICON_SIZE))
+                .into_any_element()
+        } else {
+            crate::animated_icon::AnimatedIcon::for_hover_key(
+                crate::animated_icon::AnimatedIconKind::SidebarLeft {
+                    open: sidebar_selected,
+                },
+                "titlebar-icon:toggle-sidebar",
+            )
+            .size(px(TITLE_BAR_CONTROL_ICON_SIZE))
+            .into_any_element()
+        };
         let is_linux = cfg!(target_os = "linux");
         let is_macos = cfg!(target_os = "macos");
         let is_web = cfg!(target_family = "wasm");
@@ -11555,11 +11648,18 @@ impl VibexWorkbench {
                                         div()
                                             .id("toggle-sidebar-hover-trigger")
                                             .on_hover(cx.listener(|this, hovered, _, cx| {
+                                                motion::set_hover(
+                                                    "titlebar-icon:toggle-sidebar",
+                                                    *hovered,
+                                                    cx.reduce_motion(),
+                                                    cx.entity_id(),
+                                                );
                                                 this.handle_sidebar_hover(
                                                     SidebarHoverSource::TitleToggle,
                                                     *hovered,
                                                     cx,
-                                                )
+                                                );
+                                                cx.notify();
                                             }))
                                             .child(
                                                 Button::new("toggle-sidebar")
@@ -11569,11 +11669,7 @@ impl VibexWorkbench {
                                                     .size(px(TITLE_BAR_CONTROL_SIZE))
                                                     .px_0()
                                                     .tooltip(sidebar_tooltip)
-                                                    .child(
-                                                        sidebar_toggle_icon.size(px(
-                                                            TITLE_BAR_CONTROL_ICON_SIZE,
-                                                        )),
-                                                    )
+                                                    .child(sidebar_toggle_icon)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.toggle_sidebar(cx)
                                                     })),
@@ -11588,7 +11684,9 @@ impl VibexWorkbench {
                                                 .when(activity_rail_docked && !is_macos, |row| {
                                                     row.pl(px(8.0))
                                                 })
-                                                .child(
+                                                .child(crate::animated_icon::hover_icon_wrapper(
+                                                    "titlebar-icon:navigate-back",
+                                                    cx.entity_id(),
                                                     Button::new("navigate-back")
                                                         .small()
                                                         .with_variant(
@@ -11600,17 +11698,27 @@ impl VibexWorkbench {
                                                         .tooltip(strings.go_back)
                                                         .disabled(!can_go_back)
                                                         .child(
-                                                            Icon::new(IconName::ArrowLeft).size(px(
-                                                                TITLE_BAR_CONTROL_ICON_SIZE,
-                                                            )),
+                                                            crate::animated_icon::AnimatedIcon::new(
+                                                                crate::animated_icon::AnimatedIconKind::ArrowLeft,
+                                                                if can_go_back {
+                                                                    motion::icon_hover_t(
+                                                                        "titlebar-icon:navigate-back",
+                                                                    )
+                                                                } else {
+                                                                    0.0
+                                                                },
+                                                            )
+                                                            .size(px(TITLE_BAR_CONTROL_ICON_SIZE)),
                                                         )
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
                                                                 this.navigate_back(window, cx);
                                                             },
                                                         )),
-                                                )
-                                                .child(
+                                                ))
+                                                .child(crate::animated_icon::hover_icon_wrapper(
+                                                    "titlebar-icon:navigate-forward",
+                                                    cx.entity_id(),
                                                     Button::new("navigate-forward")
                                                         .small()
                                                         .with_variant(
@@ -11622,16 +11730,24 @@ impl VibexWorkbench {
                                                         .tooltip(strings.go_forward)
                                                         .disabled(!can_go_forward)
                                                         .child(
-                                                            Icon::new(IconName::ArrowRight).size(
-                                                                px(TITLE_BAR_CONTROL_ICON_SIZE),
-                                                            ),
+                                                            crate::animated_icon::AnimatedIcon::new(
+                                                                crate::animated_icon::AnimatedIconKind::ArrowRight,
+                                                                if can_go_forward {
+                                                                    motion::icon_hover_t(
+                                                                        "titlebar-icon:navigate-forward",
+                                                                    )
+                                                                } else {
+                                                                    0.0
+                                                                },
+                                                            )
+                                                            .size(px(TITLE_BAR_CONTROL_ICON_SIZE)),
                                                         )
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
                                                                 this.navigate_forward(window, cx);
                                                             },
                                                         )),
-                                                ),
+                                                )),
                                         )
                                     }),
                             ),
@@ -12014,7 +12130,9 @@ impl VibexWorkbench {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .when_some(update_entry, |this, entry| this.child(entry))
                             .when(show_surface_refresh, |this| {
-                                this.child(
+                                this.child(crate::animated_icon::hover_icon_wrapper(
+                                    "titlebar-icon:surface-refresh",
+                                    cx.entity_id(),
                                     Button::new("title-surface-refresh")
                                         .small()
                                         .with_variant(titlebar_right_button_variant)
@@ -12025,9 +12143,11 @@ impl VibexWorkbench {
                                         .tooltip(locale::text("Refresh", "刷新", "重新整理"))
                                         .when(!surface_refresh_loading, |btn| {
                                             btn.child(
-                                                Icon::default()
-                                                    .path("icons/vibex/rotate-ccw.svg")
-                                                    .size(px(16.0)),
+                                                crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                    crate::animated_icon::AnimatedIconKind::RotateCcw,
+                                                    "titlebar-icon:surface-refresh",
+                                                )
+                                                .size(px(16.0)),
                                             )
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -12046,9 +12166,11 @@ impl VibexWorkbench {
                                                     .update(cx, |wf, cx| wf.refresh(cx));
                                             }
                                         })),
-                                )
+                                ))
                             })
-                            .child(
+                            .child(crate::animated_icon::hover_icon_wrapper(
+                                "titlebar-icon:search",
+                                cx.entity_id(),
                                 Button::new("open-command-palette")
                                     .small()
                                     .with_variant(titlebar_right_button_variant)
@@ -12056,15 +12178,27 @@ impl VibexWorkbench {
                                     .size(px(32.0))
                                     .px_0()
                                     .tooltip(strings.command_palette_open)
-                                    .child(Icon::new(IconName::Search).size(px(18.0)))
+                                    .child(
+                                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                                            crate::animated_icon::AnimatedIconKind::Search,
+                                            "titlebar-icon:search",
+                                        )
+                                        .size(px(18.0)),
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_command_palette(window, cx)
                                     })),
-                            )
+                            ))
                             .child(
                                 div()
                                     .id("pair-mobile-hover")
                                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        motion::set_hover(
+                                            "titlebar-icon:mobile-pair",
+                                            *hovered,
+                                            cx.reduce_motion(),
+                                            cx.entity_id(),
+                                        );
                                         if this.pair_button_hovered != *hovered {
                                             this.pair_button_hovered = *hovered;
                                             cx.notify();
@@ -12088,7 +12222,9 @@ impl VibexWorkbench {
                                 this.child(
                                     div()
                                         .relative()
-                                        .child(
+                                        .child(crate::animated_icon::hover_icon_wrapper(
+                                            "titlebar-icon:right-workbench",
+                                            cx.entity_id(),
                                             Button::new("title-toggle-right-workbench")
                                                 .small()
                                                 .with_variant(titlebar_right_button_variant)
@@ -12110,14 +12246,18 @@ impl VibexWorkbench {
                                                     )
                                                 })
                                                 .child(
-                                                    Icon::default()
-                                                        .path("icons/vibex/sidebar-right.svg")
-                                                        .size(px(17.0)),
+                                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                        crate::animated_icon::AnimatedIconKind::SidebarRight {
+                                                            open: unified_panel_open,
+                                                        },
+                                                        "titlebar-icon:right-workbench",
+                                                    )
+                                                    .size(px(17.0)),
                                                 )
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_unified_right_panel(cx)
                                                 })),
-                                        )
+                                        ))
                                         .when(unified_panel_has_signal && !unified_panel_open, |el| {
                                             el.child(
                                                 div()
@@ -12132,7 +12272,9 @@ impl VibexWorkbench {
                                 )
                             })
                             .when(!activity_rail_docked, |this| {
-                                this.child(
+                                this.child(crate::animated_icon::hover_icon_wrapper(
+                                    "titlebar-icon:settings",
+                                    cx.entity_id(),
                                     Button::new("open-settings")
                                         .small()
                                         .with_variant(titlebar_right_button_variant)
@@ -12140,11 +12282,17 @@ impl VibexWorkbench {
                                         .size(px(32.0))
                                         .px_0()
                                         .tooltip(strings.open_settings)
-                                        .child(Icon::new(IconName::Settings).size(px(18.0)))
+                                        .child(
+                                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                crate::animated_icon::AnimatedIconKind::Settings,
+                                                "titlebar-icon:settings",
+                                            )
+                                            .size(px(18.0)),
+                                        )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_settings(window, cx)
                                         })),
-                                )
+                                ))
                             }),
                     ),
             )
@@ -12590,8 +12738,15 @@ impl VibexWorkbench {
             .compact()
             .w(px(28.0))
             .h(px(28.0))
+            .p(px(0.0))
             .when(filters.narrowed(), |button| button.selected(true))
-            .icon(sidebar_icon("icons/vibex/funnel.svg"))
+            .child(
+                crate::animated_icon::AnimatedIcon::for_hover_key(
+                    crate::animated_icon::AnimatedIconKind::Funnel,
+                    "sidebar-toolbar-icon:filter",
+                )
+                .size(px(14.0)),
+            )
             .tooltip(locale::text("Filter sessions", "筛选会话", "篩選會話"))
             .accessibility_label(locale::text("Filter sessions", "筛选会话", "篩選會話"));
 

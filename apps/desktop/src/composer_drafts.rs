@@ -2157,6 +2157,11 @@ impl VibexWorkbench {
 
         let popover_id = target.popover_id();
         let sized_hover_key = size.map(|_| format!("composer-footer-drafts:{popover_id}"));
+        let sized_icon_t = if enabled {
+            sized_hover_key.as_deref().map_or(0.0, motion::icon_hover_t)
+        } else {
+            0.0
+        };
         let sized_ink = size.map(|_| {
             composer_instrument_ink(
                 sized_hover_key.as_deref().map_or(0.0, motion::hover_t),
@@ -2177,7 +2182,10 @@ impl VibexWorkbench {
                                 .items_center()
                                 .gap(px(3.0))
                                 .child(composer_instrument_glyph(
-                                    Icon::default().path(DRAFT_ICON),
+                                    crate::animated_icon::AnimatedIcon::new(
+                                        crate::animated_icon::AnimatedIconKind::Archive,
+                                        sized_icon_t,
+                                    ),
                                     glyph,
                                     ink,
                                 ))
@@ -2195,7 +2203,10 @@ impl VibexWorkbench {
                             .size(px(size))
                             .p(px(0.0))
                             .child(composer_instrument_glyph(
-                                Icon::default().path(DRAFT_ICON),
+                                crate::animated_icon::AnimatedIcon::new(
+                                    crate::animated_icon::AnimatedIconKind::Archive,
+                                    sized_icon_t,
+                                ),
                                 glyph,
                                 ink,
                             ))

@@ -10455,9 +10455,17 @@ pub(in crate::app) fn mobile_pair_icon(hovered: bool, cx: &App) -> AnyElement {
     let height = px(18.33);
     let border = px(1.67);
     let radius = px(2.5);
-    let dot_size = px(1.8);
-    let dot_left = px((13.33 - 1.8) / 2.0);
-    let dot_bottom = px(2.4);
+    let hover_t = if cx.reduce_motion() {
+        0.0
+    } else {
+        motion::icon_hover_t("titlebar-icon:mobile-pair")
+    };
+    let dot_lift = (hover_t * std::f32::consts::PI).sin() * 0.85;
+    let dot_grow = motion::EASE_IN_OUT.eval(hover_t) * 0.35;
+    let dot_diameter = 1.8 + dot_grow;
+    let dot_size = px(dot_diameter);
+    let dot_left = px((13.33 - dot_diameter) / 2.0);
+    let dot_bottom = px(2.4 + dot_lift);
     let foreground = cx.theme().foreground;
     if !hovered {
         return div()
@@ -10470,8 +10478,8 @@ pub(in crate::app) fn mobile_pair_icon(hovered: bool, cx: &App) -> AnyElement {
             .child(
                 div()
                     .absolute()
-                    .bottom(px(2.4 - 1.67))
-                    .left(px((13.33 - 1.8) / 2.0 - 1.67))
+                    .bottom(px(2.4 + dot_lift - 1.67))
+                    .left(px((13.33 - dot_diameter) / 2.0 - 1.67))
                     .size(dot_size)
                     .rounded_full()
                     .bg(foreground.opacity(0.75)),

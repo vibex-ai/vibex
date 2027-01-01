@@ -155,6 +155,19 @@ pub const EASE_IN_OUT: CubicBezier = CubicBezier::new(0.42, 0.0, 0.58, 1.0);
 /// The temporal blend every interactive hover wash rides.
 pub const EASE_TAILWIND: CubicBezier = CubicBezier::new(0.4, 0.0, 0.2, 1.0);
 
+/// Subtle spring overshoot curve for vector icon hover micro-interactions.
+///
+/// Unlike [`CubicBezier::eval`], this intentionally allows a small overshoot
+/// above `1.0` (peak ≈ `1.08` with `c1 = 1.35`) so articulated icon parts feel
+/// tactile without bouncing excessively.
+pub fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    const C1: f32 = 1.35;
+    const C3: f32 = C1 + 1.0;
+    let u = t - 1.0;
+    1.0 + C3 * u * u * u + C1 * u * u
+}
+
 // ---------------------------------------------------------------------------
 // Motion specs (the catalog)
 // ---------------------------------------------------------------------------
@@ -233,6 +246,10 @@ pub const SEGMENT_SLIDE: MotionSpec = MotionSpec::new(200, EASE_OUT);
 /// CSS `transition-colors` default: 150ms over [`EASE_TAILWIND`] — the temporal
 /// blend every interactive hover wash rides.
 pub const HOVER_FADE: MotionSpec = MotionSpec::new(150, EASE_TAILWIND);
+/// Hover morph duration for interactive vector icons: 300ms wall-clock ramp,
+/// giving path interpolation and articulated strokes room to read smoothly
+/// while remaining crisp and reversing continuously on mid-flight pointer leave.
+pub const ICON_HOVER_DURATION: Duration = Duration::from_millis(300);
 
 // ---------------------------------------------------------------------------
 // Element helpers (entrances)
@@ -343,6 +360,7 @@ const HOVER_LEASE: Duration = Duration::from_millis(400);
 #[derive(Debug, Clone, Copy)]
 struct FadeEntry {
     origin: f32,
+    icon_origin: f32,
     target: f32,
     started: Instant,
     /// Wall clock at the last read (liveness stamp — see [`HoverFades`]).
@@ -350,6 +368,9 @@ struct FadeEntry {
     /// The view whose render reads this fade. A flip notifies it, and it is the
     /// view that gets the follow-up frame while the fade is mid-flight.
     owner: EntityId,
+    /// True once [`HoverFades::icon_value_at`] reads this entry, keeping
+    /// follow-up frames running through [`ICON_HOVER_DURATION`].
+    uses_icon_morph: bool,
 }
 
 impl FadeEntry {
@@ -362,8 +383,21 @@ impl FadeEntry {
         lerp(self.origin, self.target, HOVER_FADE.curve.eval(raw))
     }
 
-    fn settled(&self, now: Instant, duration: Duration) -> bool {
-        self.origin == self.target || now.saturating_duration_since(self.started) >= duration
+    fn icon_value(&self, now: Instant, duration: Duration) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started);
+        if duration.is_zero() || elapsed >= duration {
+            return self.target;
+        }
+        let raw = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+        lerp(self.icon_origin, self.target, raw)
+    }
+
+    fn settled(&self, now: Instant, fade_duration: Duration, icon_duration: Duration) -> bool {
+        let elapsed = now.saturating_duration_since(self.started);
+        let fade_settled = self.origin == self.target || elapsed >= fade_duration;
+        let icon_settled =
+            !self.uses_icon_morph || self.icon_origin == self.target || elapsed >= icon_duration;
+        fade_settled && icon_settled
     }
 }
 
@@ -389,6 +423,10 @@ impl HoverFades {
         HOVER_FADE.total().mul_f32(speed_scale())
     }
 
+    fn icon_duration() -> Duration {
+        ICON_HOVER_DURATION.mul_f32(speed_scale())
+    }
+
     /// Pointer entered (`hovered`) or left the element behind `key`. Reduced
     /// motion snaps straight to the endpoint.
     pub fn set_at(
@@ -401,23 +439,28 @@ impl HoverFades {
     ) {
         let target = if hovered { 1.0 } else { 0.0 };
         let duration = Self::duration();
-        let current = self
-            .entries
-            .get(key)
-            .map(|e| e.value(now, duration))
+        let icon_duration = Self::icon_duration();
+        let existing = self.entries.get(key).copied();
+        let current = existing.map(|e| e.value(now, duration)).unwrap_or(0.0);
+        let icon_current = existing
+            .map(|e| e.icon_value(now, icon_duration))
             .unwrap_or(0.0);
-        if target == 0.0 && !self.entries.contains_key(key) {
+        let uses_icon_morph = existing.is_some_and(|e| e.uses_icon_morph);
+        if target == 0.0 && existing.is_none() {
             return; // never-hovered element reporting a leave — nothing to do
         }
         let origin = if reduced { target } else { current };
+        let icon_origin = if reduced { target } else { icon_current };
         self.entries.insert(
             key.to_string(),
             FadeEntry {
                 origin,
+                icon_origin,
                 target,
                 started: now,
                 seen: now,
                 owner,
+                uses_icon_morph,
             },
         );
     }
@@ -433,18 +476,33 @@ impl HoverFades {
         }
     }
 
+    /// Linear hover progress (0..1) over [`ICON_HOVER_DURATION`] for `key` at
+    /// `now`; stamps liveness and extends frame scheduling to the icon morph
+    /// span.
+    pub fn icon_value_at(&mut self, key: &str, now: Instant) -> f32 {
+        match self.entries.get_mut(key) {
+            Some(entry) => {
+                entry.seen = now;
+                entry.uses_icon_morph = true;
+                entry.icon_value(now, Self::icon_duration())
+            }
+            None => 0.0,
+        }
+    }
+
     /// Once-per-frame bookkeeping (call exactly once per frame from the window
     /// root): prune entries that settled back to rest or went a full lease
     /// unread (unmounted), and hand every owner whose fade is still mid-flight
     /// to `schedule` so it can request its next frame.
     pub fn tick_at(&mut self, now: Instant, mut schedule: impl FnMut(EntityId)) {
         let duration = Self::duration();
+        let icon_duration = Self::icon_duration();
         let mut active: Vec<EntityId> = Vec::new();
         self.entries.retain(|_, entry| {
             if now.saturating_duration_since(entry.seen) > HOVER_LEASE {
                 return false;
             }
-            let settled = entry.settled(now, duration);
+            let settled = entry.settled(now, duration, icon_duration);
             if !settled && !active.contains(&entry.owner) {
                 active.push(entry.owner);
             }
@@ -466,6 +524,7 @@ impl HoverFades {
         mut schedule: impl FnMut(EntityId),
     ) {
         let duration = Self::duration();
+        let icon_duration = Self::icon_duration();
         let mut active = false;
         self.entries.retain(|_, entry| {
             if entry.owner != owner {
@@ -474,7 +533,7 @@ impl HoverFades {
             if now.saturating_duration_since(entry.seen) > HOVER_LEASE {
                 return false;
             }
-            let settled = entry.settled(now, duration);
+            let settled = entry.settled(now, duration, icon_duration);
             if !settled {
                 active = true;
             }
@@ -517,6 +576,12 @@ fn scoped_hover_owner() -> Option<EntityId> {
     HOVER_OWNER_SCOPE.with(Cell::get)
 }
 
+/// Resolves the active hover owner during a render pass, preferring an active
+/// [`with_hover_owner`] host scope over `fallback`.
+pub fn resolve_hover_owner(fallback: EntityId) -> EntityId {
+    scoped_hover_owner().unwrap_or(fallback)
+}
+
 /// Stable store key for an element's hover fade. Namespaced by caller so the
 /// global store cannot collide across surfaces.
 pub fn hover_key(namespace: &str, id: impl std::fmt::Display) -> String {
@@ -526,6 +591,11 @@ pub fn hover_key(namespace: &str, id: impl std::fmt::Display) -> String {
 /// Hover progress (0..1) for `key` this frame.
 pub fn hover_t(key: &str) -> f32 {
     HOVER_FADES.with(|fades| fades.borrow_mut().value_at(key, Instant::now()))
+}
+
+/// Linear hover morph progress (0..1) over [`ICON_HOVER_DURATION`] for `key`.
+pub fn icon_hover_t(key: &str) -> f32 {
+    HOVER_FADES.with(|fades| fades.borrow_mut().icon_value_at(key, Instant::now()))
 }
 
 /// Record a hover flip for `key` (reduced motion snaps). `owner` is the view
@@ -2688,8 +2758,43 @@ mod tests {
         let t0 = Instant::now();
         fades.set_at("row", true, true, owner(), t0);
         assert_eq!(fades.value_at("row", t0), 1.0, "enter snaps to 1");
+        assert_eq!(fades.icon_value_at("row", t0), 1.0, "icon enter snaps to 1");
+        let mut scheduled = Vec::new();
+        fades.tick_at(t0, |id| scheduled.push(id));
+        assert!(
+            scheduled.is_empty(),
+            "reduced motion schedules no follow-up frames"
+        );
         fades.set_at("row", false, true, owner(), t0);
         assert_eq!(fades.value_at("row", t0), 0.0, "leave snaps to 0");
+    }
+
+    #[test]
+    fn icon_hover_extends_frame_window_and_reverses_continuously() {
+        let mut fades = HoverFades::default();
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+
+        fades.set_at("gear", true, false, owner(), t0);
+        assert_eq!(fades.icon_value_at("gear", t0), 0.0);
+
+        // At 180ms the 150ms color fade is settled, while the 300ms icon morph
+        // is still in flight and must keep scheduling frames.
+        let mid = fades.icon_value_at("gear", ms(180));
+        assert!(mid > 0.55 && mid < 0.65, "linear 180/300 progress: {mid}");
+        let mut scheduled = Vec::new();
+        fades.tick_at(ms(180), |id| scheduled.push(id));
+        assert_eq!(scheduled, vec![owner()]);
+
+        // Leaving mid-flight re-anchors smoothly from the sampled icon progress.
+        fades.set_at("gear", false, false, owner(), ms(180));
+        let at_flip = fades.icon_value_at("gear", ms(180));
+        assert!(
+            (at_flip - mid).abs() < 1e-4,
+            "continuous reversal: {mid} vs {at_flip}"
+        );
+        let settled = fades.icon_value_at("gear", ms(490));
+        assert_eq!(settled, 0.0);
     }
 
     /// An inactive window only stops animating when the setting asks for it.
