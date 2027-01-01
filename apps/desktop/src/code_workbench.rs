@@ -6875,26 +6875,13 @@ impl CodeWorkbench {
         else {
             return;
         };
-        let expanded = self.file_tree.expanded_directory_paths();
         let mut paths = vec![String::new()];
-        // Root `""` already walks `max_depth: 4`, so shallow expanded folders
-        // (depth 1..=2 with no expanded child deeper than 3) do not need their
-        // own redundant network round-trips on every poll.
-        for candidate in &expanded {
-            if candidate.is_empty() {
-                continue;
-            }
-            let depth = candidate.split('/').filter(|s| !s.is_empty()).count();
-            let has_deep_expanded_child = expanded.iter().any(|other| {
-                other.len() > candidate.len()
-                    && other.starts_with(candidate.as_str())
-                    && other.as_bytes().get(candidate.len()) == Some(&b'/')
-                    && other.split('/').filter(|s| !s.is_empty()).count() >= 4
-            });
-            if depth >= 3 || has_deep_expanded_child {
-                paths.push(candidate.clone());
-            }
-        }
+        // Root `""` is capped at a bounded entry budget and scans non-ignored
+        // folders before ignored ones, so shallow expanded folders (depth 1..2)
+        // are not guaranteed to be covered by the root listing. Always refresh
+        // every expanded directory (including compacted-chain tails) so a poll
+        // never wipes an open folder's children.
+        paths.extend(self.file_tree.refresh_directory_paths());
         let ticket = self.file_tree.begin_refresh();
         self.tree_refreshing = true;
         let root_max_depth = self.root_tree_max_depth();
@@ -6948,31 +6935,41 @@ impl CodeWorkbench {
                     return;
                 }
                 let mut entries = Vec::new();
+                let mut loaded_subtrees = Vec::new();
                 let mut failed_subtrees = Vec::new();
                 for (path, result) in results {
                     match result {
-                        Ok(path_entries) => entries.extend(path_entries),
+                        Ok(path_entries) => {
+                            if !path.is_empty() {
+                                loaded_subtrees.push(path);
+                            }
+                            entries.extend(path_entries);
+                        }
                         Err(_) if !path.is_empty() => failed_subtrees.push(path),
                         Err(_) => {}
                     }
                 }
-                if this.file_tree.apply_refresh_entries(
+                let prev_entries_revision = this.file_tree.entries_revision();
+                if this.file_tree.apply_refresh_entries_with_loaded(
                     &workspace.id,
                     ticket,
                     entries,
+                    &loaded_subtrees,
                     &failed_subtrees,
                 ) {
                     this.sync_workspace_file_index_snapshot();
-                    this.remote_unchanged_tree_polls = 0;
+                    if this.file_tree.entries_revision() != prev_entries_revision {
+                        this.remote_unchanged_tree_polls = 0;
+                    } else if !this.is_local_authority {
+                        this.remote_unchanged_tree_polls =
+                            this.remote_unchanged_tree_polls.saturating_add(1).min(3);
+                    }
                     this.reconcile_file_selection();
                     this.continue_file_search_directory_reveal(cx);
                     this.continue_file_tree_reveal(cx);
                     this.sync_directory_watch(cx);
-                    cx.notify();
-                } else if !this.is_local_authority {
-                    this.remote_unchanged_tree_polls =
-                        this.remote_unchanged_tree_polls.saturating_add(1).min(3);
                 }
+                cx.notify();
             });
         }));
     }
@@ -7207,13 +7204,17 @@ impl CodeWorkbench {
         if !self.file_tree.toggle_expanded(&path) {
             return;
         }
-        if self.file_tree.is_expanded(&path)
-            && !matches!(
+        if self.file_tree.is_expanded(&path) {
+            self.remote_unchanged_tree_polls = 0;
+            if self.tree_refreshing {
+                self.file_tree.invalidate_refresh();
+            }
+            if !matches!(
                 self.file_tree.load_state(&path),
                 FileTreeLoadState::Loaded | FileTreeLoadState::Loading
-            )
-        {
-            self.load_tree_path(path, cx);
+            ) {
+                self.load_tree_path(path, cx);
+            }
         }
         self.sync_directory_watch(cx);
         cx.notify();
@@ -7225,6 +7226,10 @@ impl CodeWorkbench {
             return;
         }
         if expanding {
+            self.remote_unchanged_tree_polls = 0;
+            if self.tree_refreshing {
+                self.file_tree.invalidate_refresh();
+            }
             for path in paths {
                 if path.is_empty()
                     || matches!(
@@ -7249,6 +7254,10 @@ impl CodeWorkbench {
     ) {
         if !self.file_tree.select_directory_segment(&path, &path_chain) {
             return;
+        }
+        self.remote_unchanged_tree_polls = 0;
+        if self.tree_refreshing {
+            self.file_tree.invalidate_refresh();
         }
         if !path.is_empty()
             && !matches!(
@@ -31068,7 +31077,7 @@ impl CodeRightRail {
                     if let Some(row) = row
                         && row.kind == FileEntryKind::Directory
                     {
-                        if !self.projection.files.is_expanded(&row.path) {
+                        if !row.expanded {
                             let chain = if row.path_chain.is_empty() {
                                 vec![row.path.clone()]
                             } else {
@@ -31105,7 +31114,7 @@ impl CodeRightRail {
                     if let Some(row) = row
                         && row.kind == FileEntryKind::Directory
                         && !row.path.is_empty()
-                        && self.projection.files.is_expanded(&row.path)
+                        && row.expanded
                     {
                         let chain = if row.path_chain.is_empty() {
                             vec![row.path.clone()]
@@ -33492,7 +33501,7 @@ impl CodeRightRail {
         let row_kind = row.kind;
         let is_directory = row_kind == FileEntryKind::Directory;
         let is_root = path.is_empty();
-        let is_expanded = is_directory && self.projection.files.is_expanded(&path);
+        let is_expanded = is_directory && row.expanded;
         let path_chain = if row.path_chain.is_empty() {
             vec![path.clone()]
         } else {

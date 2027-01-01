@@ -391,6 +391,36 @@ impl FileTreeProjection {
             .collect()
     }
 
+    /// Returns every non-empty directory path whose contents must be fetched
+    /// when refreshing the tree, including shallow expanded directories and
+    /// expanded compacted-chain tails.
+    pub fn refresh_directory_paths(&self) -> Vec<String> {
+        let mut paths = BTreeSet::new();
+        for path in &self.expanded_paths {
+            if !path.is_empty()
+                && self
+                    .nodes
+                    .get(path)
+                    .is_some_and(|node| node.entry.kind == FileEntryKind::Directory)
+            {
+                paths.insert(path.clone());
+            }
+        }
+        for row in self.visible_rows.iter() {
+            if row.kind == FileEntryKind::Directory
+                && row.expanded
+                && !row.path.is_empty()
+                && self
+                    .nodes
+                    .get(&row.path)
+                    .is_some_and(|node| node.entry.kind == FileEntryKind::Directory)
+            {
+                paths.insert(row.path.clone());
+            }
+        }
+        paths.into_iter().collect()
+    }
+
     pub fn apply_entries(
         &mut self,
         workspace_id: &WorkspaceId,
@@ -491,6 +521,23 @@ impl FileTreeProjection {
         entries: Vec<FileTreeEntry>,
         failed_subtrees: &[String],
     ) -> bool {
+        self.apply_refresh_entries_with_loaded(
+            workspace_id,
+            generation,
+            entries,
+            &[],
+            failed_subtrees,
+        )
+    }
+
+    pub fn apply_refresh_entries_with_loaded(
+        &mut self,
+        workspace_id: &WorkspaceId,
+        generation: u64,
+        entries: Vec<FileTreeEntry>,
+        loaded_subtrees: &[String],
+        failed_subtrees: &[String],
+    ) -> bool {
         if self.workspace_id.as_ref() != Some(workspace_id) || self.generation != generation {
             return false;
         }
@@ -512,13 +559,47 @@ impl FileTreeProjection {
             })
             .collect::<BTreeMap<_, _>>();
 
-        for failed_subtree in failed_subtrees {
-            let failed_subtree = normalize_relative_path(failed_subtree);
-            if !incoming.contains_key(&failed_subtree) {
+        let loaded_set = loaded_subtrees
+            .iter()
+            .map(|path| normalize_relative_path(path))
+            .filter(|path| !path.is_empty())
+            .collect::<BTreeSet<_>>();
+
+        // A subtree listing that just succeeded proves the directory (and its
+        // ancestors) still exist on disk, even when a bounded parent listing
+        // stopped before emitting them. Keep those cached directory entries so
+        // the freshly fetched children are never orphaned.
+        for loaded in &loaded_set {
+            let mut current = Some(loaded.as_str());
+            while let Some(dir_path) = current {
+                if dir_path.is_empty() {
+                    break;
+                }
+                if !incoming.contains_key(dir_path)
+                    && let Some(node) = self.nodes.get(dir_path)
+                    && node.entry.kind == FileEntryKind::Directory
+                {
+                    incoming.insert(dir_path.to_string(), node.entry.clone());
+                }
+                current = dir_path.rsplit_once('/').map(|(parent, _)| parent);
+            }
+        }
+
+        let mut normalized_failed = failed_subtrees
+            .iter()
+            .map(|path| normalize_relative_path(path))
+            .filter(|path| !path.is_empty())
+            .collect::<Vec<_>>();
+        normalized_failed.sort_by_key(|path| (path.matches('/').count(), path.len()));
+        normalized_failed.dedup();
+        let mut preserved_failed = BTreeSet::new();
+        for failed_subtree in &normalized_failed {
+            if !incoming.contains_key(failed_subtree) {
                 continue;
             }
+            preserved_failed.insert(failed_subtree.clone());
             for (path, node) in &self.nodes {
-                if path_is_equal_or_descendant(path, &failed_subtree) {
+                if path_is_equal_or_descendant(path, failed_subtree) {
                     incoming
                         .entry(path.clone())
                         .or_insert_with(|| node.entry.clone());
@@ -526,15 +607,47 @@ impl FileTreeProjection {
             }
         }
 
+        let incoming_parents_with_children = incoming
+            .values()
+            .filter_map(|entry| {
+                entry
+                    .parent_path
+                    .as_deref()
+                    .filter(|parent| !parent.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| parent_path(&entry.path))
+            })
+            .collect::<BTreeSet<_>>();
+
         let previous_nodes = std::mem::take(&mut self.nodes);
         self.nodes = incoming
             .into_iter()
             .map(|(path, entry)| {
                 let load_state = if entry.kind == FileEntryKind::Directory {
-                    previous_nodes
-                        .get(&path)
-                        .map(|node| node.load_state.clone())
-                        .unwrap_or(FileTreeLoadState::Unloaded)
+                    if loaded_set.contains(&path) {
+                        FileTreeLoadState::Loaded
+                    } else if preserved_failed
+                        .iter()
+                        .any(|failed| path_is_equal_or_descendant(&path, failed))
+                    {
+                        previous_nodes
+                            .get(&path)
+                            .map(|node| node.load_state.clone())
+                            .unwrap_or(FileTreeLoadState::Unloaded)
+                    } else if self.expanded_paths.contains(&path)
+                        && incoming_parents_with_children.contains(&path)
+                    {
+                        previous_nodes
+                            .get(&path)
+                            .map(|node| node.load_state.clone())
+                            .unwrap_or(FileTreeLoadState::Unloaded)
+                    } else {
+                        // A directory that was not directly refreshed may have
+                        // had its children omitted by a bounded root scan.
+                        // Resetting it to `Unloaded` ensures expanding it later
+                        // fetches its contents instead of leaving it empty.
+                        FileTreeLoadState::Unloaded
+                    }
                 } else {
                     FileTreeLoadState::Loaded
                 };
@@ -2622,5 +2735,168 @@ mod tests {
 
         tree.delete_path("src/app.rs");
         assert!(tree.entries_revision() > rev_after_move);
+    }
+
+    #[test]
+    fn refresh_directory_paths_includes_shallow_expanded_and_compacted_tails() {
+        let workspace_id = WorkspaceId::new();
+        let mut tree = FileTreeProjection::default();
+        tree.reset_workspace(workspace_id.clone());
+
+        let root_gen = tree.begin_load("");
+        assert!(tree.apply_entries(
+            &workspace_id,
+            root_gen,
+            "",
+            vec![
+                entry(&workspace_id, "target", FileEntryKind::Directory),
+                entry(&workspace_id, "crates", FileEntryKind::Directory),
+                entry(&workspace_id, "crates/core", FileEntryKind::Directory),
+                entry(&workspace_id, "packaging", FileEntryKind::Directory),
+            ],
+        ));
+        assert!(tree.toggle_expanded("target"));
+        assert!(tree.toggle_expanded("crates"));
+        assert!(tree.toggle_expanded("crates/core"));
+        assert!(tree.toggle_expanded("packaging"));
+
+        // Expanding `packaging` discovers a single-child chain `packaging/aur/vibex-bin`.
+        let pkg_gen = tree.begin_load("packaging");
+        assert!(tree.apply_entries(
+            &workspace_id,
+            pkg_gen,
+            "packaging",
+            vec![
+                entry(&workspace_id, "packaging/aur", FileEntryKind::Directory),
+                entry(
+                    &workspace_id,
+                    "packaging/aur/vibex-bin",
+                    FileEntryKind::Directory,
+                ),
+                entry(
+                    &workspace_id,
+                    "packaging/aur/vibex-bin/PKGBUILD",
+                    FileEntryKind::File,
+                ),
+            ],
+        ));
+
+        let refresh_paths = tree.refresh_directory_paths();
+        assert!(refresh_paths.contains(&"target".to_string()));
+        assert!(refresh_paths.contains(&"crates".to_string()));
+        assert!(refresh_paths.contains(&"crates/core".to_string()));
+        assert!(refresh_paths.contains(&"packaging".to_string()));
+        assert!(refresh_paths.contains(&"packaging/aur/vibex-bin".to_string()));
+    }
+
+    #[test]
+    fn refresh_resets_unrefreshed_collapsed_directory_and_preserves_loaded_subtrees() {
+        let workspace_id = WorkspaceId::new();
+        let mut tree = FileTreeProjection::default();
+        tree.reset_workspace(workspace_id.clone());
+
+        let root_gen = tree.begin_load("");
+        assert!(tree.apply_entries(
+            &workspace_id,
+            root_gen,
+            "",
+            vec![
+                entry(&workspace_id, "target", FileEntryKind::Directory),
+                entry(&workspace_id, "crates", FileEntryKind::Directory),
+                entry(&workspace_id, "crates/sub", FileEntryKind::Directory),
+            ],
+        ));
+
+        // Expand `target`, load its children, then collapse it.
+        assert!(tree.toggle_expanded("target"));
+        let target_gen = tree.begin_load("target");
+        assert!(tree.apply_entries(
+            &workspace_id,
+            target_gen,
+            "target",
+            vec![entry(
+                &workspace_id,
+                "target/debug",
+                FileEntryKind::Directory
+            )],
+        ));
+        assert_eq!(tree.load_state("target"), FileTreeLoadState::Loaded);
+        assert!(tree.toggle_expanded("target"));
+        assert!(!tree.is_expanded("target"));
+
+        // Expand `crates/sub` and load its child.
+        assert!(tree.toggle_expanded("crates"));
+        assert!(tree.toggle_expanded("crates/sub"));
+        let sub_gen = tree.begin_load("crates/sub");
+        assert!(tree.apply_entries(
+            &workspace_id,
+            sub_gen,
+            "crates/sub",
+            vec![entry(
+                &workspace_id,
+                "crates/sub/lib.rs",
+                FileEntryKind::File,
+            )],
+        ));
+
+        // Simulate a bounded refresh where root omitted both `target/*` and
+        // `crates/sub` itself, while `crates/sub` succeeded directly.
+        let refresh = tree.begin_refresh();
+        assert!(tree.apply_refresh_entries_with_loaded(
+            &workspace_id,
+            refresh,
+            vec![
+                entry(&workspace_id, "target", FileEntryKind::Directory),
+                entry(&workspace_id, "crates", FileEntryKind::Directory),
+                entry(&workspace_id, "crates/sub/lib.rs", FileEntryKind::File),
+            ],
+            &["crates/sub".to_string()],
+            &[],
+        ));
+
+        // Collapsed `target` lost its children in the bounded root scan, so it
+        // must reset to `Unloaded` so re-expanding it reloads instead of
+        // appearing permanently empty.
+        assert_eq!(tree.load_state("target"), FileTreeLoadState::Unloaded);
+
+        // Loaded `crates/sub` and its freshly fetched child must survive even
+        // when the parent listing truncated before `crates/sub`.
+        assert!(tree.contains_path("crates/sub"));
+        assert!(tree.contains_path("crates/sub/lib.rs"));
+        assert!(tree.is_expanded("crates/sub"));
+        assert_eq!(tree.load_state("crates/sub"), FileTreeLoadState::Loaded);
+    }
+
+    #[test]
+    fn refresh_preserves_nested_failed_subtrees_regardless_of_order() {
+        let workspace_id = WorkspaceId::new();
+        let mut tree = FileTreeProjection::default();
+        tree.reset_workspace(workspace_id.clone());
+
+        let root_gen = tree.begin_load("");
+        assert!(tree.apply_entries(
+            &workspace_id,
+            root_gen,
+            "",
+            vec![
+                entry(&workspace_id, "a", FileEntryKind::Directory),
+                entry(&workspace_id, "a/b", FileEntryKind::Directory),
+                entry(&workspace_id, "a/b/file.rs", FileEntryKind::File),
+            ],
+        ));
+        assert!(tree.toggle_expanded("a"));
+        assert!(tree.toggle_expanded("a/b"));
+
+        let refresh = tree.begin_refresh();
+        assert!(tree.apply_refresh_entries_with_loaded(
+            &workspace_id,
+            refresh,
+            vec![entry(&workspace_id, "a", FileEntryKind::Directory)],
+            &[],
+            &["a/b".to_string(), "a".to_string()],
+        ));
+
+        assert!(tree.contains_path("a/b"));
+        assert!(tree.contains_path("a/b/file.rs"));
     }
 }

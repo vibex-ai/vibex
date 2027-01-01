@@ -789,3 +789,321 @@ async fn the_editor_does_not_conflict_with_its_own_save(cx: &mut TestAppContext)
     .await
     .unwrap();
 }
+
+/// Simulates a bounded remote file-tree backend where the root listing stops
+/// before returning ignored/truncated shallow folder contents, while direct
+/// listings of those folders return their children.
+struct BoundedRemoteFileTreeBackend {
+    requested_paths: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    delay_root_refresh: Arc<std::sync::atomic::AtomicBool>,
+    release_root_refresh: Arc<tokio::sync::Notify>,
+    root_refresh_started: Arc<tokio::sync::Notify>,
+}
+
+impl BoundedRemoteFileTreeBackend {
+    fn new() -> Self {
+        Self {
+            requested_paths: Arc::new(std::sync::Mutex::new(Vec::new())),
+            delay_root_refresh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            release_root_refresh: Arc::new(tokio::sync::Notify::new()),
+            root_refresh_started: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn facade(self: &Arc<Self>) -> BackendFacade {
+        let disconnected = Arc::new(vibex_backend::DisconnectedBackend);
+        BackendFacade::new(
+            vibex_backend::BackendCapabilitySnapshot::disconnected_v1(),
+            disconnected.clone(),
+            disconnected.clone(),
+            self.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected.clone(),
+            disconnected,
+        )
+    }
+
+    fn make_entry(
+        workspace_id: &WorkspaceId,
+        path: &str,
+        kind: FileEntryKind,
+        ignored: bool,
+    ) -> FileTreeEntry {
+        let parent_path = path.rsplit_once('/').map(|(parent, _)| parent.to_string());
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        FileTreeEntry {
+            workspace_id: workspace_id.clone(),
+            path: path.to_string(),
+            name,
+            parent_path,
+            kind,
+            size_bytes: (kind == FileEntryKind::File).then_some(128),
+            modified_at_ms: Some(1_700_000_000_000),
+            hidden: false,
+            ignored,
+        }
+    }
+}
+
+impl FileBackend for BoundedRemoteFileTreeBackend {
+    fn file_tree(
+        &self,
+        request: FileTreeRequest,
+    ) -> vibex_backend::BackendFuture<'_, Vec<FileTreeEntry>> {
+        let requested_paths = self.requested_paths.clone();
+        let delay_root_refresh = self.delay_root_refresh.clone();
+        let release_root_refresh = self.release_root_refresh.clone();
+        let root_refresh_started = self.root_refresh_started.clone();
+        Box::pin(async move {
+            requested_paths.lock().unwrap().push(request.path.clone());
+            let ws = &request.workspace_id;
+            match request.path.as_deref() {
+                None | Some("") => {
+                    if delay_root_refresh.load(std::sync::atomic::Ordering::SeqCst) {
+                        root_refresh_started.notify_one();
+                        release_root_refresh.notified().await;
+                    }
+                    // Root scan simulates the remote 2,000-entry budget: it
+                    // lists top-level folders (including ignored `target` and
+                    // shallow `crates/core`) without descending into them.
+                    Ok(vec![
+                        Self::make_entry(ws, "README.md", FileEntryKind::File, false),
+                        Self::make_entry(ws, "target", FileEntryKind::Directory, true),
+                        Self::make_entry(ws, "crates", FileEntryKind::Directory, false),
+                        Self::make_entry(ws, "crates/core", FileEntryKind::Directory, false),
+                    ])
+                }
+                Some("target") => Ok(vec![
+                    Self::make_entry(ws, "target/debug", FileEntryKind::Directory, true),
+                    Self::make_entry(ws, "target/CACHEDIR.TAG", FileEntryKind::File, true),
+                ]),
+                Some("crates") => Ok(vec![Self::make_entry(
+                    ws,
+                    "crates/core",
+                    FileEntryKind::Directory,
+                    false,
+                )]),
+                Some("crates/core") => Ok(vec![Self::make_entry(
+                    ws,
+                    "crates/core/lib.rs",
+                    FileEntryKind::File,
+                    false,
+                )]),
+                Some(_) => Ok(Vec::new()),
+            }
+        })
+    }
+
+    fn search_files(
+        &self,
+        _request: FileSearchRequest,
+    ) -> vibex_backend::BackendFuture<'_, Vec<FileSearchResult>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn read_file(
+        &self,
+        _request: FileReadRequest,
+    ) -> vibex_backend::BackendFuture<'_, FileReadResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_read_unavailable",
+                "unused in file tree test",
+            ))
+        })
+    }
+
+    fn read_file_bytes(
+        &self,
+        _workspace_id: WorkspaceId,
+        _path: String,
+        _max_bytes: usize,
+    ) -> vibex_backend::BackendFuture<'_, Vec<u8>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn write_file(
+        &self,
+        _request: MutationRequest<FileWriteRequest>,
+    ) -> vibex_backend::BackendFuture<'_, FileReadResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_write_unavailable",
+                "unused in file tree test",
+            ))
+        })
+    }
+
+    fn create_directory(
+        &self,
+        _request: MutationRequest<FileMutationRequest>,
+    ) -> vibex_backend::BackendFuture<'_, FileTreeEntry> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_create_directory_unavailable",
+                "unused in file tree test",
+            ))
+        })
+    }
+
+    fn copy_path(
+        &self,
+        _request: MutationRequest<FileMutationRequest>,
+    ) -> vibex_backend::BackendFuture<'_, FileTreeEntry> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_copy_unavailable",
+                "unused in file tree test",
+            ))
+        })
+    }
+
+    fn rename_path(
+        &self,
+        _request: MutationRequest<FileMutationRequest>,
+    ) -> vibex_backend::BackendFuture<'_, FileTreeEntry> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_rename_unavailable",
+                "unused in file tree test",
+            ))
+        })
+    }
+
+    fn delete_path(
+        &self,
+        _request: MutationRequest<FileMutationRequest>,
+    ) -> vibex_backend::BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_delete_unavailable",
+                "unused in file tree test",
+            ))
+        })
+    }
+}
+
+/// Opening a shallow or ignored folder on a remote instance whose root listing
+/// is bounded must keep its children visible across subsequent file-tree
+/// refreshes, collapse/re-expand cycles, and in-flight refresh completions.
+#[gpui::test]
+async fn remote_file_tree_refresh_keeps_expanded_shallow_folder_contents(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_tokio::init);
+    let backend = Arc::new(BoundedRemoteFileTreeBackend::new());
+    let workspace_id = WorkspaceId::new();
+    let (panel, cx) = files_panel(cx);
+    let workbench = panel.read_with(cx, |panel, _| panel.workbench.clone());
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.is_local_authority = false;
+        workbench.local_workspace_root = None;
+        workbench.files_surface_visible = true;
+        workbench.backend = Some(backend.facade());
+        workbench.workspace = Some(WorkbenchWorkspace {
+            id: workspace_id.clone(),
+            root: PathBuf::from("/remote/repo"),
+            generation: workbench.workspace_generation,
+        });
+        workbench.file_tree.reset_workspace(workspace_id.clone());
+        workbench.load_tree(cx);
+    });
+    cx.condition(&workbench, |workbench, _| {
+        !workbench.tree_loading && workbench.tree_tasks.is_empty()
+    })
+    .await;
+
+    // Expand depth-1 ignored folder `target` and depth-2 folder `crates/core`.
+    workbench.update(cx, |workbench, cx| {
+        workbench.toggle_directory_chain(vec!["target".into()], cx);
+        workbench.toggle_directory_chain(vec!["crates".into(), "crates/core".into()], cx);
+    });
+    cx.condition(&workbench, |workbench, _| workbench.tree_tasks.is_empty())
+        .await;
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.file_tree.contains_path("target/debug"));
+        assert!(workbench.file_tree.contains_path("target/CACHEDIR.TAG"));
+        assert!(workbench.file_tree.contains_path("crates/core/lib.rs"));
+    });
+
+    // Trigger a remote poll refresh; previously this skipped depth 1..2 folders
+    // and wiped all their children, leaving empty open folders.
+    backend.requested_paths.lock().unwrap().clear();
+    workbench.update(cx, |workbench, cx| {
+        workbench.refresh_file_tree(cx);
+    });
+    cx.condition(&workbench, |workbench, _| !workbench.tree_refreshing)
+        .await;
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.file_tree.is_expanded("target"));
+        assert!(workbench.file_tree.contains_path("target/debug"));
+        assert!(workbench.file_tree.contains_path("target/CACHEDIR.TAG"));
+        assert!(workbench.file_tree.is_expanded("crates/core"));
+        assert!(workbench.file_tree.contains_path("crates/core/lib.rs"));
+        assert_eq!(workbench.remote_unchanged_tree_polls, 1);
+    });
+    let refreshed = backend.requested_paths.lock().unwrap().clone();
+    assert!(refreshed.contains(&Some("target".to_string())));
+    assert!(refreshed.contains(&Some("crates/core".to_string())));
+
+    // Collapse `target`, run a refresh (which prunes `target`'s children from
+    // the bounded root scan), then re-expand `target`: it must reload instead
+    // of remaining stuck in `Loaded` with zero children.
+    workbench.update(cx, |workbench, cx| {
+        workbench.toggle_directory_chain(vec!["target".into()], cx);
+        workbench.refresh_file_tree(cx);
+    });
+    cx.condition(&workbench, |workbench, _| !workbench.tree_refreshing)
+        .await;
+    workbench.read_with(cx, |workbench, _| {
+        assert!(!workbench.file_tree.contains_path("target/debug"));
+        assert_eq!(
+            workbench.file_tree.load_state("target"),
+            FileTreeLoadState::Unloaded
+        );
+    });
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.toggle_directory_chain(vec!["target".into()], cx);
+    });
+    cx.condition(&workbench, |workbench, _| workbench.tree_tasks.is_empty())
+        .await;
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.file_tree.contains_path("target/debug"));
+        assert!(workbench.file_tree.contains_path("target/CACHEDIR.TAG"));
+    });
+
+    // Collapse `target`, start a refresh while `target` is collapsed (so the
+    // refresh excludes `target`), and re-expand `target` before that refresh
+    // lands. The stale in-flight refresh must not wipe `target`'s children.
+    workbench.update(cx, |workbench, cx| {
+        workbench.toggle_directory_chain(vec!["target".into()], cx);
+    });
+    backend
+        .delay_root_refresh
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    workbench.update(cx, |workbench, cx| {
+        workbench.refresh_file_tree(cx);
+    });
+    let started = backend.root_refresh_started.clone();
+    cx.update(|_, cx| gpui_tokio::Tokio::spawn(cx, async move { started.notified().await }))
+        .await
+        .unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.toggle_directory_chain(vec!["target".into()], cx);
+    });
+    backend
+        .delay_root_refresh
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    backend.release_root_refresh.notify_one();
+    cx.condition(&workbench, |workbench, _| !workbench.tree_refreshing)
+        .await;
+    workbench.read_with(cx, |workbench, _| {
+        assert!(workbench.file_tree.is_expanded("target"));
+        assert!(workbench.file_tree.contains_path("target/debug"));
+        assert!(workbench.file_tree.contains_path("target/CACHEDIR.TAG"));
+    });
+}
