@@ -70,6 +70,15 @@ pub enum DriverCommand {
         open: bool,
     },
     WhatsNew(WhatsNewDriverAction),
+    OpenFile {
+        path: String,
+    },
+    OpenHex {
+        path: String,
+    },
+    OpenBotDoc {
+        path: String,
+    },
     Resize {
         width: u32,
         height: u32,
@@ -208,6 +217,33 @@ pub fn parse_driver_command(line: &str) -> Result<Option<DriverCommand>, String>
                 "whats-new expects `open`, `subtle`, `multi`, or `close`, got `{other}`"
             )),
         },
+        "open-file" | "open_file" => {
+            if rest.is_empty() {
+                Err("open-file expects a file path".to_string())
+            } else {
+                Ok(Some(DriverCommand::OpenFile {
+                    path: rest.to_string(),
+                }))
+            }
+        }
+        "open-hex" | "open_hex" => {
+            if rest.is_empty() {
+                Err("open-hex expects a file path".to_string())
+            } else {
+                Ok(Some(DriverCommand::OpenHex {
+                    path: rest.to_string(),
+                }))
+            }
+        }
+        "open-bot-doc" | "open_bot_doc" => {
+            if rest.is_empty() {
+                Err("open-bot-doc expects a file path".to_string())
+            } else {
+                Ok(Some(DriverCommand::OpenBotDoc {
+                    path: rest.to_string(),
+                }))
+            }
+        }
         "resize" => {
             let (width, height) = parse_window_dimensions(rest)?;
             Ok(Some(DriverCommand::Resize { width, height }))
@@ -434,6 +470,63 @@ fn execute_sync_command(
                     "command": "whats-new",
                     "modalOpen": snapshot.whats_new.is_modal_open(),
                     "subtleVisible": snapshot.whats_new.is_subtle_visible(),
+                }))
+            }
+            DriverCommand::OpenFile { path } => {
+                let target = path.clone();
+                entity.update(cx, |this, cx| {
+                    this.exit_bot_mode(cx);
+                    this.code_workbench.update(cx, |cw, cx| {
+                        cw.open_file(target.clone(), false, window, cx);
+                    });
+                    this.reveal_code_preview(cx);
+                });
+                window.refresh();
+                Ok(json!({
+                    "ok": true,
+                    "command": "open-file",
+                    "path": path,
+                }))
+            }
+            DriverCommand::OpenHex { path } => {
+                let target = path.clone();
+                entity.update(cx, |this, cx| {
+                    this.exit_bot_mode(cx);
+                    this.code_workbench.update(cx, |cw, cx| {
+                        cw.open_file(target.clone(), false, window, cx);
+                        cw.open_hex(target.clone(), cx);
+                    });
+                    this.reveal_code_preview(cx);
+                });
+                window.refresh();
+                Ok(json!({
+                    "ok": true,
+                    "command": "open-hex",
+                    "path": path,
+                }))
+            }
+            DriverCommand::OpenBotDoc { path } => {
+                let target = path.clone();
+                let opened = entity.update(cx, |this, cx| {
+                    this.enter_bot_mode(cx);
+                    let bot_id = this
+                        .bot_shell
+                        .selected_bot_id
+                        .clone()
+                        .or_else(|| this.bot_shell.bots.first().map(|b| b.id.clone()));
+                    if let Some(bot_id) = bot_id {
+                        this.open_bot_document_in_stage(bot_id, target.clone(), cx);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                window.refresh();
+                Ok(json!({
+                    "ok": true,
+                    "command": "open-bot-doc",
+                    "path": path,
+                    "opened": opened,
                 }))
             }
             DriverCommand::Resize { width, height } => {
