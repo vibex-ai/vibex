@@ -4380,7 +4380,9 @@ impl FoundationSettings {
             )
             .is_empty(),
             show_whats_new_after_update,
-            issues_url: "https://github.com/vibex-ai/vibex/issues".to_string(),
+            issues_url: "https://github.com/vibex-ai/vibex/issues/new".to_string(),
+            feature_request_url: "https://github.com/vibex-ai/vibex/discussions/new/choose"
+                .to_string(),
             discussions_url: "https://github.com/vibex-ai/vibex/discussions".to_string(),
             website_url: "https://vibex-ai.dev/".to_string(),
             docs_url: "https://vibex-ai.dev/docs".to_string(),

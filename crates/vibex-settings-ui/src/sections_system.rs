@@ -1543,27 +1543,48 @@ pub fn render_about_section(
     let mut contact_rows: Vec<AnyElement> = Vec::new();
     {
         let title = loc.tr("Issues & feedback", "问题与反馈", "問題與意見回饋");
-        let b = bridge.clone();
+        let b_issue = bridge.clone();
         let issues_url = about.issues_url.clone();
+        let b_feature = bridge.clone();
+        let feature_request_url = about.feature_request_url.clone();
         contact_rows.push(setting_row(
             title,
             Some(
                 loc.tr(
-                    "Report bugs, request features, or browse open issues on GitHub.",
-                    "提交 Bug、提出功能建议，或在 GitHub Issues 中查看已知问题。",
-                    "回報錯誤、提出功能建議，或在 GitHub Issues 中查看已知問題。",
+                    "Report bugs on GitHub Issues or share feature requests in GitHub Discussions.",
+                    "在 GitHub Issues 报告问题，或在社区讨论中提出功能建议。",
+                    "在 GitHub Issues 回報問題，或在社群討論中提出功能建議。",
                 )
                 .to_string(),
             ),
-            secondary_btn(
-                "GitHub Issues",
-                Some(icons::external_link()),
-                false,
-                true,
-                28.0,
-                theme,
-                move || b.send(SettingsCommand::OpenExternalUrl(issues_url.clone())),
-            ),
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    loc.tr("Report issue", "报告问题", "回報問題"),
+                    Some(icons::external_link()),
+                    false,
+                    true,
+                    28.0,
+                    theme,
+                    move || b_issue.send(SettingsCommand::OpenExternalUrl(issues_url.clone())),
+                ))
+                .child(secondary_btn(
+                    loc.tr("Feature request", "功能建议", "功能建議"),
+                    Some(icons::external_link()),
+                    false,
+                    true,
+                    28.0,
+                    theme,
+                    move || {
+                        b_feature.send(SettingsCommand::OpenExternalUrl(
+                            feature_request_url.clone(),
+                        ))
+                    },
+                ))
+                .into_element(),
             false,
             is_highlighted(title, signals),
             theme,

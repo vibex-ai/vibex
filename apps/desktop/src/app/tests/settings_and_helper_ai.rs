@@ -1671,12 +1671,14 @@ fn about_owns_update_toggles_and_contact_feedback_links() {
     assert!(about_ui.contains("SettingsCommand::SetAutoUpdate("));
     assert!(about_ui.contains("SettingsCommand::SetShowUpdatePrompts("));
     assert!(about_ui.contains("about.issues_url"));
+    assert!(about_ui.contains("about.feature_request_url"));
     assert!(about_ui.contains("about.discussions_url"));
     assert!(about_ui.contains("about.website_url"));
     assert!(about_ui.contains("about.docs_url"));
 
     let source = crate::app::app_source();
-    assert!(source.contains("https://github.com/vibex-ai/vibex/issues"));
+    assert!(source.contains("https://github.com/vibex-ai/vibex/issues/new"));
+    assert!(source.contains("https://github.com/vibex-ai/vibex/discussions/new/choose"));
 
     let strings = locale::strings(locale::ResolvedLocale::En);
     let candidates = settings_search_candidates(strings);

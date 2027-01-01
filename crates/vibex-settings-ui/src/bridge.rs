@@ -1085,6 +1085,7 @@ pub struct AboutSettingsSnapshot {
     pub has_whats_new_entries: bool,
     pub show_whats_new_after_update: bool,
     pub issues_url: String,
+    pub feature_request_url: String,
     pub discussions_url: String,
     pub website_url: String,
     pub docs_url: String,
