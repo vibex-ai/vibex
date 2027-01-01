@@ -10,6 +10,7 @@ pub mod agent_local_account;
 mod agent_quota;
 mod agent_self_check;
 mod agent_update;
+mod archive;
 mod auth_catalog;
 mod bot;
 pub mod bot_live;
@@ -22,6 +23,7 @@ pub mod composer;
 mod composer_drafts;
 mod compute;
 mod computer;
+mod data;
 mod events;
 mod first_start;
 mod fixture;
@@ -40,10 +42,12 @@ mod lan_pairing;
 mod lightweight_models;
 mod management;
 pub mod mcp_app_bridge;
+mod media;
 mod native_config_watch;
 pub mod network_proxy;
 mod office;
 mod operator;
+mod pdf;
 pub mod peer_pool;
 mod phone;
 pub mod plugin_connectors;
@@ -122,6 +126,8 @@ use vibex_terminal::TerminalManager;
 use acp_terminal::DesktopAcpTerminalHost;
 
 pub use agent_auth_context::AgentAuthContextService;
+pub use archive::ArchiveRuntime;
+use archive::ArchiveSource;
 pub use bot::BotHandle;
 pub use bot_live::BotLiveCoPilotRuntime;
 pub use browser::BrowserRuntime;
@@ -130,6 +136,8 @@ pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
     driver_install_pinned_command, driver_upgrade_command,
 };
+pub use data::DataRuntime;
+use data::DataSource;
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
 pub use forge_watcher::{
     RepoWatcherTickReport, StewardIngestReport, ingest_steward_events, poll_steward_repos_once,
@@ -138,8 +146,12 @@ pub use forge_webhook::{
     ForgeWebhookOutcome, ForgeWebhookProvider, ForgeWebhookRequest, ForgeWebhookSecrets,
     ForgeWebhookStatus, handle_forge_webhook, hmac_sha256_hex,
 };
+pub use media::MediaRuntime;
+use media::MediaSource;
 pub use office::OfficeRuntime;
 use office::OfficeSource;
+pub use pdf::PdfRuntime;
+use pdf::PdfSource;
 pub use peer_pool::{
     NoopPeerRuntimePool, PeerBotEventSubscription, PeerEventSubscription, PeerFuture,
     PeerLiveEvent, PeerPoolHandle, PeerPumpCallbacks, PeerRuntimeClient, PeerRuntimePool,
@@ -5651,6 +5663,10 @@ pub struct DesktopRuntime {
     phone: Arc<PhoneRuntime>,
     /// Native Office document engine plus its built-in loopback MCP endpoint.
     office: Arc<OfficeRuntime>,
+    pdf: Arc<PdfRuntime>,
+    data: Arc<DataRuntime>,
+    archive: Arc<ArchiveRuntime>,
+    media: Arc<MediaRuntime>,
     /// Compute-worker jobs (`vibex_remote_exec`) over `RemoteGateway`.
     compute: Arc<ComputeRuntime>,
     /// The local model gateway. It owns one loopback listener and the
@@ -6000,6 +6016,10 @@ impl DesktopRuntime {
         let phone_source_cell;
         let computer_source_cell;
         let office_source_cell;
+        let pdf_source_cell;
+        let data_source_cell;
+        let archive_source_cell;
+        let media_source_cell;
         let sidebar_organization = SidebarOrganizationBridge::with_paths_and_pool(
             config.home_dir.join(DESKTOP_UI_STATE_FILE),
             db_pool.clone(),
@@ -6188,6 +6208,26 @@ impl DesktopRuntime {
                 office_source_cell = cell;
                 Arc::new(source)
             })
+            .with_pdf_source({
+                let (source, cell) = PdfSource::new();
+                pdf_source_cell = cell;
+                Arc::new(source)
+            })
+            .with_data_source({
+                let (source, cell) = DataSource::new();
+                data_source_cell = cell;
+                Arc::new(source)
+            })
+            .with_archive_source({
+                let (source, cell) = ArchiveSource::new();
+                archive_source_cell = cell;
+                Arc::new(source)
+            })
+            .with_media_source({
+                let (source, cell) = MediaSource::new();
+                media_source_cell = cell;
+                Arc::new(source)
+            })
             .with_automation_source(Arc::new(AutomationSource::new(automation_handle.clone())))
             .with_agent_runtime_probe_source(Arc::new(providers.clone()))
             .with_agent_usage_source(Arc::new(AgentUsageSource {
@@ -6345,6 +6385,10 @@ impl DesktopRuntime {
             remote.gateway.clone(),
         );
         let office = OfficeRuntime::new(config.home_dir.clone(), db_pool.clone(), agent.clone());
+        let pdf = PdfRuntime::new(db_pool.clone());
+        let data = DataRuntime::new(db_pool.clone());
+        let archive = ArchiveRuntime::new(db_pool.clone());
+        let media = MediaRuntime::new(db_pool.clone());
         // Compute-worker jobs ride the same reverse device RPCs. Jobs a
         // previous run left unfinished are settled as lost (the worker wipes
         // them on its own); a ledger failure only disables the tools.
@@ -6469,6 +6513,10 @@ impl DesktopRuntime {
             computer: computer.clone(),
             phone: phone.clone(),
             office: office.clone(),
+            pdf: pdf.clone(),
+            data: data.clone(),
+            archive: archive.clone(),
+            media: media.clone(),
             compute,
             model_gateway: model_gateway.clone(),
             model_catalog: Arc::clone(&model_catalog),
@@ -6813,6 +6861,10 @@ impl DesktopRuntime {
         let _ = phone_source_cell.set((Arc::clone(&runtime.phone), Arc::downgrade(&runtime)));
         let _ = computer_source_cell.set(Arc::clone(&runtime.computer));
         let _ = office_source_cell.set(Arc::clone(&runtime.office));
+        let _ = pdf_source_cell.set(Arc::clone(&runtime.pdf));
+        let _ = data_source_cell.set(Arc::clone(&runtime.data));
+        let _ = archive_source_cell.set(Arc::clone(&runtime.archive));
+        let _ = media_source_cell.set(Arc::clone(&runtime.media));
         startup_stage("phone_lease_consumer_start", || {
             runtime.spawn_phone_lease_consumer()
         })?;
@@ -9220,6 +9272,26 @@ impl DesktopRuntime {
     /// loopback `Office` MCP endpoint.
     pub fn office(&self) -> Arc<OfficeRuntime> {
         Arc::clone(&self.office)
+    }
+
+    /// The authoritative paged PDF rendering runtime for remote/mobile clients.
+    pub fn pdf(&self) -> Arc<PdfRuntime> {
+        Arc::clone(&self.pdf)
+    }
+
+    /// The authoritative structured data workbench runtime (`CSV`, `TSV`, `SQLite`, `Parquet`).
+    pub fn data(&self) -> Arc<DataRuntime> {
+        Arc::clone(&self.data)
+    }
+
+    /// The authoritative bounded archive inspector & extractor runtime.
+    pub fn archive(&self) -> Arc<ArchiveRuntime> {
+        Arc::clone(&self.archive)
+    }
+
+    /// The authoritative native media workbench & HTTP 206 streaming runtime.
+    pub fn media(&self) -> Arc<MediaRuntime> {
+        Arc::clone(&self.media)
     }
 
     /// Verifies and dispatches an inbound plugin webhook delivery

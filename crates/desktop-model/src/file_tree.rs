@@ -1707,19 +1707,23 @@ pub fn file_icon_descriptor(name: &str, kind: FileEntryKind) -> FileIconDescript
             descriptor(FileIconKind::Markdown, FileIconTone::Document)
         }
         Some(
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "heic" | "ico" | "tiff",
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "heic" | "heif" | "ico"
+            | "tif" | "tiff",
         ) => descriptor(FileIconKind::Image, FileIconTone::Media),
         Some("svg") => descriptor(FileIconKind::Svg, FileIconTone::Media),
-        Some("aac" | "flac" | "m4a" | "mp3" | "ogg" | "wav") => {
+        Some("aac" | "flac" | "m4a" | "mp3" | "ogg" | "opus" | "wav") => {
             descriptor(FileIconKind::Audio, FileIconTone::Media)
         }
-        Some("avi" | "mkv" | "mov" | "mp4" | "webm") => {
+        Some("avi" | "m4v" | "mkv" | "mov" | "mp4" | "webm") => {
             descriptor(FileIconKind::Video, FileIconTone::Media)
         }
-        Some("zip" | "gz" | "tar" | "7z" | "bz2" | "rar" | "tgz" | "xz") => {
-            descriptor(FileIconKind::Archive, FileIconTone::Data)
+        Some(
+            "zip" | "gz" | "tar" | "7z" | "bz2" | "rar" | "tgz" | "xz" | "txz" | "tbz2" | "tbz"
+            | "zst" | "tzst" | "jar" | "apk" | "whl" | "vbxpkg",
+        ) => descriptor(FileIconKind::Archive, FileIconTone::Data),
+        Some("db" | "sqlite" | "sqlite3" | "parquet" | "sql") => {
+            descriptor(FileIconKind::Database, FileIconTone::Data)
         }
-        Some("db" | "sqlite" | "sql") => descriptor(FileIconKind::Database, FileIconTone::Data),
         Some("csv" | "tsv") => descriptor(FileIconKind::Spreadsheet, FileIconTone::Data),
         Some("ods" | "xls" | "xlsx" | "xltx" | "xlsm" | "xltm" | "xlam") => {
             descriptor(FileIconKind::Excel, FileIconTone::Data)

@@ -1493,6 +1493,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:arrow-bit-utils@60.3.0:c19b7c6f923b580a",
+      "name": "arrow-bit-utils",
+      "version": "60.3.0",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/arrow-bit-utils@60.3.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/apache/arrow-rs"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:as-raw-xcb-connection@1.0.1:c19b7c6f923b580a",
       "name": "as-raw-xcb-connection",
       "version": "1.0.1",
@@ -7752,6 +7788,78 @@
         {
           "type": "vcs",
           "url": "https://github.com/RustCrypto/traits"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:csv@1.4.0:c19b7c6f923b580a",
+      "name": "csv",
+      "version": "1.4.0",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/csv@1.4.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Unlicense"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/rust-csv"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:csv-core@0.1.13:c19b7c6f923b580a",
+      "name": "csv-core",
+      "version": "0.1.13",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/csv-core@0.1.13",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Unlicense"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/rust-csv"
         }
       ]
     },
@@ -18701,6 +18809,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:lzma-rust2@0.27.0:c19b7c6f923b580a",
+      "name": "lzma-rust2",
+      "version": "0.27.0",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/lzma-rust2@0.27.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/hasenbanck/lzma-rust2/"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:mac@0.1.1:c19b7c6f923b580a",
       "name": "mac",
       "version": "0.1.1",
@@ -20834,6 +20978,42 @@
         }
       ],
       "purl": "pkg:cargo/num-bigint@0.4.8",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rust-num/num-bigint"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:num-bigint@0.5.1:c19b7c6f923b580a",
+      "name": "num-bigint",
+      "version": "0.5.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/num-bigint@0.5.1",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -23412,6 +23592,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/Amanieu/parking_lot"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:parquet@60.3.0:c19b7c6f923b580a",
+      "name": "parquet",
+      "version": "60.3.0",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/parquet@60.3.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/apache/arrow-rs"
         }
       ]
     },
@@ -29501,6 +29717,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:seq-macro@0.3.6:c19b7c6f923b580a",
+      "name": "seq-macro",
+      "version": "0.3.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/seq-macro@0.3.6",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/dtolnay/seq-macro"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:serde@1.0.228:c19b7c6f923b580a",
       "name": "serde",
       "version": "1.0.228",
@@ -30036,6 +30288,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/dtolnay/serde-yaml"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:sevenz-rust2@0.30.0:c19b7c6f923b580a",
+      "name": "sevenz-rust2",
+      "version": "0.30.0",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/sevenz-rust2@0.30.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/hasenbanck/sevenz-rust"
         }
       ]
     },
@@ -37205,6 +37493,78 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-archive-ui@0.2.3:dee2330ba2311937",
+      "name": "vibex-archive-ui",
+      "version": "0.2.3",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-archive-ui@0.2.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/vibex-archive-ui"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:vibex-archive-viewer@0.2.3:3fd1ca9720eaf6db",
+      "name": "vibex-archive-viewer",
+      "version": "0.2.3",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-archive-viewer@0.2.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/archive-viewer"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-backend@0.2.3:14559522eff35735",
       "name": "vibex-backend",
       "version": "0.2.3",
@@ -37601,6 +37961,78 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-data-ui@0.2.3:b8654c6b1bdf695c",
+      "name": "vibex-data-ui",
+      "version": "0.2.3",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-data-ui@0.2.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/vibex-data-ui"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:vibex-data-viewer@0.2.3:0467856329937da6",
+      "name": "vibex-data-viewer",
+      "version": "0.2.3",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-data-viewer@0.2.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/data-viewer"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-db@0.2.3:b0d5d96e1f6cacc2",
       "name": "vibex-db",
       "version": "0.2.3",
@@ -37925,6 +38357,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-inspect-ui@0.2.3:75298199cb5c4247",
+      "name": "vibex-inspect-ui",
+      "version": "0.2.3",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-inspect-ui@0.2.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/vibex-inspect-ui"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-locale@0.2.3:f543b0d548399aaa",
       "name": "vibex-locale",
       "version": "0.2.3",
@@ -37974,6 +38442,78 @@
         {
           "name": "vibex:cargo-source",
           "value": "path:crates/vibex-management-ui"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:vibex-media-engine@0.2.3:c7509cb397b29ebe",
+      "name": "vibex-media-engine",
+      "version": "0.2.3",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-media-engine@0.2.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/media-engine"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:vibex-media-ui@0.2.3:4738af10b629bdfc",
+      "name": "vibex-media-ui",
+      "version": "0.2.3",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-media-ui@0.2.3",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/vibex-media-ui"
         },
         {
           "name": "vibex:selected-license",
@@ -46052,6 +46592,7 @@
       "dependsOn": [
         "cargo:cfg-if@1.0.4:c19b7c6f923b580a",
         "cargo:const-random@0.1.18:c19b7c6f923b580a",
+        "cargo:getrandom@0.3.4:c19b7c6f923b580a",
         "cargo:once_cell@1.21.4:c19b7c6f923b580a",
         "cargo:version_check@0.9.5:c19b7c6f923b580a",
         "cargo:zerocopy@0.8.52:c19b7c6f923b580a"
@@ -46229,6 +46770,10 @@
     },
     {
       "ref": "cargo:arrayvec@0.7.8:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
+      "ref": "cargo:arrow-bit-utils@60.3.0:c19b7c6f923b580a",
       "dependsOn": []
     },
     {
@@ -47726,6 +48271,21 @@
       "ref": "cargo:crypto-common@0.2.2:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:hybrid-array@0.4.13:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:csv-core@0.1.13:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:memchr@2.8.2:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:csv@1.4.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:csv-core@0.1.13:c19b7c6f923b580a",
+        "cargo:itoa@1.0.18:c19b7c6f923b580a",
+        "cargo:ryu@1.0.23:c19b7c6f923b580a",
+        "cargo:serde_core@1.0.228:c19b7c6f923b580a"
       ]
     },
     {
@@ -50354,6 +50914,12 @@
       ]
     },
     {
+      "ref": "cargo:lzma-rust2@0.27.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:sha2@0.11.0:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:mac-notification-sys@0.6.15:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:cc@1.11.2:c19b7c6f923b580a",
@@ -50969,6 +51535,13 @@
       ]
     },
     {
+      "ref": "cargo:num-bigint@0.5.1:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:num-integer@0.1.46:c19b7c6f923b580a",
+        "cargo:num-traits@0.2.19:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:num-complex@0.4.6:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:bytemuck@1.25.0:c19b7c6f923b580a",
@@ -51168,9 +51741,12 @@
       "ref": "cargo:objc2-core-graphics@0.3.2:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:block2@0.6.2:c19b7c6f923b580a",
         "cargo:dispatch2@0.3.1:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-io-surface@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-metal@0.3.2:c19b7c6f923b580a",
         "cargo:objc2@0.6.5:c19b7c6f923b580a"
       ]
     },
@@ -51210,6 +51786,7 @@
       "ref": "cargo:objc2-core-video@0.3.2:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:block2@0.6.2:c19b7c6f923b580a",
         "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-core-graphics@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-io-surface@0.3.2:c19b7c6f923b580a",
@@ -51243,8 +51820,10 @@
     {
       "ref": "cargo:objc2-image-io@0.3.2:c19b7c6f923b580a",
       "dependsOn": [
+        "cargo:block2@0.6.2:c19b7c6f923b580a",
         "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
-        "cargo:objc2-core-graphics@0.3.2:c19b7c6f923b580a"
+        "cargo:objc2-core-graphics@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2@0.6.5:c19b7c6f923b580a"
       ]
     },
     {
@@ -51540,6 +52119,24 @@
         "cargo:redox_syscall@0.5.18:c19b7c6f923b580a",
         "cargo:smallvec@1.15.2:c19b7c6f923b580a",
         "cargo:windows-link@0.2.1:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:parquet@60.3.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:ahash@0.8.12:c19b7c6f923b580a",
+        "cargo:arrow-bit-utils@60.3.0:c19b7c6f923b580a",
+        "cargo:bytes@1.12.0:c19b7c6f923b580a",
+        "cargo:flate2@1.1.9:c19b7c6f923b580a",
+        "cargo:half@2.7.1:c19b7c6f923b580a",
+        "cargo:hashbrown@0.17.1:c19b7c6f923b580a",
+        "cargo:num-bigint@0.5.1:c19b7c6f923b580a",
+        "cargo:num-integer@0.1.46:c19b7c6f923b580a",
+        "cargo:num-traits@0.2.19:c19b7c6f923b580a",
+        "cargo:seq-macro@0.3.6:c19b7c6f923b580a",
+        "cargo:snap@1.1.2:c19b7c6f923b580a",
+        "cargo:twox-hash@2.1.5:c19b7c6f923b580a",
+        "cargo:zstd@0.14.5:c19b7c6f923b580a"
       ]
     },
     {
@@ -52966,6 +53563,10 @@
       ]
     },
     {
+      "ref": "cargo:seq-macro@0.3.6:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
       "ref": "cargo:serde-saphyr@1.3.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:annotate-snippets@0.12.16:c19b7c6f923b580a",
@@ -53097,6 +53698,17 @@
         "cargo:ryu@1.0.23:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:unsafe-libyaml@0.2.11:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:sevenz-rust2@0.30.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bzip2@0.6.1:c19b7c6f923b580a",
+        "cargo:crc32fast@1.5.0:c19b7c6f923b580a",
+        "cargo:flate2@1.1.9:c19b7c6f923b580a",
+        "cargo:js-sys@0.3.106:c19b7c6f923b580a",
+        "cargo:lzma-rust2@0.27.0:c19b7c6f923b580a",
+        "cargo:wasm-bindgen@0.2.129:c19b7c6f923b580a"
       ]
     },
     {
@@ -54592,6 +55204,34 @@
       ]
     },
     {
+      "ref": "cargo:vibex-archive-ui@0.2.3:dee2330ba2311937",
+      "dependsOn": [
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:vibex-nsh-ui@0.2.3:64ec2b2dcd3d53ef"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-archive-viewer@0.2.3:3fd1ca9720eaf6db",
+      "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:bzip2@0.6.1:c19b7c6f923b580a",
+        "cargo:flate2@1.1.9:c19b7c6f923b580a",
+        "cargo:lzma-rust2@0.27.0:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sevenz-rust2@0.30.0:c19b7c6f923b580a",
+        "cargo:tar@0.4.46:c19b7c6f923b580a",
+        "cargo:tokio@1.54.2:c19b7c6f923b580a",
+        "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:vibex-fs@0.2.3:9fbf48bd55955db3",
+        "cargo:zip@9.1.3:c19b7c6f923b580a",
+        "cargo:zstd@0.14.5:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:vibex-backend@0.2.3:14559522eff35735",
       "dependsOn": [
         "cargo:serde@1.0.228:c19b7c6f923b580a",
@@ -54769,6 +55409,30 @@
       ]
     },
     {
+      "ref": "cargo:vibex-data-ui@0.2.3:b8654c6b1bdf695c",
+      "dependsOn": [
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:vibex-nsh-ui@0.2.3:64ec2b2dcd3d53ef"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-data-viewer@0.2.3:0467856329937da6",
+      "dependsOn": [
+        "cargo:csv@1.4.0:c19b7c6f923b580a",
+        "cargo:encoding_rs@0.8.35:c19b7c6f923b580a",
+        "cargo:parquet@60.3.0:c19b7c6f923b580a",
+        "cargo:rusqlite@0.37.0:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:tokio@1.54.2:c19b7c6f923b580a",
+        "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:vibex-fs@0.2.3:9fbf48bd55955db3"
+      ]
+    },
+    {
       "ref": "cargo:vibex-db@0.2.3:b0d5d96e1f6cacc2",
       "dependsOn": [
         "cargo:dirs@6.0.0:c19b7c6f923b580a",
@@ -54805,6 +55469,7 @@
         "cargo:flate2@1.1.9:c19b7c6f923b580a",
         "cargo:fs2@0.4.3:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:image@0.25.10:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:mdns-sd@0.21.0:c19b7c6f923b580a",
         "cargo:notify@9.0.0:c19b7c6f923b580a",
@@ -54825,12 +55490,15 @@
         "cargo:vibex-agent-acp@0.2.3:a2bd4049efbf7469",
         "cargo:vibex-agent@0.2.3:1d51dd7c8fac44fa",
         "cargo:vibex-app-update@0.2.3:f60e76a96d343114",
+        "cargo:vibex-archive-viewer@0.2.3:3fd1ca9720eaf6db",
         "cargo:vibex-backup@0.2.3:b0c1fc8c085adede",
         "cargo:vibex-bot@0.2.3:6cd939161a1bb9ec",
         "cargo:vibex-browser@0.2.3:df2965b12b4b9031",
         "cargo:vibex-computer@0.2.3:f31c18d8a1808a23",
         "cargo:vibex-config-switch@0.2.3:15ba9694989d1411",
+        "cargo:vibex-content@0.2.3:f936269d77d1b44a",
         "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:vibex-data-viewer@0.2.3:0467856329937da6",
         "cargo:vibex-db@0.2.3:b0d5d96e1f6cacc2",
         "cargo:vibex-desktop-model@0.2.3:3eccb8226f5ee757",
         "cargo:vibex-diagnostics@0.2.3:f071779acd132fc6",
@@ -54838,6 +55506,7 @@
         "cargo:vibex-fs@0.2.3:9fbf48bd55955db3",
         "cargo:vibex-git@0.2.3:b6ca7a78bc73d037",
         "cargo:vibex-im-channel@0.2.3:d789618ce93dd90b",
+        "cargo:vibex-media-engine@0.2.3:c7509cb397b29ebe",
         "cargo:vibex-model-catalog@0.2.3:1bc02d71b534700b",
         "cargo:vibex-model-gateway@0.2.3:5811db0c4b687e85",
         "cargo:vibex-office@0.2.3:52ce050d1f2f6d04",
@@ -54880,6 +55549,7 @@
         "cargo:image@0.25.10:c19b7c6f923b580a",
         "cargo:jiff@1.0.3:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
+        "cargo:libloading@0.8.9:c19b7c6f923b580a",
         "cargo:markdown@1.0.0:c19b7c6f923b580a",
         "cargo:mimalloc@3.7.3:c19b7c6f923b580a",
         "cargo:notify@9.0.0:c19b7c6f923b580a",
@@ -54888,6 +55558,12 @@
         "cargo:nsh-engine@0.12.0:c19b7c6f923b580a",
         "cargo:nsh-js@0.12.0:c19b7c6f923b580a",
         "cargo:nsh-platform-gpui@0.12.0:c19b7c6f923b580a",
+        "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-graphics@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-video@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-foundation@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-image-io@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2@0.6.5:c19b7c6f923b580a",
         "cargo:pdfium-render@0.9.3:c19b7c6f923b580a",
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
         "cargo:qrcode@0.14.1:c19b7c6f923b580a",
@@ -54912,6 +55588,8 @@
         "cargo:vibex-agent-acp@0.2.3:a2bd4049efbf7469",
         "cargo:vibex-agent@0.2.3:1d51dd7c8fac44fa",
         "cargo:vibex-app-update@0.2.3:f60e76a96d343114",
+        "cargo:vibex-archive-ui@0.2.3:dee2330ba2311937",
+        "cargo:vibex-archive-viewer@0.2.3:3fd1ca9720eaf6db",
         "cargo:vibex-backend@0.2.3:14559522eff35735",
         "cargo:vibex-bot-ui@0.2.3:e29c643b24167461",
         "cargo:vibex-bot@0.2.3:6cd939161a1bb9ec",
@@ -54921,10 +55599,16 @@
         "cargo:vibex-config-switch@0.2.3:15ba9694989d1411",
         "cargo:vibex-content@0.2.3:f936269d77d1b44a",
         "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:vibex-data-ui@0.2.3:b8654c6b1bdf695c",
+        "cargo:vibex-data-viewer@0.2.3:0467856329937da6",
         "cargo:vibex-desktop-model@0.2.3:3eccb8226f5ee757",
         "cargo:vibex-desktop-runtime@0.2.3:7b92bf06aa544433",
         "cargo:vibex-forge-ui@0.2.3:09f4cde5616a5327",
+        "cargo:vibex-fs@0.2.3:9fbf48bd55955db3",
+        "cargo:vibex-inspect-ui@0.2.3:75298199cb5c4247",
         "cargo:vibex-management-ui@0.2.3:8724af42ff3ea205",
+        "cargo:vibex-media-engine@0.2.3:c7509cb397b29ebe",
+        "cargo:vibex-media-ui@0.2.3:4738af10b629bdfc",
         "cargo:vibex-nsh-ui@0.2.3:64ec2b2dcd3d53ef",
         "cargo:vibex-office-ui@0.2.3:dce4d8abc42a72c1",
         "cargo:vibex-office@0.2.3:52ce050d1f2f6d04",
@@ -55005,6 +55689,8 @@
     {
       "ref": "cargo:vibex-fs@0.2.3:9fbf48bd55955db3",
       "dependsOn": [
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:encoding_rs@0.8.35:c19b7c6f923b580a",
         "cargo:ignore@0.4.26:c19b7c6f923b580a",
         "cargo:regex@1.12.4:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
@@ -55045,6 +55731,16 @@
       ]
     },
     {
+      "ref": "cargo:vibex-inspect-ui@0.2.3:75298199cb5c4247",
+      "dependsOn": [
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:vibex-nsh-ui@0.2.3:64ec2b2dcd3d53ef"
+      ]
+    },
+    {
       "ref": "cargo:vibex-locale@0.2.3:f543b0d548399aaa",
       "dependsOn": []
     },
@@ -55058,6 +55754,31 @@
         "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
         "cargo:vibex-desktop-model@0.2.3:3eccb8226f5ee757",
         "cargo:vibex-locale@0.2.3:f543b0d548399aaa",
+        "cargo:vibex-nsh-ui@0.2.3:64ec2b2dcd3d53ef"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-media-engine@0.2.3:c7509cb397b29ebe",
+      "dependsOn": [
+        "cargo:axum@0.8.9:c19b7c6f923b580a",
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:tokio@1.54.2:c19b7c6f923b580a",
+        "cargo:uuid@1.23.3:c19b7c6f923b580a",
+        "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
+        "cargo:vibex-fs@0.2.3:9fbf48bd55955db3"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-media-ui@0.2.3:4738af10b629bdfc",
+      "dependsOn": [
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:nsh-base@0.12.0:c19b7c6f923b580a",
+        "cargo:nsh-core@0.12.0:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:vibex-core@0.2.3:a1f32ad3e304847a",
         "cargo:vibex-nsh-ui@0.2.3:64ec2b2dcd3d53ef"
       ]
     },
@@ -55272,6 +55993,7 @@
         "cargo:vibex-db@0.2.3:b0d5d96e1f6cacc2",
         "cargo:vibex-fs@0.2.3:9fbf48bd55955db3",
         "cargo:vibex-git@0.2.3:b6ca7a78bc73d037",
+        "cargo:vibex-media-engine@0.2.3:c7509cb397b29ebe",
         "cargo:vibex-relay@0.2.3:0c0a0267098c7864",
         "cargo:vibex-terminal@0.2.3:73363de7836b4dd0",
         "cargo:vibex-workspace-snapshot@0.2.3:eabb7a4afba03402",

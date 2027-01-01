@@ -1,0 +1,18 @@
+[package]
+name = "vibex-archive-ui"
+version = "0.2.3"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform Native Shell (nsh) Spatial Archive Workbench (ZIP, TAR, GZIP, BZIP2, ZSTD)."
+
+[dependencies]
+futures-util.workspace = true
+nsh-base.workspace = true
+nsh-core.workspace = true
+vibex-core = { path = "../core" }
+vibex-nsh-ui = { path = "../vibex-nsh-ui" }
+
+[lib]
+doctest = false

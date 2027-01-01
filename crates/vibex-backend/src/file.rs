@@ -1,7 +1,8 @@
 use vibex_core::{
-    FileFormatRequest, FileFormatResponse, FileMutationRequest, FileReadRequest, FileReadResponse,
-    FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteBytesRequest,
-    FileWriteBytesResponse, FileWriteRequest, WorkspaceId,
+    FileFormatRequest, FileFormatResponse, FileHexSliceRequest, FileHexSliceResponse,
+    FileLinesWindowRequest, FileLinesWindowResponse, FileMutationRequest, FileReadRequest,
+    FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
+    FileWriteBytesRequest, FileWriteBytesResponse, FileWriteRequest, WorkspaceId,
 };
 
 use crate::{BackendBound, BackendError, BackendFuture, MutationRequest};
@@ -25,6 +26,30 @@ pub trait FileBackend: BackendBound {
     fn search_files(&self, request: FileSearchRequest) -> BackendFuture<'_, Vec<FileSearchResult>>;
 
     fn read_file(&self, request: FileReadRequest) -> BackendFuture<'_, FileReadResponse>;
+
+    fn read_file_hex_slice(
+        &self,
+        _request: FileHexSliceRequest,
+    ) -> BackendFuture<'_, FileHexSliceResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_hex_slice_unavailable",
+                "Hex slice inspection is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn read_file_lines_window(
+        &self,
+        _request: FileLinesWindowRequest,
+    ) -> BackendFuture<'_, FileLinesWindowResponse> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "file_lines_window_unavailable",
+                "Streaming line inspection is unavailable on this backend",
+            ))
+        })
+    }
 
     /// Reads bounded raw bytes for a workspace-relative path.
     ///

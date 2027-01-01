@@ -46,7 +46,8 @@ use vibex_core::{
     BrowserSession, BrowserSessionId, BrowserSessionSnapshot, BrowserTab, BrowserTabId,
     BrowserUnavailableReason, CancelAgentSessionRuntimeSwitchRequest, ContinueAgentTurnRequest,
     CreateAgentSessionRequest, DiagnosticExportOutcome, DiagnosticExportPayload,
-    DismissUiSurfaceRequest, FetchTimelineRequest, FileMutationRequest, FileReadRequest,
+    DismissUiSurfaceRequest, FetchTimelineRequest, FileHexSliceRequest, FileHexSliceResponse,
+    FileLinesWindowRequest, FileLinesWindowResponse, FileMutationRequest, FileReadRequest,
     FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
     FileWriteRequest, ForkAgentSessionRequest, GetMessageSubmissionRequest,
     GitBranchCheckoutRequest, GitBranchCreateRequest, GitBranchListResponse, GitCommitDetail,
@@ -124,24 +125,25 @@ use vibex_core::{
     RemoteDeviceCancelPairingOfferRequest, RemoteDeviceCreatePairingOfferRequest,
     RemoteDeviceDetail, RemoteDeviceListRequest, RemoteDeviceListResponse, RemoteDeviceRequest,
     RemoteDeviceRevokeRequest, RemoteFileCopyResponse, RemoteFileCreateDirectoryResponse,
-    RemoteFileDeleteResponse, RemoteFileMutationRequest, RemoteFileReadRequest,
-    RemoteFileReadResponse, RemoteFileRenameResponse, RemoteFileSearchRequest,
-    RemoteFileSearchResponse, RemoteFileTreeRequest, RemoteFileTreeResponse,
-    RemoteFileWriteRequest, RemoteFileWriteResponse, RemoteGitBlameRequest, RemoteGitBlameResponse,
-    RemoteGitBranchCheckoutRequest, RemoteGitBranchCreateRequest, RemoteGitBranchListRequest,
-    RemoteGitBranchListResponse, RemoteGitCommitDetailRequest, RemoteGitCommitDetailResponse,
-    RemoteGitCommitRequest, RemoteGitCommitResponse, RemoteGitDiffRequest, RemoteGitDiffResponse,
-    RemoteGitHistoryRequest, RemoteGitHistoryResponse, RemoteGitMergeRequest,
-    RemoteGitMergeResponse, RemoteGitRebaseRequest, RemoteGitRebaseResponse,
-    RemoteGitRemoteActionRequest, RemoteGitRemoteActionResponse, RemoteGitStageRequest,
-    RemoteGitStashDetailRequest, RemoteGitStashDetailResponse, RemoteGitStashRequest,
-    RemoteGitStashResponse, RemoteGitStatusMutationResponse, RemoteGitStatusRequest,
-    RemoteGitStatusResponse, RemoteGitWorktreeEligibilityRequest,
-    RemoteGitWorktreeEligibilityResponse, RemoteGitWorktreeRenameBranchRequest,
-    RemoteGitWorktreeSnapshotRequest, RemoteGitWorktreeSnapshotResponse, RemoteOperationKind,
-    RemotePairingOfferSummary, RemoteProviderHealthSummaryListRequest,
-    RemoteProviderHealthSummaryListResponse, RemoteProviderManagementSnapshot,
-    RemoteProviderRequest, RemoteProviderRunHealthProbesRequest,
+    RemoteFileDeleteResponse, RemoteFileMutationRequest, RemoteFileReadHexSliceRequest,
+    RemoteFileReadHexSliceResponse, RemoteFileReadLinesWindowRequest,
+    RemoteFileReadLinesWindowResponse, RemoteFileReadRequest, RemoteFileReadResponse,
+    RemoteFileRenameResponse, RemoteFileSearchRequest, RemoteFileSearchResponse,
+    RemoteFileTreeRequest, RemoteFileTreeResponse, RemoteFileWriteRequest, RemoteFileWriteResponse,
+    RemoteGitBlameRequest, RemoteGitBlameResponse, RemoteGitBranchCheckoutRequest,
+    RemoteGitBranchCreateRequest, RemoteGitBranchListRequest, RemoteGitBranchListResponse,
+    RemoteGitCommitDetailRequest, RemoteGitCommitDetailResponse, RemoteGitCommitRequest,
+    RemoteGitCommitResponse, RemoteGitDiffRequest, RemoteGitDiffResponse, RemoteGitHistoryRequest,
+    RemoteGitHistoryResponse, RemoteGitMergeRequest, RemoteGitMergeResponse,
+    RemoteGitRebaseRequest, RemoteGitRebaseResponse, RemoteGitRemoteActionRequest,
+    RemoteGitRemoteActionResponse, RemoteGitStageRequest, RemoteGitStashDetailRequest,
+    RemoteGitStashDetailResponse, RemoteGitStashRequest, RemoteGitStashResponse,
+    RemoteGitStatusMutationResponse, RemoteGitStatusRequest, RemoteGitStatusResponse,
+    RemoteGitWorktreeEligibilityRequest, RemoteGitWorktreeEligibilityResponse,
+    RemoteGitWorktreeRenameBranchRequest, RemoteGitWorktreeSnapshotRequest,
+    RemoteGitWorktreeSnapshotResponse, RemoteOperationKind, RemotePairingOfferSummary,
+    RemoteProviderHealthSummaryListRequest, RemoteProviderHealthSummaryListResponse,
+    RemoteProviderManagementSnapshot, RemoteProviderRequest, RemoteProviderRunHealthProbesRequest,
     RemoteProviderRunHealthProbesResponse, RemoteRenameDeviceRequest, RemoteRevokeDeviceRequest,
     RemoteTerminalCreateRequest, RemoteTerminalCreateResponse, RemoteTerminalKillRequest,
     RemoteTerminalKillResponse, RemoteTerminalListRequest, RemoteTerminalListResponse,
@@ -1413,6 +1415,10 @@ impl WebRemoteBackend {
         .with_phone(self.clone())
         .with_computer(self.clone())
         .with_office(self.clone())
+        .with_pdf(self.clone())
+        .with_data(self.clone())
+        .with_archive(self.clone())
+        .with_media(self.clone())
     }
 }
 
@@ -4389,6 +4395,53 @@ impl FileBackend for WebRemoteBackend {
         })
     }
 
+    fn read_file_hex_slice(
+        &self,
+        request: FileHexSliceRequest,
+    ) -> BackendFuture<'_, FileHexSliceResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteWorkbenchRequest::FileReadHexSlice(RemoteFileReadHexSliceRequest {
+                auth: this.auth(),
+                request,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<RemoteFileReadHexSliceResponse>(value)?.slice)
+        })
+    }
+
+    fn read_file_lines_window(
+        &self,
+        request: FileLinesWindowRequest,
+    ) -> BackendFuture<'_, FileLinesWindowResponse> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload =
+                RemoteWorkbenchRequest::FileReadLinesWindow(RemoteFileReadLinesWindowRequest {
+                    auth: this.auth(),
+                    request,
+                });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::WorkspaceFile,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            Ok(decode::<RemoteFileReadLinesWindowResponse>(value)?.window)
+        })
+    }
+
     fn read_file_bytes(
         &self,
         workspace_id: WorkspaceId,
@@ -5805,6 +5858,174 @@ impl WebRemoteBackend {
         Ok(())
     }
 
+    async fn data_rpc<T: DeserializeOwned>(
+        &self,
+        action: vibex_core::RemoteDataAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<T> {
+        let payload = RemoteWorkbenchRequest::DataRpc(vibex_core::RemoteDataRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let value = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        decode(value)
+    }
+
+    async fn data_rpc_unit(
+        &self,
+        action: vibex_core::RemoteDataAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<()> {
+        let payload = RemoteWorkbenchRequest::DataRpc(vibex_core::RemoteDataRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let _ = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn archive_rpc<T: DeserializeOwned>(
+        &self,
+        action: vibex_core::RemoteArchiveAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<T> {
+        let payload = RemoteWorkbenchRequest::ArchiveRpc(vibex_core::RemoteArchiveRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let value = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        decode(value)
+    }
+
+    async fn archive_rpc_unit(
+        &self,
+        action: vibex_core::RemoteArchiveAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<()> {
+        let payload = RemoteWorkbenchRequest::ArchiveRpc(vibex_core::RemoteArchiveRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let _ = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn media_rpc<T: DeserializeOwned>(
+        &self,
+        action: vibex_core::RemoteMediaAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<T> {
+        let payload = RemoteWorkbenchRequest::MediaRpc(vibex_core::RemoteMediaRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let value = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        decode(value)
+    }
+
+    async fn media_rpc_unit(
+        &self,
+        action: vibex_core::RemoteMediaAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<()> {
+        let payload = RemoteWorkbenchRequest::MediaRpc(vibex_core::RemoteMediaRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let _ = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn pdf_rpc<T: DeserializeOwned>(
+        &self,
+        action: vibex_core::RemotePdfAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<T> {
+        let payload = RemoteWorkbenchRequest::PdfRpc(vibex_core::RemotePdfRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let value = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        decode(value)
+    }
+
+    async fn pdf_rpc_unit(
+        &self,
+        action: vibex_core::RemotePdfAction,
+        timeout: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<()> {
+        let payload = RemoteWorkbenchRequest::PdfRpc(vibex_core::RemotePdfRpcRequest {
+            auth: self.auth(),
+            action,
+        });
+        let _ = self
+            .rpc(
+                RemoteOperationKind::WorkspaceFile,
+                payload,
+                None,
+                None,
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn office_rpc<T: DeserializeOwned>(
         &self,
         action: vibex_core::RemoteOfficeAction,
@@ -6855,6 +7076,247 @@ impl vibex_backend::ComputerFrameSubscription for RemoteComputerFrameSubscriptio
                     Some(_) => {}
                 }
             }
+        })
+    }
+}
+
+impl vibex_backend::DataBackend for WebRemoteBackend {
+    fn open_data_session(
+        &self,
+        req: vibex_core::OpenDataSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::DataDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.data_rpc(
+                vibex_core::RemoteDataAction::OpenSession(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn read_data_viewport(
+        &self,
+        req: vibex_core::ReadDataViewportRequest,
+    ) -> BackendFuture<'_, vibex_core::DataViewport> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.data_rpc(
+                vibex_core::RemoteDataAction::ReadViewport(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn execute_data_sql(
+        &self,
+        req: vibex_core::ExecuteDataSqlRequest,
+    ) -> BackendFuture<'_, vibex_core::DataSqlQueryResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.data_rpc(
+                vibex_core::RemoteDataAction::ExecuteSql(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn update_data_cells(
+        &self,
+        req: vibex_core::UpdateDataCellsRequest,
+    ) -> BackendFuture<'_, vibex_core::DataDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.data_rpc(
+                vibex_core::RemoteDataAction::UpdateCells(req),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn save_data_document(
+        &self,
+        req: vibex_core::SaveDataDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::DataDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.data_rpc(
+                vibex_core::RemoteDataAction::SaveDocument(req),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+
+    fn export_data_csv(
+        &self,
+        req: vibex_core::ExportDataCsvRequest,
+    ) -> BackendFuture<'_, vibex_core::DataCsvExport> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.data_rpc(
+                vibex_core::RemoteDataAction::ExportCsv(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn close_data_session(&self, session_id: vibex_core::DataSessionId) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.data_rpc_unit(
+                vibex_core::RemoteDataAction::CloseSession { session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+}
+
+impl vibex_backend::ArchiveBackend for WebRemoteBackend {
+    fn open_archive_session(
+        &self,
+        req: vibex_core::OpenArchiveSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::ArchiveDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.archive_rpc(
+                vibex_core::RemoteArchiveAction::OpenSession(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn read_archive_entry(
+        &self,
+        req: vibex_core::ReadArchiveEntryRequest,
+    ) -> BackendFuture<'_, vibex_core::ArchiveEntryPreview> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.archive_rpc(
+                vibex_core::RemoteArchiveAction::ReadEntry(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn extract_archive(
+        &self,
+        req: vibex_core::ExtractArchiveRequest,
+    ) -> BackendFuture<'_, vibex_core::ExtractArchiveResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.archive_rpc(
+                vibex_core::RemoteArchiveAction::Extract(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn close_archive_session(
+        &self,
+        session_id: vibex_core::ArchiveSessionId,
+    ) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.archive_rpc_unit(
+                vibex_core::RemoteArchiveAction::CloseSession(
+                    vibex_core::CloseArchiveSessionRequest { session_id },
+                ),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+}
+
+impl vibex_backend::MediaBackend for WebRemoteBackend {
+    fn open_media_session(
+        &self,
+        req: vibex_core::OpenMediaSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::MediaDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.media_rpc(
+                vibex_core::RemoteMediaAction::OpenSession(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn read_media_range(
+        &self,
+        req: vibex_core::ReadMediaRangeRequest,
+    ) -> BackendFuture<'_, vibex_core::MediaRangeChunk> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.media_rpc(
+                vibex_core::RemoteMediaAction::ReadRange(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn close_media_session(&self, session_id: vibex_core::MediaSessionId) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.media_rpc_unit(
+                vibex_core::RemoteMediaAction::CloseSession(vibex_core::CloseMediaSessionRequest {
+                    session_id,
+                }),
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
+        })
+    }
+}
+
+impl vibex_backend::PdfBackend for WebRemoteBackend {
+    fn open_pdf_session(
+        &self,
+        req: vibex_core::OpenPdfSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::PdfDocumentSnapshot> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.pdf_rpc(
+                vibex_core::RemotePdfAction::OpenSession(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn render_pdf_page(
+        &self,
+        req: vibex_core::RenderPdfPageRequest,
+    ) -> BackendFuture<'_, vibex_core::PdfRenderedPage> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.pdf_rpc(
+                vibex_core::RemotePdfAction::RenderPage(req),
+                vibex_core::RemoteTimeoutClass::LongRunning,
+            )
+            .await
+        })
+    }
+
+    fn close_pdf_session(&self, session_id: vibex_core::PdfSessionId) -> BackendFuture<'_, ()> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.pdf_rpc_unit(
+                vibex_core::RemotePdfAction::CloseSession { session_id },
+                vibex_core::RemoteTimeoutClass::Standard,
+            )
+            .await
         })
     }
 }

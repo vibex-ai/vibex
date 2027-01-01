@@ -29,6 +29,7 @@ vibex-core = { path = "../core" }
 vibex-db = { path = "../db" }
 vibex-fs = { path = "../fs" }
 vibex-git = { path = "../git" }
+vibex-media-engine = { path = "../media-engine" }
 vibex-terminal = { path = "../terminal" }
 vibex-relay = { path = "../relay" }
 vibex-workspace-snapshot = { path = "../workspace-snapshot" }

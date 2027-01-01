@@ -14,10 +14,13 @@ pub const IMAGE_CACHE_BYTE_LIMIT: usize = 128 * 1024 * 1024;
 pub enum ContentPreviewKind {
     TextEditor,
     Markdown,
+    Diagram,
     Image,
     MediaExternalOnly,
     Pdf,
     Office,
+    DataTable,
+    Archive,
     UnsupportedBinary,
 }
 
@@ -25,9 +28,11 @@ pub fn content_preview_kind(file: &FileReadResponse) -> ContentPreviewKind {
     let path_kind = content_preview_kind_for_path(&file.path);
     match file.preview_kind {
         FilePreviewKind::Text => match path_kind {
-            ContentPreviewKind::Markdown | ContentPreviewKind::Pdf | ContentPreviewKind::Office => {
-                path_kind
-            }
+            ContentPreviewKind::Markdown
+            | ContentPreviewKind::Diagram
+            | ContentPreviewKind::Pdf
+            | ContentPreviewKind::Office
+            | ContentPreviewKind::DataTable => path_kind,
             _ => ContentPreviewKind::TextEditor,
         },
         FilePreviewKind::Markdown => ContentPreviewKind::Markdown,
@@ -36,7 +41,9 @@ pub fn content_preview_kind(file: &FileReadResponse) -> ContentPreviewKind {
             ContentPreviewKind::Image
             | ContentPreviewKind::MediaExternalOnly
             | ContentPreviewKind::Pdf
-            | ContentPreviewKind::Office => path_kind,
+            | ContentPreviewKind::Office
+            | ContentPreviewKind::DataTable
+            | ContentPreviewKind::Archive => path_kind,
             _ => ContentPreviewKind::UnsupportedBinary,
         },
     }
@@ -45,11 +52,21 @@ pub fn content_preview_kind(file: &FileReadResponse) -> ContentPreviewKind {
 pub fn content_preview_kind_for_path(path: &str) -> ContentPreviewKind {
     match extension(path).as_deref() {
         Some("md" | "mdx" | "markdown") => ContentPreviewKind::Markdown,
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tif" | "tiff") => {
-            ContentPreviewKind::Image
+        Some("mmd" | "mermaid" | "puml" | "plantuml") => ContentPreviewKind::Diagram,
+        Some("csv" | "tsv" | "sqlite" | "sqlite3" | "db" | "parquet") => {
+            ContentPreviewKind::DataTable
         }
         Some(
-            "aac" | "avi" | "flac" | "m4a" | "mkv" | "mov" | "mp3" | "mp4" | "ogg" | "wav" | "webm",
+            "zip" | "jar" | "apk" | "whl" | "vbxpkg" | "tar" | "tgz" | "gz" | "tbz2" | "tbz"
+            | "bz2" | "txz" | "xz" | "tzst" | "zst" | "7z",
+        ) => ContentPreviewKind::Archive,
+        Some(
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tif" | "tiff"
+            | "avif" | "heic" | "heif",
+        ) => ContentPreviewKind::Image,
+        Some(
+            "aac" | "avi" | "flac" | "m4a" | "m4v" | "mkv" | "mov" | "mp3" | "mp4" | "ogg" | "opus"
+            | "wav" | "webm",
         ) => ContentPreviewKind::MediaExternalOnly,
         Some("pdf") => ContentPreviewKind::Pdf,
         Some(
@@ -297,6 +314,13 @@ mod tests {
             content_preview_kind_for_path("a.svg"),
             ContentPreviewKind::Image
         );
+        for modern in ["photo.heic", "photo.heif", "hero.avif"] {
+            assert_eq!(
+                content_preview_kind_for_path(modern),
+                ContentPreviewKind::Image,
+                "{modern} should route to the image preview surface"
+            );
+        }
         // A page keeps the text editor as its *content* kind. Which surface
         // renders it is the workbench's decision — it sends pages to the
         // embedded browser and everything else here — and a helper that already
@@ -349,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn service_and_path_hints_preserve_markdown_and_svg_previews() {
+    fn service_and_path_hints_preserve_markdown_diagram_and_svg_previews() {
         assert_eq!(
             content_preview_kind(&preview_file(
                 "README.MD",
@@ -358,6 +382,82 @@ mod tests {
             )),
             ContentPreviewKind::Markdown
         );
+        for path in [
+            "arch.mmd",
+            "flow.mermaid",
+            "sequence.puml",
+            "class.plantuml",
+        ] {
+            assert_eq!(
+                content_preview_kind_for_path(path),
+                ContentPreviewKind::Diagram
+            );
+            assert_eq!(
+                content_preview_kind(&preview_file(
+                    path,
+                    FilePreviewKind::Text,
+                    Some("flowchart LR\nA --> B")
+                )),
+                ContentPreviewKind::Diagram
+            );
+        }
+        for data in [
+            "sales.csv",
+            "metrics.tsv",
+            "app.sqlite",
+            "cache.sqlite3",
+            "vibex.db",
+            "events.parquet",
+        ] {
+            assert_eq!(
+                content_preview_kind_for_path(data),
+                ContentPreviewKind::DataTable,
+                "{data} should route to the structured data workbench"
+            );
+        }
+        assert_eq!(
+            content_preview_kind(&preview_file(
+                "sales.csv",
+                FilePreviewKind::Text,
+                Some("a,b\n1,2\n")
+            )),
+            ContentPreviewKind::DataTable
+        );
+        assert_eq!(
+            content_preview_kind(&preview_file(
+                "events.parquet",
+                FilePreviewKind::Binary,
+                None
+            )),
+            ContentPreviewKind::DataTable
+        );
+        for archive in [
+            "dist/app.zip",
+            "release.tar.gz",
+            "release.tgz",
+            "bundle.tar.bz2",
+            "bundle.tar.zst",
+            "pkg/app.whl",
+            "plugin.vbxpkg",
+            "logs/app.log.gz",
+        ] {
+            assert_eq!(
+                content_preview_kind_for_path(archive),
+                ContentPreviewKind::Archive,
+                "{archive} should route to the archive workbench"
+            );
+            assert_eq!(
+                content_preview_kind(&preview_file(archive, FilePreviewKind::Binary, None)),
+                ContentPreviewKind::Archive
+            );
+        }
+        for media in ["clip.mp4", "demo.m4v", "voice.opus", "track.flac"] {
+            assert_eq!(
+                content_preview_kind_for_path(media),
+                ContentPreviewKind::MediaExternalOnly,
+                "{media} should route to the native media workbench"
+            );
+        }
         assert_eq!(
             content_preview_kind(&preview_file("logo.svg", FilePreviewKind::Image, None)),
             ContentPreviewKind::Image

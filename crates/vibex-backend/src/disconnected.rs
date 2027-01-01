@@ -24,7 +24,8 @@ use vibex_core::{
     BrowserActionRecord, BrowserAvailability, BrowserSession, BrowserSessionId,
     BrowserSessionSnapshot, BrowserTab, BrowserTabId, CancelAgentSessionRuntimeSwitchRequest,
     ContinueAgentTurnRequest, CreateAgentSessionRequest, DiagnosticExportOutcome,
-    DiagnosticExportPayload, DismissUiSurfaceRequest, FetchTimelineRequest, FileMutationRequest,
+    DiagnosticExportPayload, DismissUiSurfaceRequest, FetchTimelineRequest, FileHexSliceRequest,
+    FileHexSliceResponse, FileLinesWindowRequest, FileLinesWindowResponse, FileMutationRequest,
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest, GitBranchListResponse, GitCommitDetail,
     GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
@@ -386,6 +387,20 @@ impl FileBackend for DisconnectedBackend {
     }
 
     fn read_file(&self, _request: FileReadRequest) -> BackendFuture<'_, FileReadResponse> {
+        disconnected_future!()
+    }
+
+    fn read_file_hex_slice(
+        &self,
+        _request: FileHexSliceRequest,
+    ) -> BackendFuture<'_, FileHexSliceResponse> {
+        disconnected_future!()
+    }
+
+    fn read_file_lines_window(
+        &self,
+        _request: FileLinesWindowRequest,
+    ) -> BackendFuture<'_, FileLinesWindowResponse> {
         disconnected_future!()
     }
 
@@ -3397,6 +3412,127 @@ impl crate::PhoneBackend for DisconnectedBackend {
 
 impl crate::ComputerBackend for DisconnectedBackend {
     fn computer_availability(&self) -> BackendFuture<'_, vibex_core::ComputerAvailability> {
+        disconnected_future!()
+    }
+}
+
+impl crate::PdfBackend for DisconnectedBackend {
+    fn open_pdf_session(
+        &self,
+        _req: vibex_core::OpenPdfSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::PdfDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn render_pdf_page(
+        &self,
+        _req: vibex_core::RenderPdfPageRequest,
+    ) -> BackendFuture<'_, vibex_core::PdfRenderedPage> {
+        disconnected_future!()
+    }
+
+    fn close_pdf_session(&self, _session_id: vibex_core::PdfSessionId) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+}
+
+impl crate::DataBackend for DisconnectedBackend {
+    fn open_data_session(
+        &self,
+        _req: vibex_core::OpenDataSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::DataDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn read_data_viewport(
+        &self,
+        _req: vibex_core::ReadDataViewportRequest,
+    ) -> BackendFuture<'_, vibex_core::DataViewport> {
+        disconnected_future!()
+    }
+
+    fn execute_data_sql(
+        &self,
+        _req: vibex_core::ExecuteDataSqlRequest,
+    ) -> BackendFuture<'_, vibex_core::DataSqlQueryResult> {
+        disconnected_future!()
+    }
+
+    fn update_data_cells(
+        &self,
+        _req: vibex_core::UpdateDataCellsRequest,
+    ) -> BackendFuture<'_, vibex_core::DataDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn save_data_document(
+        &self,
+        _req: vibex_core::SaveDataDocumentRequest,
+    ) -> BackendFuture<'_, vibex_core::DataDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn export_data_csv(
+        &self,
+        _req: vibex_core::ExportDataCsvRequest,
+    ) -> BackendFuture<'_, vibex_core::DataCsvExport> {
+        disconnected_future!()
+    }
+
+    fn close_data_session(&self, _session_id: vibex_core::DataSessionId) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+}
+
+impl crate::ArchiveBackend for DisconnectedBackend {
+    fn open_archive_session(
+        &self,
+        _req: vibex_core::OpenArchiveSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::ArchiveDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn read_archive_entry(
+        &self,
+        _req: vibex_core::ReadArchiveEntryRequest,
+    ) -> BackendFuture<'_, vibex_core::ArchiveEntryPreview> {
+        disconnected_future!()
+    }
+
+    fn extract_archive(
+        &self,
+        _req: vibex_core::ExtractArchiveRequest,
+    ) -> BackendFuture<'_, vibex_core::ExtractArchiveResult> {
+        disconnected_future!()
+    }
+
+    fn close_archive_session(
+        &self,
+        _session_id: vibex_core::ArchiveSessionId,
+    ) -> BackendFuture<'_, ()> {
+        disconnected_future!()
+    }
+}
+
+impl crate::MediaBackend for DisconnectedBackend {
+    fn open_media_session(
+        &self,
+        _req: vibex_core::OpenMediaSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::MediaDocumentSnapshot> {
+        disconnected_future!()
+    }
+
+    fn read_media_range(
+        &self,
+        _req: vibex_core::ReadMediaRangeRequest,
+    ) -> BackendFuture<'_, vibex_core::MediaRangeChunk> {
+        disconnected_future!()
+    }
+
+    fn close_media_session(
+        &self,
+        _session_id: vibex_core::MediaSessionId,
+    ) -> BackendFuture<'_, ()> {
         disconnected_future!()
     }
 }

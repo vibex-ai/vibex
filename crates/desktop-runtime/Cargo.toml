@@ -28,6 +28,7 @@ vibex-backup = { path = "../backup" }
 fs2 = "0.4"
 flate2 = "1"
 futures-util.workspace = true
+image = { workspace = true, features = ["png"] }
 mdns-sd.workspace = true
 notify.workspace = true
 reqwest.workspace = true
@@ -45,13 +46,16 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 url.workspace = true
 vibex-app-update = { path = "../app-update" }
+vibex-archive-viewer = { path = "../archive-viewer" }
 vibex-agent = { path = "../agent" }
 vibex-agent-acp = { path = "../agent-acp" }
 vibex-bot = { path = "../bot" }
 vibex-browser = { path = "../browser", features = ["profile-import"] }
 vibex-computer = { path = "../computer" }
 vibex-config-switch = { path = "../config-switch", default-features = false }
+vibex-content = { path = "../content" }
 vibex-core = { path = "../core" }
+vibex-data-viewer = { path = "../data-viewer" }
 vibex-db = { path = "../db" }
 vibex-desktop-model = { path = "../desktop-model" }
 vibex-diagnostics = { path = "../diagnostics" }
@@ -59,6 +63,7 @@ vibex-forge = { path = "../forge" }
 vibex-fs = { path = "../fs" }
 vibex-git = { path = "../git" }
 vibex-im-channel = { path = "../im-channel" }
+vibex-media-engine = { path = "../media-engine" }
 vibex-model-catalog = { path = "../model-catalog" }
 vibex-model-gateway = { path = "../model-gateway" }
 vibex-office = { path = "../office" }

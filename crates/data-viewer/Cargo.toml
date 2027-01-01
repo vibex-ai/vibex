@@ -1,0 +1,25 @@
+[package]
+name = "vibex-data-viewer"
+version = "0.2.3"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Authoritative bounded structured data workbench engine for CSV, TSV, SQLite, and Parquet."
+
+[dependencies]
+csv.workspace = true
+encoding_rs.workspace = true
+parquet.workspace = true
+rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+vibex-core = { path = "../core" }
+vibex-fs = { path = "../fs" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lib]
+doctest = false

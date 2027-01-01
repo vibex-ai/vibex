@@ -1,18 +1,22 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
 use sha2::{Digest as _, Sha256};
 use vibex_core::{
-    FILE_WRITE_BYTES_MAX_TOTAL_BYTES, FileEncoding, FileEntryKind, FileLineEnding,
-    FileMutationRequest, FilePreviewKind, FileReadRequest, FileReadResponse, FileSearchRequest,
-    FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteBytesResponse, FileWriteRequest,
-    VibexError, VibexResult, WorkspaceId, unix_timestamp_ms,
+    FILE_HEX_DEFAULT_PAGE_BYTES, FILE_HEX_SLICE_MAX_BYTES, FILE_LINES_MAX_LINE_BYTES,
+    FILE_LINES_WINDOW_DEFAULT_LINES, FILE_LINES_WINDOW_MAX_LINES, FILE_WRITE_BYTES_MAX_TOTAL_BYTES,
+    FileEncoding, FileEntryKind, FileHexSliceRequest, FileHexSliceResponse, FileLineEnding,
+    FileLinesWindowRequest, FileLinesWindowResponse, FileMutationRequest, FilePreviewKind,
+    FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileStreamLine,
+    FileTreeEntry, FileTreeRequest, FileWriteBytesResponse, FileWriteRequest, VibexError,
+    VibexResult, WorkspaceId, sniff_binary_magic_label, unix_timestamp_ms,
 };
 
 const DEFAULT_MAX_READ_BYTES: u64 = 1024 * 1024;
@@ -615,7 +619,7 @@ impl WorkspaceFileService {
 
         let truncated = size_bytes > max_bytes;
         let (preview_kind, content, encoding, line_ending) =
-            match decode_utf8_prefix(&observation.prefix, truncated) {
+            match decode_text_bytes(&observation.prefix, truncated, request.encoding_override) {
                 Some((text, encoding)) => {
                     (preview_kind, Some(text), encoding, observation.line_ending)
                 }
@@ -641,6 +645,32 @@ impl WorkspaceFileService {
             line_ending,
             content_revision: observation.revision,
         })
+    }
+
+    pub fn read_file_hex_slice(
+        &self,
+        request: &FileHexSliceRequest,
+    ) -> VibexResult<FileHexSliceResponse> {
+        self.ensure_workspace(&request.workspace_id)?;
+        let path = self.resolve_existing_file(&request.path)?;
+        let rel = self.relative_path(&path)?.unwrap_or_default();
+        read_local_hex_slice(
+            &path,
+            self.workspace_id.clone(),
+            &rel,
+            request.offset,
+            request.length,
+        )
+    }
+
+    pub fn read_file_lines_window(
+        &self,
+        request: &FileLinesWindowRequest,
+    ) -> VibexResult<FileLinesWindowResponse> {
+        self.ensure_workspace(&request.workspace_id)?;
+        let path = self.resolve_existing_file(&request.path)?;
+        let rel = self.relative_path(&path)?.unwrap_or_default();
+        read_local_lines_window(&path, self.workspace_id.clone(), &rel, request)
     }
 
     pub fn write_file(&self, request: &FileWriteRequest) -> VibexResult<FileReadResponse> {
@@ -695,6 +725,7 @@ impl WorkspaceFileService {
             workspace_id: request.workspace_id.clone(),
             path: request.path.clone(),
             max_bytes: None,
+            encoding_override: request.encoding,
         })
     }
 
@@ -1763,51 +1794,526 @@ fn read_file_observation(path: &Path, max_bytes: u64) -> VibexResult<FileReadObs
     })
 }
 
-fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<(String, FileEncoding)> {
+/// Decodes raw file bytes into UTF-8 text along with the detected (or explicitly
+/// requested) [`FileEncoding`].
+///
+/// Auto-detection checks BOMs and strict UTF-8 first, rejects binary control bytes,
+/// scores CJK legacy encodings (`GB18030` / `Big5` / `Shift-JIS` / `EUC-KR`) via
+/// `encoding_rs`, falls back to `Windows-1252` / `Latin-1`, and returns `None` for
+/// binary files.
+pub fn decode_text_bytes(
+    bytes: &[u8],
+    truncated: bool,
+    encoding_override: Option<FileEncoding>,
+) -> Option<(String, FileEncoding)> {
+    if let Some(requested) = encoding_override {
+        return decode_with_explicit_encoding(bytes, truncated, requested);
+    }
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return decode_utf8_slice(rest, truncated).map(|text| (text, FileEncoding::Utf8Bom));
     }
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let len = if truncated {
-            rest.len() & !1
-        } else {
-            rest.len()
-        };
-        if len % 2 == 0 {
-            let units: Vec<u16> = rest[..len]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&pair| u16::from_le_bytes(pair))
-                .collect();
-            if let Ok(text) = String::from_utf16(&units) {
-                return Some((text, FileEncoding::Utf16Le));
-            }
-        }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE])
+        && let Some(text) = decode_utf16_le(rest, truncated)
+    {
+        return Some((text, FileEncoding::Utf16Le));
     }
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let len = if truncated {
-            rest.len() & !1
-        } else {
-            rest.len()
-        };
-        if len % 2 == 0 {
-            let units: Vec<u16> = rest[..len]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&pair| u16::from_be_bytes(pair))
-                .collect();
-            if let Ok(text) = String::from_utf16(&units) {
-                return Some((text, FileEncoding::Utf16Be));
-            }
-        }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF])
+        && let Some(text) = decode_utf16_be(rest, truncated)
+    {
+        return Some((text, FileEncoding::Utf16Be));
     }
     if let Some(text) = decode_utf8_slice(bytes, truncated) {
         return Some((text, FileEncoding::Utf8));
     }
-    // Safe Latin-1 fallback: reject files with NUL bytes or binary control chars.
-    if !bytes.is_empty()
+    if !is_plausible_legacy_text_bytes(bytes) {
+        return None;
+    }
+    if let Some((text, encoding)) = detect_cjk_legacy_encoding(bytes, truncated) {
+        return Some((text, encoding));
+    }
+    if bytes.iter().any(|&b| matches!(b, 0x80..=0x9F))
+        && !bytes
+            .iter()
+            .any(|&b| matches!(b, 0x81 | 0x8D | 0x8F | 0x90 | 0x9D))
+    {
+        let (decoded, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes);
+        return Some((decoded.into_owned(), FileEncoding::Windows1252));
+    }
+    let text: String = bytes.iter().map(|&b| char::from(b)).collect();
+    Some((text, FileEncoding::Latin1))
+}
+
+const MAX_LOG_FILTER_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+const LOG_TAIL_WINDOW_MIN_BYTES: u64 = 64 * 1024;
+const LOG_TAIL_WINDOW_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reads a bounded raw byte window (`<= 64 KiB`) from any local file for the
+/// HexBinary inspector, sniffing the leading magic header independently of `offset`.
+pub fn read_local_hex_slice(
+    path: &Path,
+    workspace_id: WorkspaceId,
+    display_path: &str,
+    offset: u64,
+    length: usize,
+) -> VibexResult<FileHexSliceResponse> {
+    let metadata = path_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(VibexError::validation(
+            "file_not_regular",
+            "hex inspection requires a regular file",
+        ));
+    }
+    let total_size = metadata.len();
+    let name = file_name(path);
+    let requested_len = if length == 0 {
+        FILE_HEX_DEFAULT_PAGE_BYTES
+    } else {
+        length.min(FILE_HEX_SLICE_MAX_BYTES)
+    };
+    let mut file = File::open(path).map_err(|err| {
+        VibexError::storage("file_read_failed", "failed to open file for hex slice")
+            .with_diagnostic("path", path.display().to_string())
+            .with_diagnostic("error", err.to_string())
+    })?;
+
+    let mut head = [0_u8; 32];
+    let head_len = read_exact_or_eof(&mut file, &mut head)?;
+    let magic_label = sniff_binary_magic_label(&head[..head_len]).to_string();
+
+    let clamped_offset = offset.min(total_size);
+    file.seek(SeekFrom::Start(clamped_offset)).map_err(|err| {
+        VibexError::storage("file_seek_failed", "failed to seek hex slice offset")
+            .with_diagnostic("offset", clamped_offset.to_string())
+            .with_diagnostic("error", err.to_string())
+    })?;
+
+    let remaining =
+        usize::try_from(total_size.saturating_sub(clamped_offset)).unwrap_or(usize::MAX);
+    let to_read = requested_len.min(remaining);
+    let mut buf = vec![0_u8; to_read];
+    let actual_len = read_exact_or_eof(&mut file, &mut buf)?;
+    buf.truncate(actual_len);
+    let eof = clamped_offset.saturating_add(actual_len as u64) >= total_size;
+    let bytes_base64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+
+    Ok(FileHexSliceResponse {
+        workspace_id,
+        path: display_path.to_string(),
+        name,
+        total_size,
+        offset: clamped_offset,
+        bytes_base64,
+        byte_len: actual_len,
+        eof,
+        magic_label,
+    })
+}
+
+/// Streams a bounded window of lines (`<= 500` lines/RPC, `<= 8 KiB`/line) from
+/// a local text or log file without loading the full file into memory.
+pub fn read_local_lines_window(
+    path: &Path,
+    workspace_id: WorkspaceId,
+    display_path: &str,
+    request: &FileLinesWindowRequest,
+) -> VibexResult<FileLinesWindowResponse> {
+    let metadata = path_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(VibexError::validation(
+            "file_not_regular",
+            "line stream requires a regular file",
+        ));
+    }
+    let file_size_bytes = metadata.len();
+    let name = file_name(path);
+    let line_count = if request.line_count == 0 {
+        FILE_LINES_WINDOW_DEFAULT_LINES
+    } else {
+        request.line_count.min(FILE_LINES_WINDOW_MAX_LINES)
+    };
+    let filter_query = request
+        .filter_query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| q.to_lowercase());
+    let filter_active = filter_query.is_some();
+
+    let mut file = File::open(path).map_err(|err| {
+        VibexError::storage("file_read_failed", "failed to open file for line stream")
+            .with_diagnostic("path", path.display().to_string())
+            .with_diagnostic("error", err.to_string())
+    })?;
+
+    // Sample leading 64 KiB for deterministic encoding detection.
+    let mut sample = vec![0_u8; usize::try_from(file_size_bytes.min(64 * 1024)).unwrap_or(0)];
+    let sample_len = read_exact_or_eof(&mut file, &mut sample)?;
+    sample.truncate(sample_len);
+    let encoding = decode_text_bytes(
+        &sample,
+        file_size_bytes > sample_len as u64,
+        request.encoding_override,
+    )
+    .map(|(_, enc)| enc)
+    .unwrap_or(FileEncoding::Utf8);
+
+    // Fast O(1) tail seek when viewing the end of an unfiltered large file.
+    if request.from_tail && !filter_active {
+        let tail_window = ((line_count as u64).saturating_mul(1024))
+            .clamp(LOG_TAIL_WINDOW_MIN_BYTES, LOG_TAIL_WINDOW_MAX_BYTES);
+        let seek_pos = file_size_bytes.saturating_sub(tail_window);
+        file.seek(SeekFrom::Start(seek_pos)).map_err(|err| {
+            VibexError::storage("file_seek_failed", "failed to seek tail window")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        let mut reader = BufReader::with_capacity(FILE_READ_CHUNK_BYTES, file);
+        let mut current_offset = seek_pos;
+        let mut raw_buf = Vec::with_capacity(512);
+        // When starting mid-file, discard the partial leading line cleanly.
+        if seek_pos > 0 {
+            let (consumed, _) =
+                read_line_bounded(&mut reader, &mut raw_buf, FILE_LINES_MAX_LINE_BYTES)?;
+            current_offset = current_offset.saturating_add(consumed);
+        }
+        let mut all_tail_lines: Vec<(u64, String, bool)> = Vec::new();
+        let mut tail_bytes_total: u64 = 0;
+        loop {
+            raw_buf.clear();
+            let line_offset = current_offset;
+            let (consumed, truncated) =
+                read_line_bounded(&mut reader, &mut raw_buf, FILE_LINES_MAX_LINE_BYTES)?;
+            if consumed == 0 {
+                break;
+            }
+            current_offset = current_offset.saturating_add(consumed);
+            tail_bytes_total = tail_bytes_total.saturating_add(consumed);
+            let text = decode_stream_line(&raw_buf, encoding);
+            all_tail_lines.push((line_offset, text, truncated));
+        }
+        let observed = all_tail_lines.len() as u64;
+        let estimated_total_lines = if seek_pos == 0 {
+            Some(observed)
+        } else if observed > 0 && tail_bytes_total > 0 {
+            let avg_bytes = (tail_bytes_total / observed).max(1);
+            Some((file_size_bytes / avg_bytes).max(observed))
+        } else {
+            None
+        };
+        let keep_start = all_tail_lines.len().saturating_sub(line_count);
+        let kept = &all_tail_lines[keep_start..];
+        let base_line_number = if seek_pos == 0 {
+            (keep_start as u64).saturating_add(1)
+        } else {
+            estimated_total_lines
+                .unwrap_or(kept.len() as u64)
+                .saturating_sub(kept.len() as u64)
+                .saturating_add(1)
+        };
+        let lines: Vec<FileStreamLine> = kept
+            .iter()
+            .enumerate()
+            .map(|(idx, (byte_offset, text, truncated))| FileStreamLine {
+                line_number: base_line_number.saturating_add(idx as u64),
+                byte_offset: *byte_offset,
+                text: text.clone(),
+                truncated: *truncated,
+            })
+            .collect();
+        let start_line = lines.first().map(|l| l.line_number).unwrap_or(1);
+        let end_line = lines.last().map(|l| l.line_number).unwrap_or(start_line);
+        return Ok(FileLinesWindowResponse {
+            workspace_id,
+            path: display_path.to_string(),
+            name,
+            file_size_bytes,
+            encoding,
+            start_line,
+            end_line,
+            estimated_total_lines,
+            has_more: false,
+            from_tail: true,
+            filter_active: false,
+            lines,
+        });
+    }
+
+    // Forward streaming scan from file start (handles exact 1-based line jumps & bounded filter).
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        VibexError::storage("file_seek_failed", "failed to rewind file for line stream")
+            .with_diagnostic("error", err.to_string())
+    })?;
+    let mut reader = BufReader::with_capacity(FILE_READ_CHUNK_BYTES, file);
+    let target_start = request.start_line.max(1);
+    let mut current_line_no: u64 = 0;
+    let mut current_offset: u64 = 0;
+    let mut bytes_scanned_since_start: u64 = 0;
+    let mut raw_buf = Vec::with_capacity(512);
+    let mut lines = Vec::with_capacity(line_count.min(256));
+    let mut has_more = false;
+    let mut sample_bytes_for_estimate: u64 = 0;
+    let mut sample_lines_for_estimate: u64 = 0;
+
+    loop {
+        raw_buf.clear();
+        let line_offset = current_offset;
+        let (consumed, truncated) = if current_line_no.saturating_add(1) < target_start {
+            // Fast skip without decoding or keeping text.
+            let skipped = skip_line_bytes(&mut reader)?;
+            (skipped, false)
+        } else {
+            read_line_bounded(&mut reader, &mut raw_buf, FILE_LINES_MAX_LINE_BYTES)?
+        };
+        if consumed == 0 {
+            break;
+        }
+        current_line_no = current_line_no.saturating_add(1);
+        current_offset = current_offset.saturating_add(consumed);
+        sample_bytes_for_estimate = sample_bytes_for_estimate.saturating_add(consumed);
+        sample_lines_for_estimate = sample_lines_for_estimate.saturating_add(1);
+
+        if current_line_no < target_start {
+            continue;
+        }
+        bytes_scanned_since_start = bytes_scanned_since_start.saturating_add(consumed);
+
+        let text = decode_stream_line(&raw_buf, encoding);
+        let matches = match &filter_query {
+            Some(needle) => text.to_lowercase().contains(needle),
+            None => true,
+        };
+        if matches {
+            if lines.len() < line_count {
+                lines.push(FileStreamLine {
+                    line_number: current_line_no,
+                    byte_offset: line_offset,
+                    text,
+                    truncated,
+                });
+            } else {
+                has_more = true;
+                break;
+            }
+        }
+        if filter_active && bytes_scanned_since_start >= MAX_LOG_FILTER_SCAN_BYTES {
+            has_more = current_offset < file_size_bytes;
+            break;
+        }
+    }
+
+    let estimated_total_lines = if !has_more && current_offset >= file_size_bytes {
+        Some(current_line_no)
+    } else if sample_lines_for_estimate > 0 && sample_bytes_for_estimate > 0 {
+        let avg_bytes = (sample_bytes_for_estimate / sample_lines_for_estimate).max(1);
+        Some((file_size_bytes / avg_bytes).max(current_line_no))
+    } else {
+        None
+    };
+
+    let start_line = lines.first().map(|l| l.line_number).unwrap_or(target_start);
+    let end_line = lines.last().map(|l| l.line_number).unwrap_or(start_line);
+
+    Ok(FileLinesWindowResponse {
+        workspace_id,
+        path: display_path.to_string(),
+        name,
+        file_size_bytes,
+        encoding,
+        start_line,
+        end_line,
+        estimated_total_lines,
+        has_more,
+        from_tail: false,
+        filter_active,
+        lines,
+    })
+}
+
+fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> VibexResult<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..]).map_err(|err| {
+            VibexError::storage("file_read_failed", "failed to read file bytes")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+fn skip_line_bytes<R: BufRead>(reader: &mut R) -> VibexResult<u64> {
+    let mut total = 0_u64;
+    loop {
+        let available = reader.fill_buf().map_err(|err| {
+            VibexError::storage("file_read_failed", "failed to scan file stream")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let consume = pos + 1;
+            reader.consume(consume);
+            return Ok(total.saturating_add(consume as u64));
+        }
+        let len = available.len();
+        reader.consume(len);
+        total = total.saturating_add(len as u64);
+    }
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> VibexResult<(u64, bool)> {
+    let mut total = 0_u64;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf().map_err(|err| {
+            VibexError::storage("file_read_failed", "failed to read line from stream")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        if available.is_empty() {
+            return Ok((total, truncated));
+        }
+        let (chunk, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&available[..=pos], true),
+            None => (available, false),
+        };
+        let remaining_cap = max_bytes.saturating_sub(out.len());
+        if remaining_cap > 0 {
+            let copy_len = chunk.len().min(remaining_cap);
+            out.extend_from_slice(&chunk[..copy_len]);
+            if copy_len < chunk.len() {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+        let consume = chunk.len();
+        reader.consume(consume);
+        total = total.saturating_add(consume as u64);
+        if done {
+            return Ok((total, truncated));
+        }
+    }
+}
+
+fn decode_stream_line(raw: &[u8], encoding: FileEncoding) -> String {
+    let trimmed = raw
+        .strip_suffix(b"\n")
+        .unwrap_or(raw)
+        .strip_suffix(b"\r")
+        .unwrap_or_else(|| raw.strip_suffix(b"\n").unwrap_or(raw));
+    decode_text_bytes(trimmed, true, Some(encoding))
+        .map(|(text, _)| text)
+        .unwrap_or_else(|| String::from_utf8_lossy(trimmed).into_owned())
+}
+
+fn decode_with_explicit_encoding(
+    bytes: &[u8],
+    truncated: bool,
+    encoding: FileEncoding,
+) -> Option<(String, FileEncoding)> {
+    match encoding {
+        FileEncoding::Binary => None,
+        FileEncoding::Utf8 => {
+            let text = decode_utf8_slice(bytes, truncated).unwrap_or_else(|| {
+                encoding_rs::UTF_8
+                    .decode_without_bom_handling(bytes)
+                    .0
+                    .into_owned()
+            });
+            Some((text, FileEncoding::Utf8))
+        }
+        FileEncoding::Utf8Bom => {
+            let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            let text = decode_utf8_slice(rest, truncated).unwrap_or_else(|| {
+                encoding_rs::UTF_8
+                    .decode_without_bom_handling(rest)
+                    .0
+                    .into_owned()
+            });
+            Some((text, FileEncoding::Utf8Bom))
+        }
+        FileEncoding::Utf16Le => {
+            let rest = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+            let len = if truncated {
+                rest.len() & !1
+            } else {
+                rest.len()
+            };
+            let (decoded, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(&rest[..len]);
+            Some((decoded.into_owned(), FileEncoding::Utf16Le))
+        }
+        FileEncoding::Utf16Be => {
+            let rest = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
+            let len = if truncated {
+                rest.len() & !1
+            } else {
+                rest.len()
+            };
+            let (decoded, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(&rest[..len]);
+            Some((decoded.into_owned(), FileEncoding::Utf16Be))
+        }
+        FileEncoding::Gb18030
+        | FileEncoding::Big5
+        | FileEncoding::ShiftJis
+        | FileEncoding::EucKr
+        | FileEncoding::Windows1252 => {
+            let rs_enc = encoding_rs_for_file_encoding(encoding)?;
+            let text = decode_legacy_strict(bytes, rs_enc, truncated)
+                .unwrap_or_else(|| rs_enc.decode_without_bom_handling(bytes).0.into_owned());
+            Some((text, encoding))
+        }
+        FileEncoding::Latin1 => {
+            let text: String = bytes.iter().map(|&b| char::from(b)).collect();
+            Some((text, FileEncoding::Latin1))
+        }
+    }
+}
+
+fn decode_utf16_le(rest: &[u8], truncated: bool) -> Option<String> {
+    let len = if truncated {
+        rest.len() & !1
+    } else {
+        rest.len()
+    };
+    if len % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = rest[..len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+fn decode_utf16_be(rest: &[u8], truncated: bool) -> Option<String> {
+    let len = if truncated {
+        rest.len() & !1
+    } else {
+        rest.len()
+    };
+    if len % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = rest[..len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_be_bytes(pair))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+fn is_plausible_legacy_text_bytes(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
         && bytes.iter().all(|&b| {
             b == b'\t'
                 || b == b'\n'
@@ -1816,11 +2322,168 @@ fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<(String, FileEnco
                 || b == 0x1B
                 || (b >= 0x20 && b != 0x7F)
         })
-    {
-        let text: String = bytes.iter().map(|&b| char::from(b)).collect();
-        return Some((text, FileEncoding::Latin1));
+}
+
+fn encoding_rs_for_file_encoding(encoding: FileEncoding) -> Option<&'static encoding_rs::Encoding> {
+    match encoding {
+        FileEncoding::Gb18030 => Some(encoding_rs::GB18030),
+        FileEncoding::Big5 => Some(encoding_rs::BIG5),
+        FileEncoding::ShiftJis => Some(encoding_rs::SHIFT_JIS),
+        FileEncoding::EucKr => Some(encoding_rs::EUC_KR),
+        FileEncoding::Windows1252 => Some(encoding_rs::WINDOWS_1252),
+        _ => None,
+    }
+}
+
+fn decode_legacy_strict(
+    bytes: &[u8],
+    encoding: &'static encoding_rs::Encoding,
+    truncated: bool,
+) -> Option<String> {
+    let max_trim = if truncated { 3.min(bytes.len()) } else { 0 };
+    for trim in 0..=max_trim {
+        let slice = &bytes[..bytes.len() - trim];
+        let (decoded, had_errors) = encoding.decode_without_bom_handling(slice);
+        if !had_errors {
+            return Some(decoded.into_owned());
+        }
     }
     None
+}
+
+fn detect_cjk_legacy_encoding(bytes: &[u8], truncated: bool) -> Option<(String, FileEncoding)> {
+    const COMMON_ZH_SIMPLIFIED: &str = "的一是不了我在人有这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强放决西被干做必战先回则任取据处队南给色光门即保治北造百规热领七海口东导器压志世金增争济阶油思术极交受联什认六共权收证改清己美再采转更单风切打白教速花带安场身车例真务具万每目至达走积示议声报斗完类八离华名确才科张信马节话米整空元况今集温传土许步群广石记需段研界拉林律叫且究观越织装影算低持音众书布复容儿须际商非验连断深难近矿千周委素技备半办青省列习响约支般史感劳便团往酸历市克何除消构府称太准精值号率族维划选标写存候毛亲快效斯院查江型眼王按格养易置派层片始却专状育厂京识适属圆包火住调满县局照参红细引听该铁价严测编试码文件配置日志错误";
+    const COMMON_ZH_TRADITIONAL: &str = "的一是不了我在人有這中大為上個國以要他時來用們生到作地於出就分對成會可主發年動同工也能下過子說產種面而方後多定行學法所民得經十三之進著等部度家電裡如水化高自二理起小物現實加量都兩體制機當使點從業本去把性好應開它合還因由其些然前外天政四日那社義事平形相全表間樣與關各重新線內數正心反你明看原又麼利比或但質氣第向道命此變條只沒結解問意建月公無系軍很情者最立代想已通並提直題程展五果料象員革位入常文總次品式活設及管特件長求老頭基資邊流路級少圖山統接知較將組見計別她手角期根論運農指幾九區強放決西被幹做必戰先回則任取據處隊南給色光門即保治北造百規熱領七海口東導器壓志世金增爭濟階油思術極交受聯什認六共權收證改清己美再採轉更單風切打白教速花帶安場身車例真務具萬每目至達走積示議聲報斗完類八離華名確才科張信馬節話米整空元況今集溫傳土許步群廣石記需段研界拉林律叫且究觀越織裝影算低持音眾書布復容兒須際商非驗連斷深難近礦千週委素技備半辦青省列習響約支般史感勞便團往酸歷市克何除消構府稱太準精值號率族維劃選標寫存候毛親快效斯院查江型眼王按格養易置派層片始卻專狀育廠京識適屬圓包火住調滿縣局照參紅細引聽該鐵價嚴測編試碼檔案繁歡";
+    const COMMON_KO_HANGUL: &str = "이다는은가을를의에로하고지한서수것들어아그기사대시인자리도나전제연보정성원스트입니요안녕세국학코딩테파일로그설정오류결과사용자문서";
+
+    let sample = &bytes[..bytes.len().min(64 * 1024)];
+    let sample_truncated = truncated || sample.len() < bytes.len();
+
+    let candidates = [
+        (FileEncoding::Gb18030, encoding_rs::GB18030),
+        (FileEncoding::ShiftJis, encoding_rs::SHIFT_JIS),
+        (FileEncoding::Big5, encoding_rs::BIG5),
+        (FileEncoding::EucKr, encoding_rs::EUC_KR),
+    ];
+
+    let mut best: Option<(i64, usize, FileEncoding)> = None;
+    for (enc, rs_enc) in candidates {
+        let Some(decoded) = decode_legacy_strict(sample, rs_enc, sample_truncated) else {
+            continue;
+        };
+        let mut score: i64 = 0;
+        let mut cjk_chars: usize = 0;
+        for ch in decoded.chars() {
+            if ch.is_ascii() {
+                continue;
+            }
+            let code = ch as u32;
+            match enc {
+                FileEncoding::ShiftJis => {
+                    if matches!(code, 0x3040..=0x30FF) {
+                        // Fullwidth Hiragana & Katakana strongly indicate genuine Shift-JIS.
+                        score += 12;
+                        cjk_chars += 1;
+                    } else if matches!(code, 0xFF61..=0xFF9F) {
+                        // Single-byte halfwidth Katakana (`0xA1..=0xDF`) overlaps heavily with
+                        // GB2312/GBK/EUC-KR lead and trail bytes, so never reward it as a signal.
+                        score -= 2;
+                    } else if matches!(code, 0x3000..=0x303F | 0xFF01..=0xFF60) {
+                        score += 5;
+                        cjk_chars += 1;
+                    } else if matches!(code, 0x4E00..=0x9FFF) {
+                        score += 2;
+                        cjk_chars += 1;
+                    } else {
+                        score -= 4;
+                    }
+                }
+                FileEncoding::EucKr => {
+                    if matches!(code, 0xAC00..=0xD7A3) {
+                        score += if COMMON_KO_HANGUL.contains(ch) { 10 } else { 4 };
+                        cjk_chars += 1;
+                    } else if matches!(code, 0x3131..=0x318E) {
+                        score += 4;
+                        cjk_chars += 1;
+                    } else if matches!(code, 0x4E00..=0x9FFF) {
+                        score += 1;
+                        cjk_chars += 1;
+                    } else if matches!(code, 0x3000..=0x303F | 0xFF01..=0xFF60) {
+                        score += 2;
+                        cjk_chars += 1;
+                    } else {
+                        score -= 4;
+                    }
+                }
+                FileEncoding::Gb18030 => {
+                    if COMMON_ZH_SIMPLIFIED.contains(ch) {
+                        score += 10;
+                        cjk_chars += 1;
+                    } else if matches!(code, 0x3000..=0x303F | 0xFF01..=0xFF60) {
+                        score += 6;
+                        cjk_chars += 1;
+                    } else if matches!(code, 0x4E00..=0x9FFF) {
+                        score += 2;
+                        cjk_chars += 1;
+                    } else if matches!(code, 0x2018..=0x2026) {
+                        score += 3;
+                        cjk_chars += 1;
+                    } else {
+                        score -= 5;
+                    }
+                }
+                FileEncoding::Big5 => {
+                    if COMMON_ZH_TRADITIONAL.contains(ch) {
+                        score += 10;
+                        cjk_chars += 1;
+                    } else if matches!(code, 0x3000..=0x303F | 0xFF01..=0xFF60) {
+                        score += 6;
+                        cjk_chars += 1;
+                    } else if matches!(code, 0x4E00..=0x9FFF) {
+                        score += 2;
+                        cjk_chars += 1;
+                    } else {
+                        score -= 5;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Bonus for Big5 ASCII-range trail bytes (`0x40..=0x7E`), which never occur
+        // in GB2312 or EUC-KR and strongly separate Big5 from GB18030.
+        if enc == FileEncoding::Big5 {
+            let mut i = 0;
+            while i + 1 < sample.len() {
+                if (0xA1..=0xF9).contains(&sample[i]) {
+                    if (0x40..=0x7E).contains(&sample[i + 1]) {
+                        score += 3;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if cjk_chars == 0 {
+            continue;
+        }
+        // Guard against isolated 2-byte European accented pairs (e.g. `éà`)
+        // accidentally decoding to a single rare Hanzi.
+        if cjk_chars == 1 && score < 8 {
+            continue;
+        }
+        if score < (cjk_chars as i64) * 3 {
+            continue;
+        }
+        if best.is_none_or(|(best_score, _, _)| score > best_score) {
+            best = Some((score, cjk_chars, enc));
+        }
+    }
+
+    let (_, _, winner) = best?;
+    let rs_enc = encoding_rs_for_file_encoding(winner)?;
+    let full = decode_legacy_strict(bytes, rs_enc, truncated)?;
+    Some((full, winner))
 }
 
 fn decode_utf8_slice(bytes: &[u8], truncated: bool) -> Option<String> {
@@ -1877,6 +2540,27 @@ fn encode_file_content(
                 bytes.extend_from_slice(&unit.to_be_bytes());
             }
             Ok(bytes)
+        }
+        FileEncoding::Gb18030
+        | FileEncoding::Big5
+        | FileEncoding::ShiftJis
+        | FileEncoding::EucKr
+        | FileEncoding::Windows1252 => {
+            let target = encoding.unwrap_or(FileEncoding::Utf8);
+            let rs_enc = encoding_rs_for_file_encoding(target).ok_or_else(|| {
+                VibexError::validation(
+                    "file_write_encoding_unsupported",
+                    "requested text encoding is not supported",
+                )
+            })?;
+            let (encoded, _, had_unmappable) = rs_enc.encode(&text);
+            if had_unmappable {
+                return Err(VibexError::validation(
+                    "file_write_encoding_unmappable",
+                    "file contains characters that cannot be represented in the selected encoding",
+                ));
+            }
+            Ok(encoded.into_owned())
         }
         FileEncoding::Latin1 => {
             let mut bytes = Vec::with_capacity(text.len());
@@ -2515,9 +3199,10 @@ fn preview_kind(path: &Path) -> FilePreviewKind {
         .as_deref()
     {
         Some("md" | "mdx" | "markdown") => FilePreviewKind::Markdown,
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tif" | "tiff") => {
-            FilePreviewKind::Image
-        }
+        Some(
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "tif" | "tiff"
+            | "avif" | "heic" | "heif",
+        ) => FilePreviewKind::Image,
         _ => FilePreviewKind::Text,
     }
 }
@@ -2695,6 +3380,7 @@ pub fn run_files_smoke(root: impl AsRef<Path>) -> VibexResult<FileSmokeResult> {
         workspace_id: workspace_id.clone(),
         path: marker_path.to_string(),
         max_bytes: None,
+        encoding_override: None,
     })?;
     if read.content.as_deref() != Some(content.as_str()) {
         return Err(VibexError::storage(
@@ -2855,6 +3541,7 @@ mod tests {
                 workspace_id: workspace_id.clone(),
                 path: "src/main.rs".to_string(),
                 max_bytes: None,
+                encoding_override: None,
             })
             .unwrap();
         assert_eq!(read.language.as_deref(), Some("rust"));
@@ -2875,6 +3562,7 @@ mod tests {
                 workspace_id: workspace_id.clone(),
                 path: "src/App.tsx".to_string(),
                 max_bytes: None,
+                encoding_override: None,
             })
             .unwrap();
         assert_eq!(tsx.language.as_deref(), Some("typescriptreact"));
@@ -3240,6 +3928,7 @@ mod tests {
                 workspace_id: workspace_id.clone(),
                 path: "notes.txt".into(),
                 max_bytes: None,
+                encoding_override: None,
             })
             .unwrap();
         assert_eq!(first.encoding, FileEncoding::Utf8Bom);
@@ -3264,6 +3953,7 @@ mod tests {
                 workspace_id: workspace_id.clone(),
                 path: "notes.txt".into(),
                 max_bytes: None,
+                encoding_override: None,
             })
             .unwrap();
         let saved = service
@@ -3326,6 +4016,7 @@ mod tests {
                 workspace_id: workspace_id.clone(),
                 path: "script.sh".into(),
                 max_bytes: None,
+                encoding_override: None,
             })
             .unwrap();
         service
@@ -3406,6 +4097,7 @@ mod tests {
                 workspace_id: workspace_id.clone(),
                 path: "escape/secret.txt".into(),
                 max_bytes: None,
+                encoding_override: None,
             })
             .unwrap_err();
         assert_eq!(read_error.code, "file_path_outside_workspace");
@@ -3425,6 +4117,7 @@ mod tests {
                 workspace_id,
                 path: "secret-link.txt".into(),
                 max_bytes: None,
+                encoding_override: None,
             })
             .unwrap_err();
         assert_eq!(link_error.code, "file_path_outside_workspace");
@@ -3495,6 +4188,7 @@ mod tests {
                 workspace_id: workspace_id.clone(),
                 path: "shared/nested/hello.txt".into(),
                 max_bytes: None,
+                encoding_override: None,
             })
             .unwrap();
         assert_eq!(read.path, "shared/nested/hello.txt");
@@ -4337,6 +5031,255 @@ mod tests {
             assert_eq!(fs::read(&target).unwrap(), b"original");
             cleanup(outside);
         }
+
+        cleanup(root);
+    }
+
+    #[test]
+    fn detects_and_roundtrips_gb18030_big5_shift_jis_euc_kr_and_windows_1252() {
+        let root = temp_root("multi-encoding-roundtrip");
+        fs::create_dir_all(&root).unwrap();
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        let cases = [
+            (
+                "cn_gbk.txt",
+                "这是一段中文日志：服务器启动完成，耗时 12 毫秒。\n第二行内容正常。\n",
+                encoding_rs::GB18030,
+                FileEncoding::Gb18030,
+            ),
+            (
+                "jp_sjis.txt",
+                "こんにちは世界、これはシフトJISのテスト文書です。\n日本語の文字列。\n",
+                encoding_rs::SHIFT_JIS,
+                FileEncoding::ShiftJis,
+            ),
+            (
+                "kr_euckr.txt",
+                "안녕하세요 세계, 이것은 한국어 테스트 문서입니다.\n서버가 정상적으로 시작되었습니다.\n",
+                encoding_rs::EUC_KR,
+                FileEncoding::EucKr,
+            ),
+            (
+                "eu_win1252.txt",
+                "Café résumé — €42.00 “quoted”\n",
+                encoding_rs::WINDOWS_1252,
+                FileEncoding::Windows1252,
+            ),
+        ];
+
+        for (name, text, codec, expected_encoding) in cases {
+            let (encoded, _, had_unmappable) = codec.encode(text);
+            assert!(
+                !had_unmappable,
+                "test fixture should encode cleanly: {name}"
+            );
+            fs::write(root.join(name), &*encoded).unwrap();
+
+            let read = service
+                .read_file(&FileReadRequest {
+                    workspace_id: workspace_id.clone(),
+                    path: name.to_string(),
+                    max_bytes: None,
+                    encoding_override: None,
+                })
+                .unwrap();
+            assert_eq!(
+                read.encoding, expected_encoding,
+                "auto-detect mismatch for {name}"
+            );
+            assert_eq!(
+                read.content.as_deref(),
+                Some(text),
+                "decoded text mismatch for {name}"
+            );
+
+            let saved = service
+                .write_file(&FileWriteRequest {
+                    workspace_id: workspace_id.clone(),
+                    path: name.to_string(),
+                    content: text.to_string(),
+                    create_if_missing: false,
+                    expected_revision: Some(read.content_revision),
+                    encoding: Some(expected_encoding),
+                    line_ending: Some(FileLineEnding::Lf),
+                })
+                .unwrap();
+            assert_eq!(saved.encoding, expected_encoding);
+            assert_eq!(fs::read(root.join(name)).unwrap(), &*encoded);
+        }
+
+        // Big5 explicit override and round-trip write (traditional Chinese can overlap with GB18030
+        // byte ranges on short strings, so explicit reopen-with-encoding must always decode cleanly).
+        let big5_text = "繁體中文測試文件：系統設定與檔案瀏覽器。\n";
+        let (big5_bytes, _, had_unmappable) = encoding_rs::BIG5.encode(big5_text);
+        assert!(!had_unmappable);
+        fs::write(root.join("tw_big5.txt"), &*big5_bytes).unwrap();
+        let big5_read = service
+            .read_file(&FileReadRequest {
+                workspace_id: workspace_id.clone(),
+                path: "tw_big5.txt".to_string(),
+                max_bytes: None,
+                encoding_override: Some(FileEncoding::Big5),
+            })
+            .unwrap();
+        assert_eq!(big5_read.encoding, FileEncoding::Big5);
+        assert_eq!(big5_read.content.as_deref(), Some(big5_text));
+
+        let big5_saved = service
+            .write_file(&FileWriteRequest {
+                workspace_id: workspace_id.clone(),
+                path: "tw_big5.txt".to_string(),
+                content: big5_text.to_string(),
+                create_if_missing: false,
+                expected_revision: Some(big5_read.content_revision),
+                encoding: Some(FileEncoding::Big5),
+                line_ending: Some(FileLineEnding::Lf),
+            })
+            .unwrap();
+        assert_eq!(big5_saved.encoding, FileEncoding::Big5);
+        assert_eq!(fs::read(root.join("tw_big5.txt")).unwrap(), &*big5_bytes);
+
+        // Unmappable characters for a legacy encoding fail closed rather than silently corrupting.
+        let unmappable_err = service
+            .write_file(&FileWriteRequest {
+                workspace_id: workspace_id.clone(),
+                path: "tw_big5.txt".to_string(),
+                content: "emoji 🚀 cannot map to Big5\n".to_string(),
+                create_if_missing: false,
+                expected_revision: Some(big5_saved.content_revision),
+                encoding: Some(FileEncoding::Big5),
+                line_ending: Some(FileLineEnding::Lf),
+            })
+            .unwrap_err();
+        assert_eq!(unmappable_err.code, "file_write_encoding_unmappable");
+
+        // Binary data with control bytes must not be misclassified as legacy text.
+        fs::write(
+            root.join("raw.bin"),
+            b"\x89PNG\r\n\x1a\n\x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f",
+        )
+        .unwrap();
+        let bin_read = service
+            .read_file(&FileReadRequest {
+                workspace_id,
+                path: "raw.bin".to_string(),
+                max_bytes: None,
+                encoding_override: None,
+            })
+            .unwrap();
+        assert_eq!(bin_read.preview_kind, FilePreviewKind::Binary);
+        assert_eq!(bin_read.encoding, FileEncoding::Binary);
+        assert!(bin_read.content.is_none());
+
+        cleanup(root);
+    }
+
+    #[test]
+    fn hex_slice_sniffs_magic_enforces_cap_and_log_stream_supports_tail_jump_and_filter() {
+        let root = temp_root("hex-and-log-stream");
+        fs::create_dir_all(&root).unwrap();
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        // 1. HexBinary slice with WASM magic header + 80 KiB payload (larger than 64 KiB cap)
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        wasm.resize(80 * 1024, 0xAB);
+        fs::write(root.join("module.wasm"), &wasm).unwrap();
+
+        let head_slice = service
+            .read_file_hex_slice(&FileHexSliceRequest {
+                workspace_id: workspace_id.clone(),
+                path: "module.wasm".to_string(),
+                offset: 0,
+                length: 128 * 1024, // must be clamped to 64 KiB
+            })
+            .unwrap();
+        assert_eq!(head_slice.magic_label, "WebAssembly binary (WASM)");
+        assert_eq!(head_slice.total_size, 80 * 1024);
+        assert_eq!(head_slice.byte_len, FILE_HEX_SLICE_MAX_BYTES);
+        assert!(!head_slice.eof);
+
+        let tail_slice = service
+            .read_file_hex_slice(&FileHexSliceRequest {
+                workspace_id: workspace_id.clone(),
+                path: "module.wasm".to_string(),
+                offset: 79 * 1024,
+                length: 4096,
+            })
+            .unwrap();
+        assert_eq!(tail_slice.magic_label, "WebAssembly binary (WASM)");
+        assert_eq!(tail_slice.byte_len, 1024);
+        assert!(tail_slice.eof);
+
+        // 2. Large Log Stream: 1200 lines with ERROR needles
+        let mut log_body = String::new();
+        for i in 1..=1200 {
+            if i % 250 == 0 {
+                log_body.push_str(&format!(
+                    "2027-01-01 INFO line-{i} ERROR timeout on shard\n"
+                ));
+            } else {
+                log_body.push_str(&format!("2027-01-01 INFO line-{i} ok\n"));
+            }
+        }
+        fs::write(root.join("server.log"), &log_body).unwrap();
+
+        let page = service
+            .read_file_lines_window(&FileLinesWindowRequest {
+                workspace_id: workspace_id.clone(),
+                path: "server.log".to_string(),
+                start_line: 245,
+                line_count: 10,
+                from_tail: false,
+                filter_query: None,
+                encoding_override: None,
+            })
+            .unwrap();
+        assert_eq!(page.start_line, 245);
+        assert_eq!(page.end_line, 254);
+        assert_eq!(page.lines.len(), 10);
+        assert!(page.has_more);
+        assert!(page.lines[5].text.contains("line-250 ERROR"));
+
+        let tail = service
+            .read_file_lines_window(&FileLinesWindowRequest {
+                workspace_id: workspace_id.clone(),
+                path: "server.log".to_string(),
+                start_line: 1,
+                line_count: 20,
+                from_tail: true,
+                filter_query: None,
+                encoding_override: None,
+            })
+            .unwrap();
+        assert!(tail.from_tail);
+        assert_eq!(tail.lines.len(), 20);
+        assert_eq!(tail.lines.last().unwrap().line_number, 1200);
+        assert!(tail.lines.last().unwrap().text.contains("line-1200"));
+
+        let filtered = service
+            .read_file_lines_window(&FileLinesWindowRequest {
+                workspace_id,
+                path: "server.log".to_string(),
+                start_line: 1,
+                line_count: 50,
+                from_tail: false,
+                filter_query: Some("error".to_string()),
+                encoding_override: None,
+            })
+            .unwrap();
+        assert!(filtered.filter_active);
+        assert_eq!(filtered.lines.len(), 4);
+        assert_eq!(
+            filtered
+                .lines
+                .iter()
+                .map(|l| l.line_number)
+                .collect::<Vec<_>>(),
+            vec![250, 500, 750, 1000]
+        );
 
         cleanup(root);
     }

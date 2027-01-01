@@ -4318,12 +4318,67 @@ fn build_gateway_router(state: GatewayState) -> Router {
         )
         .route("/api/v2/ws-ticket", post(issue_ws_ticket))
         .route("/ws/v2", get(ws_v2))
+        .route(
+            "/api/v2/media/{token}/{filename}",
+            get(gateway_media_stream_get).head(gateway_media_stream_head),
+        )
+        .route(
+            "/api/v2/media/{token}",
+            get(gateway_media_stream_bare_get).head(gateway_media_stream_bare_head),
+        )
         .with_state(state.clone())
         .merge(lan_pairing);
     v2.merge(legacy).layer(middleware::from_fn_with_state(
         state.clone(),
         security_perimeter,
     ))
+}
+
+async fn gateway_media_stream_get(
+    State(state): State<GatewayState>,
+    axum::extract::Path((token, _filename)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    serve_gateway_media_token(&state, &token, Method::GET, &headers).await
+}
+
+async fn gateway_media_stream_head(
+    State(state): State<GatewayState>,
+    axum::extract::Path((token, _filename)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    serve_gateway_media_token(&state, &token, Method::HEAD, &headers).await
+}
+
+async fn gateway_media_stream_bare_get(
+    State(state): State<GatewayState>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_gateway_media_token(&state, &token, Method::GET, &headers).await
+}
+
+async fn gateway_media_stream_bare_head(
+    State(state): State<GatewayState>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_gateway_media_token(&state, &token, Method::HEAD, &headers).await
+}
+
+async fn serve_gateway_media_token(
+    state: &GatewayState,
+    token: &str,
+    method: Method,
+    headers: &HeaderMap,
+) -> Response {
+    let Some(source) = state.dispatcher.media_source() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(target) = source.resolve_stream_target(token) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    vibex_media_engine::http_range::build_media_range_response(method, headers, target).await
 }
 
 fn build_zero_config_router(state: GatewayState) -> Router {

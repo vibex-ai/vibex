@@ -11,6 +11,7 @@ pub mod agent_model_source;
 pub mod agent_provider_runtime;
 pub mod agent_quota;
 pub mod agent_update;
+pub mod archive;
 pub mod automation_graph;
 pub mod bot;
 pub mod bot_live;
@@ -19,6 +20,7 @@ pub mod canonical_json;
 pub mod cloud_assistant;
 pub mod compute_exec;
 pub mod computer;
+pub mod data;
 pub mod delegation;
 pub mod diagnostics;
 pub mod elicitation;
@@ -35,6 +37,7 @@ pub mod im;
 pub mod local_history;
 pub mod market;
 pub mod mcp_query;
+pub mod media;
 pub mod mode_ceiling;
 pub mod model_gateway;
 pub mod model_route;
@@ -43,6 +46,7 @@ pub mod office;
 pub mod operator;
 pub mod pairing_code_link;
 pub mod path_rewrite;
+pub mod pdf;
 pub mod peer;
 pub mod permission;
 pub mod phone;
@@ -150,6 +154,17 @@ pub use agent_update::{
     AgentUpdateCheckInterval, AgentUpdateCheckReason, AgentUpdateItem, AgentUpdateItemLifecycle,
     AgentUpdateSettings, AgentUpdateSummarySnapshot,
 };
+pub use archive::{
+    ARCHIVE_RATIO_GRACE_BYTES, ARCHIVE_SESSION_IDLE_TIMEOUT_SECS, ArchiveDocumentSnapshot,
+    ArchiveEntryKind, ArchiveEntryMeta, ArchiveEntryPreview, ArchiveEntryPreviewKind,
+    ArchiveFormat, ArchiveSessionId, CloseArchiveSessionRequest, ExtractArchiveRequest,
+    ExtractArchiveResult, MAX_ARCHIVE_COMPRESSION_RATIO, MAX_ARCHIVE_ENTRIES,
+    MAX_ARCHIVE_ENTRY_PREVIEW_BYTES, MAX_ARCHIVE_EXTRACT_TOTAL_BYTES,
+    MAX_ARCHIVE_HEX_PREVIEW_BYTES, MAX_ARCHIVE_SESSIONS, MAX_ARCHIVE_SOURCE_BYTES,
+    MAX_ARCHIVE_TEXT_PREVIEW_BYTES, OpenArchiveSessionRequest, ReadArchiveEntryRequest,
+    RemoteArchiveAction, RemoteArchiveRpcRequest, format_archive_context_anchor,
+    sanitize_archive_entry_path,
+};
 pub use automation_graph::{
     AutomationAgentPromptConfig, AutomationApprovalGateConfig, AutomationEdge,
     AutomationEdgeCondition, AutomationEdgeConditionKind, AutomationEdgeCreateRequest,
@@ -193,6 +208,24 @@ pub use browser::{
     url_host_redacted, verify_browser_mcp_session_token, verify_phone_mcp_session_token,
 };
 pub use cloud_assistant::*;
+pub use data::{
+    DATA_SESSION_IDLE_TIMEOUT_SECS, DATA_SQL_TIMEOUT_MS, DEFAULT_DATA_VIEWPORT_COLS,
+    DEFAULT_DATA_VIEWPORT_ROWS, DataCellEdit, DataCellValue, DataColumnMeta, DataColumnType,
+    DataCsvExport, DataDocumentSnapshot, DataRelationKind, DataRelationSummary, DataSessionId,
+    DataSortDirection, DataSortSpec, DataSourceFormat, DataSqlQueryResult, DataViewport,
+    ExecuteDataSqlRequest, ExportDataCsvRequest, MAX_CSV_SOURCE_BYTES, MAX_DATA_CSV_EXPORT_ROWS,
+    MAX_DATA_SESSIONS, MAX_DATA_SQL_ROWS, MAX_DATA_VIEWPORT_CELLS, MAX_PARQUET_SOURCE_BYTES,
+    MAX_SQLITE_SOURCE_BYTES, OpenDataSessionRequest, ReadDataViewportRequest, RemoteDataAction,
+    RemoteDataRpcRequest, SaveDataDocumentRequest, UpdateDataCellsRequest,
+    clamp_data_viewport_dimensions, format_data_context_anchor,
+};
+pub use media::{
+    CloseMediaSessionRequest, MAX_MEDIA_RANGE_CHUNK_BYTES, MAX_MEDIA_SESSIONS,
+    MAX_MEDIA_SOURCE_BYTES, MEDIA_SESSION_IDLE_TIMEOUT_SECS, MEDIA_WAVEFORM_BARS,
+    MediaContainerFormat, MediaDocumentSnapshot, MediaKind, MediaMetadataProbe, MediaRangeChunk,
+    MediaSessionId, OpenMediaSessionRequest, ReadMediaRangeRequest, RemoteMediaAction,
+    RemoteMediaRpcRequest, format_media_context_anchor, format_media_timestamp,
+};
 
 pub use bot_live::{
     BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS, BOT_LIVE_GATEWAY_AGENT, BOT_LIVE_MAX_DEMO_STEPS,
@@ -283,10 +316,14 @@ pub use event::{
     ProtocolChannelKind, ProtocolFrameEncoding, ProtocolVersion, VibexEventEnvelope,
 };
 pub use file::{
-    FILE_WRITE_BYTES_MAX_CHUNK_BYTES, FILE_WRITE_BYTES_MAX_TOTAL_BYTES, FileEncoding,
-    FileEntryKind, FileLineEnding, FileMutationRequest, FilePreviewKind, FileReadRequest,
-    FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
-    FileWriteBytesRequest, FileWriteBytesResponse, FileWriteRequest,
+    FILE_HEX_DEFAULT_PAGE_BYTES, FILE_HEX_SLICE_MAX_BYTES, FILE_LINES_MAX_LINE_BYTES,
+    FILE_LINES_WINDOW_DEFAULT_LINES, FILE_LINES_WINDOW_MAX_LINES, FILE_WRITE_BYTES_MAX_CHUNK_BYTES,
+    FILE_WRITE_BYTES_MAX_TOTAL_BYTES, FileEncoding, FileEntryKind, FileHexSliceRequest,
+    FileHexSliceResponse, FileLineEnding, FileLinesWindowRequest, FileLinesWindowResponse,
+    FileMutationRequest, FilePreviewKind, FileReadRequest, FileReadResponse, FileSearchRequest,
+    FileSearchResult, FileStreamLine, FileTreeEntry, FileTreeRequest, FileWriteBytesRequest,
+    FileWriteBytesResponse, FileWriteRequest, LARGE_TEXT_STREAM_THRESHOLD_BYTES,
+    format_hex_context_anchor, format_log_context_anchor, sniff_binary_magic_label,
 };
 pub use file_uri::{
     decode_file_uri_or_path, decode_file_uri_or_str, is_file_uri, local_path_from_file_uri,
@@ -361,6 +398,13 @@ pub use pairing_code_link::{
     PAIRING_CODE_FRAGMENT_PREFIX, PAIRING_CODE_LINK_HOST, PAIRING_CODE_LINK_PREFIX,
     PAIRING_CODE_LINK_SCHEMA_VERSION, PAIRING_CODE_LINK_SCHEME, RemotePairingCodeLink,
     certificate_fingerprint, is_local_network_address, url_host_is_local_network,
+};
+pub use pdf::{
+    DEFAULT_PDF_TARGET_WIDTH_PX, MAX_PDF_REMOTE_SESSIONS, MAX_PDF_RENDERED_PNG_BYTES,
+    MAX_PDF_TARGET_WIDTH_PX, MIN_PDF_TARGET_WIDTH_PX, OpenPdfSessionRequest,
+    PDF_REMOTE_SESSION_IDLE_TIMEOUT_SECS, PdfDocumentSnapshot, PdfPageSizePt, PdfRenderedPage,
+    PdfSessionId, RemotePdfAction, RemotePdfRpcRequest, RenderPdfPageRequest,
+    clamp_pdf_target_width_px,
 };
 pub use peer::*;
 pub use permission::{
@@ -615,33 +659,35 @@ pub use remote::{
     RemoteDeleteDeviceRequest, RemoteDeviceDetail, RemoteDevicePermissionLevel, RemoteDeviceStatus,
     RemoteDeviceSummary, RemoteEnvelopeStatus, RemoteFileCopyResponse,
     RemoteFileCreateDirectoryResponse, RemoteFileDeleteResponse, RemoteFileFormatRequest,
-    RemoteFileFormatResponse, RemoteFileMutationRequest, RemoteFileReadRequest,
-    RemoteFileReadResponse, RemoteFileRenameResponse, RemoteFileSearchRequest,
-    RemoteFileSearchResponse, RemoteFileTrashRequest, RemoteFileTrashResponse,
-    RemoteFileTreeRequest, RemoteFileTreeResponse, RemoteFileWriteBytesRequest,
-    RemoteFileWriteBytesResponse, RemoteFileWriteRequest, RemoteFileWriteResponse,
-    RemoteGitApplyPatchRequest, RemoteGitBlameRequest, RemoteGitBlameResponse,
-    RemoteGitBranchCheckoutRequest, RemoteGitBranchCreateRequest, RemoteGitBranchDeleteRequest,
-    RemoteGitBranchListRequest, RemoteGitBranchListResponse, RemoteGitBranchRenameRequest,
-    RemoteGitCommitDetailRequest, RemoteGitCommitDetailResponse, RemoteGitCommitRequest,
-    RemoteGitCommitResponse, RemoteGitDiffRequest, RemoteGitDiffResponse, RemoteGitHistoryRequest,
-    RemoteGitHistoryResponse, RemoteGitMergeRequest, RemoteGitMergeResponse,
-    RemoteGitRebaseRequest, RemoteGitRebaseResponse, RemoteGitRemoteActionRequest,
-    RemoteGitRemoteActionResponse, RemoteGitStageRequest, RemoteGitStashDetailRequest,
-    RemoteGitStashDetailResponse, RemoteGitStashRequest, RemoteGitStashResponse,
-    RemoteGitStatusMutationResponse, RemoteGitStatusRequest, RemoteGitStatusResponse,
-    RemoteGitWorktreeArchiveRequest, RemoteGitWorktreeAssistanceSessionRequest,
-    RemoteGitWorktreeConflictResolveRequest, RemoteGitWorktreeConflictStageRequest,
-    RemoteGitWorktreeCreateRequest, RemoteGitWorktreeCreateResponse,
-    RemoteGitWorktreeDiscardRequest, RemoteGitWorktreeEligibilityRequest,
-    RemoteGitWorktreeEligibilityResponse, RemoteGitWorktreeMergePlanRequest,
-    RemoteGitWorktreeMergePlanResponse, RemoteGitWorktreeMergeRequest,
-    RemoteGitWorktreeOperationRequest, RemoteGitWorktreeOperationResponse,
-    RemoteGitWorktreePreflightResponse, RemoteGitWorktreeReadinessRequest,
-    RemoteGitWorktreeReadinessResponse, RemoteGitWorktreeRenameBranchRequest,
-    RemoteGitWorktreeRenameBranchResponse, RemoteGitWorktreeRestoreRequest,
-    RemoteGitWorktreeSnapshotRequest, RemoteGitWorktreeSnapshotResponse, RemoteHandshakeRequest,
-    RemoteHandshakeResponse, RemoteHealthState, RemoteHealthStatus, RemoteHelperCompleteRequest,
+    RemoteFileFormatResponse, RemoteFileMutationRequest, RemoteFileReadHexSliceRequest,
+    RemoteFileReadHexSliceResponse, RemoteFileReadLinesWindowRequest,
+    RemoteFileReadLinesWindowResponse, RemoteFileReadRequest, RemoteFileReadResponse,
+    RemoteFileRenameResponse, RemoteFileSearchRequest, RemoteFileSearchResponse,
+    RemoteFileTrashRequest, RemoteFileTrashResponse, RemoteFileTreeRequest, RemoteFileTreeResponse,
+    RemoteFileWriteBytesRequest, RemoteFileWriteBytesResponse, RemoteFileWriteRequest,
+    RemoteFileWriteResponse, RemoteGitApplyPatchRequest, RemoteGitBlameRequest,
+    RemoteGitBlameResponse, RemoteGitBranchCheckoutRequest, RemoteGitBranchCreateRequest,
+    RemoteGitBranchDeleteRequest, RemoteGitBranchListRequest, RemoteGitBranchListResponse,
+    RemoteGitBranchRenameRequest, RemoteGitCommitDetailRequest, RemoteGitCommitDetailResponse,
+    RemoteGitCommitRequest, RemoteGitCommitResponse, RemoteGitDiffRequest, RemoteGitDiffResponse,
+    RemoteGitHistoryRequest, RemoteGitHistoryResponse, RemoteGitMergeRequest,
+    RemoteGitMergeResponse, RemoteGitRebaseRequest, RemoteGitRebaseResponse,
+    RemoteGitRemoteActionRequest, RemoteGitRemoteActionResponse, RemoteGitStageRequest,
+    RemoteGitStashDetailRequest, RemoteGitStashDetailResponse, RemoteGitStashRequest,
+    RemoteGitStashResponse, RemoteGitStatusMutationResponse, RemoteGitStatusRequest,
+    RemoteGitStatusResponse, RemoteGitWorktreeArchiveRequest,
+    RemoteGitWorktreeAssistanceSessionRequest, RemoteGitWorktreeConflictResolveRequest,
+    RemoteGitWorktreeConflictStageRequest, RemoteGitWorktreeCreateRequest,
+    RemoteGitWorktreeCreateResponse, RemoteGitWorktreeDiscardRequest,
+    RemoteGitWorktreeEligibilityRequest, RemoteGitWorktreeEligibilityResponse,
+    RemoteGitWorktreeMergePlanRequest, RemoteGitWorktreeMergePlanResponse,
+    RemoteGitWorktreeMergeRequest, RemoteGitWorktreeOperationRequest,
+    RemoteGitWorktreeOperationResponse, RemoteGitWorktreePreflightResponse,
+    RemoteGitWorktreeReadinessRequest, RemoteGitWorktreeReadinessResponse,
+    RemoteGitWorktreeRenameBranchRequest, RemoteGitWorktreeRenameBranchResponse,
+    RemoteGitWorktreeRestoreRequest, RemoteGitWorktreeSnapshotRequest,
+    RemoteGitWorktreeSnapshotResponse, RemoteHandshakeRequest, RemoteHandshakeResponse,
+    RemoteHealthState, RemoteHealthStatus, RemoteHelperCompleteRequest,
     RemoteHelperCompleteResponse, RemoteImBindingListResponse, RemoteImBindingRevokeRequest,
     RemoteImChannelAckResponse, RemoteImChannelAppSecretRequest, RemoteImChannelBotTokenRequest,
     RemoteImChannelCreateRequest, RemoteImChannelDefaultSessionRequest,

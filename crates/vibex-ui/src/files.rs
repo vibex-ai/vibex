@@ -439,6 +439,7 @@ impl FileWorkflowController {
                     workspace_id: ticket.workspace_id,
                     path: ticket.path,
                     max_bytes: Some(FILE_WORKFLOW_MAX_EDIT_BYTES.saturating_add(1)),
+                    encoding_override: None,
                 })
                 .await
         })
@@ -638,6 +639,7 @@ impl FileWorkflowController {
                             workspace_id: operation.workspace_id,
                             path,
                             max_bytes: Some(FILE_WORKFLOW_MAX_EDIT_BYTES.saturating_add(1)),
+                            encoding_override: None,
                         })
                         .await?;
                     Ok(FileSaveOutcome::Conflict { error, server })

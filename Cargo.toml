@@ -5,6 +5,7 @@ members = [
   "apps/relay-server",
   "apps/mobile",
   "crates/app-update",
+  "crates/archive-viewer",
   "crates/agent",
   "crates/agent-acp",
   "crates/agent-claude",
@@ -14,6 +15,7 @@ members = [
   "crates/config-switch",
   "crates/content",
   "crates/core",
+  "crates/data-viewer",
   "crates/diagnostics",
   "crates/desktop-model",
   "crates/browser",
@@ -26,6 +28,7 @@ members = [
   "crates/gpui-tokio",
   "crates/im-channel",
   "crates/installer-env",
+  "crates/media-engine",
   "crates/model-catalog",
   "crates/model-gateway",
   "crates/office",
@@ -41,7 +44,11 @@ members = [
   "crates/vibex-mobile-pairing",
   "crates/vibex-locale",
   "crates/vibex-bot-ui",
+  "crates/vibex-archive-ui",
+  "crates/vibex-data-ui",
   "crates/vibex-forge-ui",
+  "crates/vibex-inspect-ui",
+  "crates/vibex-media-ui",
   "crates/vibex-nsh-ui",
   "crates/vibex-office-ui",
   "crates/vibex-management-ui",
@@ -127,8 +134,13 @@ axum-server = { version = "0.8", features = ["tls-rustls"] }
 aws-lc-rs = "1.19"
 base64 = "0.22"
 bzip2 = "0.6"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["util", "deflate", "bzip2"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+csv = "1.4.0"
 ed25519-dalek = "3"
+encoding_rs = "0.8"
+parquet = { version = "60.3.0", default-features = false, features = ["snap", "flate2-zlib-rs", "zstd"] }
 futures-util = { version = "0.3", features = ["sink"] }
 futures-channel = "0.3"
 reqwest = { version = "0.13.4", features = ["json", "stream", "socks"] }

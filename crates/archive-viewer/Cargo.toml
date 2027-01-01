@@ -1,0 +1,32 @@
+[package]
+name = "vibex-archive-viewer"
+version = "0.2.3"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Authoritative bounded archive inspector and safe extractor for ZIP, TAR, GZIP, BZIP2, and ZSTD."
+
+[dependencies]
+base64.workspace = true
+bzip2.workspace = true
+flate2 = "1"
+lzma-rust2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sevenz-rust2.workspace = true
+tar = "0.4"
+tokio.workspace = true
+vibex-core = { path = "../core" }
+vibex-fs = { path = "../fs" }
+zip.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+encoding_rs.workspace = true
+lzma-rust2 = { workspace = true, features = ["encoder"] }
+sevenz-rust2 = { workspace = true, features = ["compress"] }
+tempfile = "3"
+
+[lib]
+doctest = false

@@ -35,6 +35,7 @@ use crate::automation_graph::{
 };
 use crate::error::VibexError;
 use crate::file::{
+    FileHexSliceRequest, FileHexSliceResponse, FileLinesWindowRequest, FileLinesWindowResponse,
     FileMutationRequest, FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult,
     FileTreeEntry, FileTreeRequest, FileWriteBytesRequest, FileWriteBytesResponse,
     FileWriteRequest,
@@ -2242,6 +2243,8 @@ pub enum RemoteWorkbenchOperationKind {
     RenameProject,
     FileListTree,
     FileRead,
+    FileReadHexSlice,
+    FileReadLinesWindow,
     FileSearch,
     FileWrite,
     FileWriteBytes,
@@ -2288,6 +2291,10 @@ pub enum RemoteWorkbenchOperationKind {
     BrowserRpc,
     ComputerRpc,
     OfficeRpc,
+    PdfRpc,
+    DataRpc,
+    ArchiveRpc,
+    MediaRpc,
     TerminalSwitchShell,
 }
 
@@ -2479,6 +2486,32 @@ pub struct RemoteFileReadRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteFileReadResponse {
     pub file: FileReadResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileReadHexSliceRequest {
+    pub auth: RemoteAuthProof,
+    pub request: FileHexSliceRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileReadHexSliceResponse {
+    pub slice: FileHexSliceResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileReadLinesWindowRequest {
+    pub auth: RemoteAuthProof,
+    pub request: FileLinesWindowRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFileReadLinesWindowResponse {
+    pub window: FileLinesWindowResponse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3063,6 +3096,8 @@ pub enum RemoteWorkbenchRequest {
     RenameProject(RemoteWorkbenchRenameProjectRequest),
     FileListTree(RemoteFileTreeRequest),
     FileRead(RemoteFileReadRequest),
+    FileReadHexSlice(RemoteFileReadHexSliceRequest),
+    FileReadLinesWindow(RemoteFileReadLinesWindowRequest),
     FileSearch(RemoteFileSearchRequest),
     FileWrite(RemoteFileWriteRequest),
     FileWriteBytes(RemoteFileWriteBytesRequest),
@@ -3124,6 +3159,10 @@ pub enum RemoteWorkbenchRequest {
     BrowserRpc(crate::browser::RemoteBrowserRpcRequest),
     ComputerRpc(crate::computer::RemoteComputerRpcRequest),
     OfficeRpc(crate::office::RemoteOfficeRpcRequest),
+    PdfRpc(crate::pdf::RemotePdfRpcRequest),
+    DataRpc(crate::data::RemoteDataRpcRequest),
+    ArchiveRpc(crate::archive::RemoteArchiveRpcRequest),
+    MediaRpc(crate::media::RemoteMediaRpcRequest),
 }
 
 impl RemoteWorkbenchRequest {
@@ -3139,6 +3178,8 @@ impl RemoteWorkbenchRequest {
             | Self::BrowseDirectories(_)
             | Self::FileListTree(_)
             | Self::FileRead(_)
+            | Self::FileReadHexSlice(_)
+            | Self::FileReadLinesWindow(_)
             | Self::FileSearch(_)
             | Self::FileFormat(_)
             | Self::GitStatus(_)
@@ -3164,6 +3205,10 @@ impl RemoteWorkbenchRequest {
             Self::BrowserRpc(request) => request.action.is_read_only(),
             Self::ComputerRpc(request) => request.action.is_read_only(),
             Self::OfficeRpc(request) => request.action.is_read_only(),
+            Self::PdfRpc(request) => request.action.is_read_only(),
+            Self::DataRpc(request) => request.action.is_read_only(),
+            Self::ArchiveRpc(request) => request.action.is_read_only(),
+            Self::MediaRpc(request) => request.action.is_read_only(),
             Self::OpenWorkspace(_)
             | Self::EnsureTemporarySessionRoot(_)
             | Self::DeleteWorkspace(_)
@@ -3225,6 +3270,8 @@ impl RemoteWorkbenchRequest {
             Self::RenameProject(_) => RemoteWorkbenchOperationKind::RenameProject,
             Self::FileListTree(_) => RemoteWorkbenchOperationKind::FileListTree,
             Self::FileRead(_) => RemoteWorkbenchOperationKind::FileRead,
+            Self::FileReadHexSlice(_) => RemoteWorkbenchOperationKind::FileReadHexSlice,
+            Self::FileReadLinesWindow(_) => RemoteWorkbenchOperationKind::FileReadLinesWindow,
             Self::FileSearch(_) => RemoteWorkbenchOperationKind::FileSearch,
             Self::FileWrite(_) => RemoteWorkbenchOperationKind::FileWrite,
             Self::FileWriteBytes(_) => RemoteWorkbenchOperationKind::FileWriteBytes,
@@ -3292,6 +3339,10 @@ impl RemoteWorkbenchRequest {
             Self::BrowserRpc(_) => RemoteWorkbenchOperationKind::BrowserRpc,
             Self::ComputerRpc(_) => RemoteWorkbenchOperationKind::ComputerRpc,
             Self::OfficeRpc(_) => RemoteWorkbenchOperationKind::OfficeRpc,
+            Self::PdfRpc(_) => RemoteWorkbenchOperationKind::PdfRpc,
+            Self::DataRpc(_) => RemoteWorkbenchOperationKind::DataRpc,
+            Self::ArchiveRpc(_) => RemoteWorkbenchOperationKind::ArchiveRpc,
+            Self::MediaRpc(_) => RemoteWorkbenchOperationKind::MediaRpc,
         }
     }
 }
@@ -8614,6 +8665,7 @@ mod tests {
                 workspace_id,
                 path: "src/lib.rs".to_string(),
                 max_bytes: Some(4096),
+                encoding_override: None,
             },
         });
 

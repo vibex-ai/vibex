@@ -52,13 +52,14 @@ use vibex_core::{
     RemoteCreatePairingCodeResponse, RemoteDeepLinkResolution, RemoteDeepLinkResolutionStatus,
     RemoteDeleteDeviceRequest, RemoteDeviceDetail, RemoteDevicePermissionLevel, RemoteDeviceRole,
     RemoteDeviceStatus, RemoteFileCopyResponse, RemoteFileCreateDirectoryResponse,
-    RemoteFileDeleteResponse, RemoteFileReadResponse, RemoteFileRenameResponse,
-    RemoteFileSearchResponse, RemoteFileTreeResponse, RemoteFileWriteResponse,
-    RemoteGitBlameResponse, RemoteGitBranchListResponse, RemoteGitCommitDetailResponse,
-    RemoteGitCommitResponse, RemoteGitDiffResponse, RemoteGitHistoryResponse,
-    RemoteGitMergeResponse, RemoteGitRebaseResponse, RemoteGitRemoteActionResponse,
-    RemoteGitStashDetailResponse, RemoteGitStashResponse, RemoteGitStatusMutationResponse,
-    RemoteGitStatusResponse, RemoteGitWorktreeCreateResponse, RemoteGitWorktreeEligibilityResponse,
+    RemoteFileDeleteResponse, RemoteFileReadHexSliceResponse, RemoteFileReadLinesWindowResponse,
+    RemoteFileReadResponse, RemoteFileRenameResponse, RemoteFileSearchResponse,
+    RemoteFileTreeResponse, RemoteFileWriteResponse, RemoteGitBlameResponse,
+    RemoteGitBranchListResponse, RemoteGitCommitDetailResponse, RemoteGitCommitResponse,
+    RemoteGitDiffResponse, RemoteGitHistoryResponse, RemoteGitMergeResponse,
+    RemoteGitRebaseResponse, RemoteGitRemoteActionResponse, RemoteGitStashDetailResponse,
+    RemoteGitStashResponse, RemoteGitStatusMutationResponse, RemoteGitStatusResponse,
+    RemoteGitWorktreeCreateResponse, RemoteGitWorktreeEligibilityResponse,
     RemoteGitWorktreeMergePlanResponse, RemoteGitWorktreeOperationResponse,
     RemoteGitWorktreePreflightResponse, RemoteGitWorktreeReadinessResponse,
     RemoteGitWorktreeRenameBranchResponse, RemoteGitWorktreeSnapshotResponse,
@@ -184,6 +185,10 @@ struct RemoteRouterState {
     phone_source: Option<Arc<dyn RemotePhoneSource>>,
     computer_source: Option<Arc<dyn RemoteComputerSource>>,
     office_source: Option<Arc<dyn RemoteOfficeSource>>,
+    pdf_source: Option<Arc<dyn RemotePdfSource>>,
+    data_source: Option<Arc<dyn RemoteDataSource>>,
+    archive_source: Option<Arc<dyn RemoteArchiveSource>>,
+    media_source: Option<Arc<dyn RemoteMediaSource>>,
     plugin_home_dir: Option<PathBuf>,
     plugin_change_observer: Option<Arc<dyn RemotePluginChangeObserver>>,
     workbench: Option<RemoteWorkbenchRuntime>,
@@ -250,6 +255,42 @@ pub trait RemoteOfficeSource: Send + Sync {
         &self,
         action: vibex_core::RemoteOfficeAction,
     ) -> VibexResult<serde_json::Value>;
+}
+
+/// Authority-hosted paged PDF document RPC source.
+#[async_trait]
+pub trait RemotePdfSource: Send + Sync {
+    async fn execute(&self, action: vibex_core::RemotePdfAction) -> VibexResult<serde_json::Value>;
+}
+
+/// Authority-hosted structured data workbench (`CSV`/`TSV`/`SQLite`/`Parquet`) RPC source.
+#[async_trait]
+pub trait RemoteDataSource: Send + Sync {
+    async fn execute(&self, action: vibex_core::RemoteDataAction)
+    -> VibexResult<serde_json::Value>;
+}
+
+/// Authority-hosted bounded archive inspector & extractor RPC source.
+#[async_trait]
+pub trait RemoteArchiveSource: Send + Sync {
+    async fn execute(
+        &self,
+        action: vibex_core::RemoteArchiveAction,
+    ) -> VibexResult<serde_json::Value>;
+}
+
+/// Authority-hosted native media workbench RPC & authenticated HTTP 206 stream source.
+#[async_trait]
+pub trait RemoteMediaSource: Send + Sync {
+    async fn execute(
+        &self,
+        action: vibex_core::RemoteMediaAction,
+    ) -> VibexResult<serde_json::Value>;
+
+    fn resolve_stream_target(
+        &self,
+        token: &str,
+    ) -> Option<vibex_media_engine::http_range::ResolvedStreamTarget>;
 }
 
 #[async_trait]
@@ -1771,6 +1812,10 @@ impl RemoteRouterState {
             phone_source: None,
             computer_source: None,
             office_source: None,
+            pdf_source: None,
+            data_source: None,
+            archive_source: None,
+            media_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: None,
@@ -1810,6 +1855,10 @@ impl RemoteRouterState {
             phone_source: None,
             computer_source: None,
             office_source: None,
+            pdf_source: None,
+            data_source: None,
+            archive_source: None,
+            media_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: None,
@@ -1854,6 +1903,10 @@ impl RemoteRouterState {
             phone_source: None,
             computer_source: None,
             office_source: None,
+            pdf_source: None,
+            data_source: None,
+            archive_source: None,
+            media_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: Some(workbench),
@@ -1900,6 +1953,10 @@ impl RemoteRouterState {
             phone_source: None,
             computer_source: None,
             office_source: None,
+            pdf_source: None,
+            data_source: None,
+            archive_source: None,
+            media_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: Some(workbench),
@@ -2133,6 +2190,58 @@ impl RemoteDispatcher {
 
     pub fn office_source(&self) -> Option<&Arc<dyn RemoteOfficeSource>> {
         self.state.office_source.as_ref()
+    }
+
+    pub fn with_pdf_source(mut self, source: Arc<dyn RemotePdfSource>) -> Self {
+        self.state.pdf_source = Some(source);
+        self
+    }
+
+    pub fn has_pdf_source(&self) -> bool {
+        self.state.pdf_source.is_some()
+    }
+
+    pub fn pdf_source(&self) -> Option<&Arc<dyn RemotePdfSource>> {
+        self.state.pdf_source.as_ref()
+    }
+
+    pub fn with_data_source(mut self, source: Arc<dyn RemoteDataSource>) -> Self {
+        self.state.data_source = Some(source);
+        self
+    }
+
+    pub fn has_data_source(&self) -> bool {
+        self.state.data_source.is_some()
+    }
+
+    pub fn data_source(&self) -> Option<&Arc<dyn RemoteDataSource>> {
+        self.state.data_source.as_ref()
+    }
+
+    pub fn with_archive_source(mut self, source: Arc<dyn RemoteArchiveSource>) -> Self {
+        self.state.archive_source = Some(source);
+        self
+    }
+
+    pub fn has_archive_source(&self) -> bool {
+        self.state.archive_source.is_some()
+    }
+
+    pub fn archive_source(&self) -> Option<&Arc<dyn RemoteArchiveSource>> {
+        self.state.archive_source.as_ref()
+    }
+
+    pub fn with_media_source(mut self, source: Arc<dyn RemoteMediaSource>) -> Self {
+        self.state.media_source = Some(source);
+        self
+    }
+
+    pub fn has_media_source(&self) -> bool {
+        self.state.media_source.is_some()
+    }
+
+    pub fn media_source(&self) -> Option<&Arc<dyn RemoteMediaSource>> {
+        self.state.media_source.as_ref()
     }
 
     /// Sets the explicit runtime home directory used by remote plugin RPCs
@@ -10695,6 +10804,8 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::RenameProject(..)
         | RemoteWorkbenchRequest::FileListTree(..)
         | RemoteWorkbenchRequest::FileRead(..)
+        | RemoteWorkbenchRequest::FileReadHexSlice(..)
+        | RemoteWorkbenchRequest::FileReadLinesWindow(..)
         | RemoteWorkbenchRequest::FileSearch(..)
         | RemoteWorkbenchRequest::FileWrite(..)
         | RemoteWorkbenchRequest::FileWriteBytes(..)
@@ -10773,7 +10884,11 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::TerminalKill(..)
         | RemoteWorkbenchRequest::BrowserRpc(..)
         | RemoteWorkbenchRequest::ComputerRpc(..)
-        | RemoteWorkbenchRequest::OfficeRpc(..)) => {
+        | RemoteWorkbenchRequest::OfficeRpc(..)
+        | RemoteWorkbenchRequest::PdfRpc(..)
+        | RemoteWorkbenchRequest::DataRpc(..)
+        | RemoteWorkbenchRequest::ArchiveRpc(..)
+        | RemoteWorkbenchRequest::MediaRpc(..)) => {
             Box::pin(dispatch_workbench_request_part_3(
                 state,
                 runtime,
@@ -11006,6 +11121,34 @@ async fn dispatch_workbench_request_part_1(
             let file = service.read_file(&read)?;
             RecentFileRepository::touch(&conn, &read.workspace_id, &file.path)?;
             serde_json::to_value(RemoteFileReadResponse { file })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::FileReadHexSlice(request) => {
+            authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProject,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let (_conn, service) =
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
+            let slice = service.read_file_hex_slice(&request.request)?;
+            serde_json::to_value(RemoteFileReadHexSliceResponse { slice })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::FileReadLinesWindow(request) => {
+            authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProject,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let (_conn, service) =
+                file_service_for_workspace(&runtime.db_pool, &request.request.workspace_id)?;
+            let window = service.read_file_lines_window(&request.request)?;
+            serde_json::to_value(RemoteFileReadLinesWindowResponse { window })
                 .map_err(remote_payload_encode_error)
         }
         RemoteWorkbenchRequest::FileSearch(request) => {
@@ -12228,6 +12371,111 @@ async fn dispatch_workbench_request_part_3(
                 )?;
             }
             result
+        }
+        RemoteWorkbenchRequest::PdfRpc(request) => {
+            let _auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProject,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.pdf_source.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "pdf_unavailable",
+                    "Paged PDF runtime is not available on this service",
+                )
+            })?;
+            source.execute(request.action).await
+        }
+        RemoteWorkbenchRequest::DataRpc(request) => {
+            let is_read = request.action.is_read_only();
+            let requires_mutation_grant = request.action.requires_file_mutation_grant();
+            let action_name = request.action.action_name();
+            let action_class = if requires_mutation_grant {
+                RemoteActionClass::MutateFile
+            } else {
+                RemoteActionClass::ReadProject
+            };
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                action_class,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.data_source.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "data_unavailable",
+                    "Structured data workbench runtime is not available on this service",
+                )
+            })?;
+            let result = source.execute(request.action).await;
+            if !is_read {
+                audit_workbench_mutation(
+                    runtime,
+                    &auth,
+                    RemoteAuditTargetKind::System,
+                    "data_rpc",
+                    format!("Remote data action: {action_name}"),
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            result
+        }
+        RemoteWorkbenchRequest::ArchiveRpc(request) => {
+            let is_read = request.action.is_read_only();
+            let action_label = request.action.label();
+            let action_class = if is_read {
+                RemoteActionClass::ReadProject
+            } else {
+                RemoteActionClass::MutateFile
+            };
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                action_class,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.archive_source.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "archive_unavailable",
+                    "Archive workbench runtime is not available on this service",
+                )
+            })?;
+            let result = source.execute(request.action).await;
+            if !is_read {
+                audit_workbench_mutation(
+                    runtime,
+                    &auth,
+                    RemoteAuditTargetKind::System,
+                    "archive_rpc",
+                    format!("Remote archive action: {action_label}"),
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            result
+        }
+        RemoteWorkbenchRequest::MediaRpc(request) => {
+            let _auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProject,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let source = state.media_source.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "media_unavailable",
+                    "Native media workbench runtime is not available on this service",
+                )
+            })?;
+            source.execute(request.action).await
         }
         _ => unreachable!("dispatch_workbench_request routed an unexpected variant"),
     }
@@ -17804,6 +18052,10 @@ mod tests {
                 phone_source: None,
                 computer_source: None,
                 office_source: None,
+                pdf_source: None,
+                data_source: None,
+                archive_source: None,
+                media_source: None,
                 plugin_home_dir: None,
                 plugin_change_observer: None,
                 workbench: None,
@@ -18025,6 +18277,7 @@ mod tests {
                     workspace_id,
                     path: "src/lib.rs".to_string(),
                     max_bytes: Some(1024),
+                    encoding_override: None,
                 },
             }),
         )

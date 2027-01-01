@@ -611,6 +611,7 @@ fn dispatch_headless_rpc(ctx: &Arc<HeadlessRpcContext>, method: &'static str, ca
                         workspace_id,
                         path: rel_path,
                         max_bytes: Some(PLUGIN_WORKSPACE_FILE_MAX_BYTES as u64),
+                        encoding_override: None,
                     })
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;

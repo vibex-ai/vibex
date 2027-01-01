@@ -6,16 +6,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use vibex_core::{
-    FILE_WRITE_BYTES_MAX_CHUNK_BYTES, FileMutationRequest, FileReadRequest, FileReadResponse,
-    FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteBytesRequest,
-    FileWriteBytesResponse, FileWriteRequest, GitApplyPatchMode, GitApplyPatchRequest,
-    GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest, GitBranchCreateRequest,
-    GitBranchDeleteRequest, GitBranchListResponse, GitBranchRenameRequest, GitCommitDetail,
-    GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
-    GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest,
-    GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
-    GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest, GitStashResult,
-    GitStatusSummary, VibexError, VibexResult, WorkspaceId, WorkspaceRecord,
+    FILE_WRITE_BYTES_MAX_CHUNK_BYTES, FileHexSliceRequest, FileHexSliceResponse,
+    FileLinesWindowRequest, FileLinesWindowResponse, FileMutationRequest, FileReadRequest,
+    FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry, FileTreeRequest,
+    FileWriteBytesRequest, FileWriteBytesResponse, FileWriteRequest, GitApplyPatchMode,
+    GitApplyPatchRequest, GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest,
+    GitBranchCreateRequest, GitBranchDeleteRequest, GitBranchListResponse, GitBranchRenameRequest,
+    GitCommitDetail, GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest,
+    GitDiffResponse, GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult,
+    GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
+    GitStageRequest, GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest,
+    GitStashResult, GitStatusSummary, VibexError, VibexResult, WorkspaceId, WorkspaceRecord,
 };
 use vibex_db::{GitSnapshotRepository, WorkspaceRepository};
 use vibex_fs::{
@@ -288,6 +289,22 @@ impl FileHandle {
 
     pub fn read(&self, request: &FileReadRequest) -> VibexResult<FileReadResponse> {
         self.service(&request.workspace_id)?.read_file(request)
+    }
+
+    pub fn read_hex_slice(
+        &self,
+        request: &FileHexSliceRequest,
+    ) -> VibexResult<FileHexSliceResponse> {
+        self.service(&request.workspace_id)?
+            .read_file_hex_slice(request)
+    }
+
+    pub fn read_lines_window(
+        &self,
+        request: &FileLinesWindowRequest,
+    ) -> VibexResult<FileLinesWindowResponse> {
+        self.service(&request.workspace_id)?
+            .read_file_lines_window(request)
     }
 
     pub fn read_bytes(

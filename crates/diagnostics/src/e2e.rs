@@ -684,6 +684,7 @@ async fn remote_web_workbench(root: &Path) -> VibexResult<E2eRegressionCheck> {
                 workspace_id: workspace_id.clone(),
                 path: "src/main.txt".to_string(),
                 max_bytes: Some(2048),
+                encoding_override: None,
             },
         }),
     )

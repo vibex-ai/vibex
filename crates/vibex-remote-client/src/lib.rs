@@ -14,6 +14,8 @@ mod catalog;
 mod chunked;
 mod credentials;
 mod lan_pairing;
+#[cfg(not(target_family = "wasm"))]
+pub mod media_proxy;
 mod pairing;
 mod sync;
 mod transport;
@@ -25,6 +27,8 @@ pub use binary::*;
 pub use catalog::*;
 pub use credentials::*;
 pub use lan_pairing::*;
+#[cfg(not(target_family = "wasm"))]
+pub use media_proxy::*;
 pub use pairing::*;
 pub use sync::*;
 pub use transport::*;

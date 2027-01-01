@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    AgentBackend, BackendCapabilitySnapshot, BotBackend, BrowserBackend, ComputerBackend,
-    DeviceBackend, DisconnectedBackend, FileBackend, ForgeBackend, GitBackend, ManagementBackend,
-    OfficeBackend, PhoneBackend, PluginBackend, SidebarBackend, TerminalBackend, WorkspaceBackend,
+    AgentBackend, ArchiveBackend, BackendCapabilitySnapshot, BotBackend, BrowserBackend,
+    ComputerBackend, DataBackend, DeviceBackend, DisconnectedBackend, FileBackend, ForgeBackend,
+    GitBackend, ManagementBackend, MediaBackend, OfficeBackend, PdfBackend, PhoneBackend,
+    PluginBackend, SidebarBackend, TerminalBackend, WorkspaceBackend,
 };
 
 #[derive(Clone)]
@@ -18,6 +19,10 @@ pub struct BackendFacade {
     phone: Arc<dyn PhoneBackend>,
     computer: Arc<dyn ComputerBackend>,
     office: Arc<dyn OfficeBackend>,
+    pdf: Arc<dyn PdfBackend>,
+    data: Arc<dyn DataBackend>,
+    archive: Arc<dyn ArchiveBackend>,
+    media: Arc<dyn MediaBackend>,
     management: Arc<dyn ManagementBackend>,
     device: Arc<dyn DeviceBackend>,
     sidebar: Arc<dyn SidebarBackend>,
@@ -78,6 +83,10 @@ impl BackendFacade {
             phone: Arc::new(DisconnectedBackend),
             computer: Arc::new(DisconnectedBackend),
             office: Arc::new(DisconnectedBackend),
+            pdf: Arc::new(DisconnectedBackend),
+            data: Arc::new(DisconnectedBackend),
+            archive: Arc::new(DisconnectedBackend),
+            media: Arc::new(DisconnectedBackend),
             management,
             device,
             sidebar,
@@ -99,6 +108,26 @@ impl BackendFacade {
 
     pub fn with_office(mut self, office: Arc<dyn OfficeBackend>) -> Self {
         self.office = office;
+        self
+    }
+
+    pub fn with_pdf(mut self, pdf: Arc<dyn PdfBackend>) -> Self {
+        self.pdf = pdf;
+        self
+    }
+
+    pub fn with_data(mut self, data: Arc<dyn DataBackend>) -> Self {
+        self.data = data;
+        self
+    }
+
+    pub fn with_archive(mut self, archive: Arc<dyn ArchiveBackend>) -> Self {
+        self.archive = archive;
+        self
+    }
+
+    pub fn with_media(mut self, media: Arc<dyn MediaBackend>) -> Self {
+        self.media = media;
         self
     }
 
@@ -165,6 +194,22 @@ impl BackendFacade {
 
     pub fn office(&self) -> &Arc<dyn OfficeBackend> {
         &self.office
+    }
+
+    pub fn pdf(&self) -> &Arc<dyn PdfBackend> {
+        &self.pdf
+    }
+
+    pub fn data(&self) -> &Arc<dyn DataBackend> {
+        &self.data
+    }
+
+    pub fn archive(&self) -> &Arc<dyn ArchiveBackend> {
+        &self.archive
+    }
+
+    pub fn media(&self) -> &Arc<dyn MediaBackend> {
+        &self.media
     }
 
     pub fn management(&self) -> &Arc<dyn ManagementBackend> {
