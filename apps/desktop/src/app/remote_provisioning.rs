@@ -2210,6 +2210,7 @@ impl VibexWorkbench {
             self.new_session_workspace_needs_inferred_target = true;
         }
         self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_authority_key(Some(sidebar_authority.clone()));
             workbench.set_local_authority(false, cx);
             workbench.set_backend(facade.clone(), cx);
             workbench.set_terminal_transport(Some(remote_terminal_transport), cx);
@@ -2247,6 +2248,8 @@ impl VibexWorkbench {
             // 0 without waiting for the background overview pass.
             if let Some(session_id) = self.selected_session_id.clone() {
                 self.select_session(session_id, cx);
+            } else if self.new_session_open {
+                self.sync_code_workbench_for_new_session(cx);
             }
         }
         // Defer non-critical background governance & plugin housekeeping so it
@@ -4032,6 +4035,7 @@ impl VibexWorkbench {
             .update(cx, |wf, cx| wf.set_backend(Some(facade.clone()), cx));
         let terminal_manager = runtime.terminals().manager();
         self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_authority_key(Some(SidebarUiState::LOCAL_AUTHORITY.to_string()));
             workbench.set_local_authority(true, cx);
             workbench.set_backend(facade.clone(), cx);
             // A local authority renders terminals from its in-process manager;
@@ -4071,8 +4075,12 @@ impl VibexWorkbench {
         self.refresh_plugin_slots(cx);
         self.load_local_runtime_name(runtime.clone(), cx);
         self.load_agent_overview(cx);
-        if restored_local && let Some(session_id) = self.selected_session_id.clone() {
-            self.select_session(session_id, cx);
+        if restored_local {
+            if let Some(session_id) = self.selected_session_id.clone() {
+                self.select_session(session_id, cx);
+            } else if self.new_session_open {
+                self.sync_code_workbench_for_new_session(cx);
+            }
         }
         self.finish_startup_loading(cx);
         // The settings own whether computer use runs, so the runtime is told
@@ -5050,6 +5058,7 @@ impl VibexWorkbench {
         self.new_session_workspace
             .clear(RequestId::new().to_string(), PathBuf::new());
         self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_authority_key(Some(SidebarUiState::LOCAL_AUTHORITY.to_string()));
             workbench.set_local_authority(false, cx);
             workbench.set_backend(facade.clone(), cx);
             workbench.set_terminal_transport(Some(remote_terminal_transport), cx);
@@ -5070,6 +5079,8 @@ impl VibexWorkbench {
         let _ = self.ensure_local_speech_service(cx);
         self.sync_agent_tool_state(cx);
         self.backend = Some(facade);
+        let restored_local =
+            self.restore_authority_workbench_state(SidebarUiState::LOCAL_AUTHORITY, cx);
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = Some(format!(
             "{} · {}",
@@ -5081,6 +5092,13 @@ impl VibexWorkbench {
         self.attach_remote_event_stream(backend, cx);
         self.refresh_plugin_slots(cx);
         self.load_agent_overview(cx);
+        if restored_local {
+            if let Some(session_id) = self.selected_session_id.clone() {
+                self.select_session(session_id, cx);
+            } else if self.new_session_open {
+                self.sync_code_workbench_for_new_session(cx);
+            }
+        }
         self.reset_settings_for_authority_switch(cx);
         self.finish_startup_loading(cx);
 
@@ -5353,6 +5371,9 @@ impl VibexWorkbench {
             self.reset_authority_state(cx);
         }
         self.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+        self.code_workbench.update(cx, |workbench, _| {
+            workbench.set_authority_key(Some(SidebarUiState::LOCAL_AUTHORITY.to_string()));
+        });
         if leaving_remote
             && !self.restore_authority_new_session_state(
                 SidebarUiState::LOCAL_AUTHORITY,
@@ -5389,6 +5410,15 @@ impl VibexWorkbench {
     /// computer state across authorities.
     pub(in crate::app) fn reset_authority_state(&mut self, cx: &mut Context<Self>) {
         let active_authority = self.ui_state.sidebar.active_authority().to_string();
+        if let Some(previous_layout_owner) = self.workspace_layout_owner.take() {
+            let layout = self.current_workspace_layout();
+            if !layout.is_empty() {
+                self.ui_state
+                    .workspace_layouts
+                    .insert(previous_layout_owner, layout);
+            }
+        }
+        self.apply_workspace_layout(WorkspaceLayoutState::default(), cx);
         self.cache_active_authority_new_session_state(&active_authority);
         self.cache_active_authority_workbench_state(&active_authority, cx);
         self.remote_deferred_housekeeping_task = None;

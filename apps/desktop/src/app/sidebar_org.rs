@@ -3203,7 +3203,11 @@ impl VibexWorkbench {
         if !state.developer.workflows_beta && state.workbench.active_tab == "workflows" {
             state.workbench.active_tab = "agent".to_string();
         }
+        let early_workspace_layouts = std::mem::take(&mut self.ui_state.workspace_layouts);
         self.ui_state = state;
+        for (owner, layout) in early_workspace_layouts {
+            self.ui_state.workspace_layouts.insert(owner, layout);
+        }
         let active_authority = self.ui_state.sidebar.active_authority().to_string();
         self.ui_state
             .bot_sidebar

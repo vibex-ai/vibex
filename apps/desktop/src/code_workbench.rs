@@ -1364,6 +1364,9 @@ impl PanelPresentationState {
 /// selected: the multi-tab preview and the integrated panel that shows it.
 #[derive(Clone, Default)]
 struct ParkedStateLayout {
+    /// Authority key (`"local"` or `"server:<id>"`) that owns this parked
+    /// layout so another authority's workspace reconciliation never prunes it.
+    authority_key: Option<String>,
     /// Workspace the layout's relative paths belong to. `None` for a layout
     /// restored from persistence, which stores previews only; adopting and
     /// parking it again records the workspace.
@@ -2786,6 +2789,9 @@ pub struct CodeWorkbench {
     /// workbench is not showing a session: the layout then belongs to the
     /// workspace on screen and is not parked under anyone's key.
     state_owner: Option<String>,
+    /// Active authority key (`"local"` or `"server:<id>"`) stamped onto parked
+    /// layouts so another authority's workspace overview never deletes them.
+    authority_key: Option<String>,
     /// Multi-tab preview layouts parked for the sessions that are not
     /// selected. Parking keeps a session's tabs when another session's
     /// workspace takes over the preview surface, and never contains
@@ -3176,6 +3182,7 @@ impl CodeWorkbench {
             git: GitWorkbenchState::default(),
             preview,
             state_owner: None,
+            authority_key: None,
             parked_states: BTreeMap::new(),
             preview_layout_generation: 0,
             preview_panel_fullscreen: false,
@@ -5125,22 +5132,32 @@ impl CodeWorkbench {
         }
         self.preview = preview;
         self.state_owner = state_owner;
-        self.parked_states = parked_previews
+        // Retain live in-memory parked layouts belonging to other authorities
+        // (e.g. when booting the local runtime after starting on a remote
+        // instance), then fill any missing persisted layouts from disk.
+        let current_authority = self.authority_key.clone();
+        let mut merged_parked = std::mem::take(&mut self.parked_states)
             .into_iter()
-            .map(|(owner, preview)| {
-                (
-                    owner,
-                    ParkedStateLayout {
-                        workspace_id: None,
-                        preview,
-                        panel: PanelPresentationState::default(),
-                        file_tree: None,
-                        git: None,
-                        editors: None,
-                    },
-                )
+            .filter(|(_, parked)| {
+                parked.authority_key.is_some()
+                    && current_authority.is_some()
+                    && parked.authority_key != current_authority
             })
-            .collect();
+            .collect::<BTreeMap<_, _>>();
+        for (owner, preview) in parked_previews {
+            merged_parked
+                .entry(owner)
+                .or_insert_with(|| ParkedStateLayout {
+                    authority_key: None,
+                    workspace_id: None,
+                    preview,
+                    panel: PanelPresentationState::default(),
+                    file_tree: None,
+                    git: None,
+                    editors: None,
+                });
+        }
+        self.parked_states = merged_parked;
         self.preview_layout_generation = self.preview_layout_generation.wrapping_add(1);
         self.set_preview_panel_fullscreen(false, cx);
         self.reset_preview_surface_state();
@@ -5253,6 +5270,16 @@ impl CodeWorkbench {
         (restored_commit, restored_stash)
     }
 
+    fn parked_matches_current_authority(&self, parked: &ParkedStateLayout) -> bool {
+        match (
+            parked.authority_key.as_deref(),
+            self.authority_key.as_deref(),
+        ) {
+            (Some(parked_auth), Some(current_auth)) => parked_auth == current_auth,
+            _ => true,
+        }
+    }
+
     /// Park the live right-hand column under its scope, or drop it when no
     /// session owns it.
     fn park_state_layout(&mut self) {
@@ -5281,13 +5308,26 @@ impl CodeWorkbench {
         } else {
             (None, None, None)
         };
-        if self.parked_states.len() >= 12 {
-            // Keep parked full snapshots bounded on low-memory machines.
+        let heavy_count = self
+            .parked_states
+            .values()
+            .filter(|parked| {
+                parked.file_tree.is_some() || parked.git.is_some() || parked.editors.is_some()
+            })
+            .count();
+        if heavy_count >= 12 {
+            // Keep parked full snapshots bounded on low-memory machines while
+            // retaining every scope's open tab layout (`preview`).
             if let Some(evict_key) = self
                 .parked_states
-                .keys()
-                .find(|k| k.as_str() != owner.as_str())
-                .cloned()
+                .iter()
+                .find(|(k, parked)| {
+                    k.as_str() != owner.as_str()
+                        && (parked.file_tree.is_some()
+                            || parked.git.is_some()
+                            || parked.editors.is_some())
+                })
+                .map(|(k, _)| k.clone())
                 && let Some(evicted) = self.parked_states.get_mut(&evict_key)
             {
                 evicted.file_tree = None;
@@ -5298,6 +5338,7 @@ impl CodeWorkbench {
         self.parked_states.insert(
             owner,
             ParkedStateLayout {
+                authority_key: self.authority_key.clone(),
                 workspace_id,
                 preview,
                 panel,
@@ -5346,8 +5387,16 @@ impl CodeWorkbench {
         else {
             return;
         };
+        let current_authority = self.authority_key.clone();
         for parked in self.parked_states.values_mut() {
-            if parked.workspace_id.as_deref() == Some(workspace_id.as_str()) {
+            let matches_authority = match (
+                parked.authority_key.as_deref(),
+                current_authority.as_deref(),
+            ) {
+                (Some(parked_auth), Some(current_auth)) => parked_auth == current_auth,
+                _ => true,
+            };
+            if matches_authority && parked.workspace_id.as_deref() == Some(workspace_id.as_str()) {
                 update(&mut parked.preview);
             }
         }
@@ -5508,6 +5557,10 @@ impl CodeWorkbench {
             path,
             is_directory,
         });
+    }
+
+    pub(crate) fn set_authority_key(&mut self, authority_key: Option<String>) {
+        self.authority_key = authority_key;
     }
 
     pub(crate) fn set_local_authority(&mut self, is_local: bool, cx: &mut Context<Self>) {
@@ -5795,17 +5848,26 @@ impl CodeWorkbench {
     }
 
     /// Detaches the active workspace, pending switch, or parked layout for any
-    /// workspace id matching `should_detach`.
+    /// workspace id on the active authority matching `should_detach`.
     pub(crate) fn detach_workspace_if(
         &mut self,
         mut should_detach: impl FnMut(&str) -> bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let current_authority = self.authority_key.clone();
         self.parked_states.retain(|_, parked| {
-            !parked
-                .workspace_id
-                .as_deref()
-                .is_some_and(&mut should_detach)
+            let belongs_to_current_authority = match (
+                parked.authority_key.as_deref(),
+                current_authority.as_deref(),
+            ) {
+                (Some(parked_auth), Some(current_auth)) => parked_auth == current_auth,
+                _ => true,
+            };
+            !belongs_to_current_authority
+                || !parked
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(&mut should_detach)
         });
         if self
             .restored_workspace_id
@@ -5841,8 +5903,17 @@ impl CodeWorkbench {
                 .as_ref()
                 .map(|workspace| workspace.id.as_str().to_string())
             {
+                let current_authority = self.authority_key.clone();
                 self.parked_states.retain(|_, parked| {
-                    parked.workspace_id.as_deref() != Some(workspace_id.as_str())
+                    let belongs_to_current_authority = match (
+                        parked.authority_key.as_deref(),
+                        current_authority.as_deref(),
+                    ) {
+                        (Some(parked_auth), Some(current_auth)) => parked_auth == current_auth,
+                        _ => true,
+                    };
+                    !belongs_to_current_authority
+                        || parked.workspace_id.as_deref() != Some(workspace_id.as_str())
                 });
             }
             self.state_owner = None;
@@ -6212,7 +6283,8 @@ impl CodeWorkbench {
             return self.file_tree.cached_file_paths();
         }
         for parked in self.parked_states.values() {
-            if parked.workspace_id.as_deref() == Some(workspace_id.as_str())
+            if self.parked_matches_current_authority(parked)
+                && parked.workspace_id.as_deref() == Some(workspace_id.as_str())
                 && let Some(tree) = parked.file_tree.as_ref()
             {
                 return tree.cached_file_paths();
@@ -49627,6 +49699,137 @@ mod tests {
             assert!(this.workspace_poll_task.is_none());
             assert!(this.git_status_poll_task.is_none());
             assert!(!this.parked_states.contains_key("session-removed"));
+        });
+    }
+
+    #[gpui::test]
+    fn switching_authorities_preserves_parked_editor_tabs_across_foreign_overview_detach(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_tokio::init);
+        let (workbench, cx) = fixture_workbench(cx);
+        let ws_a = workbench.read_with(cx, |this, _| {
+            this.workspace
+                .as_ref()
+                .expect("fixture workspace")
+                .id
+                .clone()
+        });
+        let ws_b = WorkspaceId::new();
+
+        // 1. Instance A has two open files and an unsaved buffer edit.
+        workbench.update(cx, |this, cx| {
+            this.set_authority_key(Some("server:instance-a".to_string()));
+            this.state_owner = Some(ws_a.as_str().to_string());
+            this.preview.open(
+                PreviewTarget::File {
+                    path: "src/lib.rs".to_string(),
+                },
+                None,
+                1,
+            );
+            this.preview.open(
+                PreviewTarget::File {
+                    path: "README.md".to_string(),
+                },
+                None,
+                2,
+            );
+            this.editors.insert_read(vibex_core::FileReadResponse {
+                workspace_id: ws_a.clone(),
+                path: "src/lib.rs".to_string(),
+                name: "lib.rs".to_string(),
+                preview_kind: vibex_core::FilePreviewKind::Text,
+                content: Some("pub fn before() {}\n".to_string()),
+                size_bytes: 19,
+                modified_at_ms: Some(1),
+                language: Some("rust".to_string()),
+                truncated: false,
+                encoding: vibex_core::FileEncoding::Utf8,
+                line_ending: vibex_core::FileLineEnding::Lf,
+                content_revision: "rev-a".to_string(),
+            });
+            this.editors
+                .buffers
+                .get_mut("src/lib.rs")
+                .expect("loaded buffer")
+                .update_content("pub fn edited_on_a() {}\n");
+
+            // 2. Switch Instance A -> Instance B: clear_backend parks A under
+            //    `server:instance-a`, then B installs its authority key.
+            this.clear_backend(cx);
+            this.set_authority_key(Some("server:instance-b".to_string()));
+
+            // Seed a deleted workspace belonging to Instance B alongside A's
+            // parked state to verify same-authority cleanup still works.
+            this.parked_states.insert(
+                "deleted-on-b".to_string(),
+                ParkedStateLayout {
+                    authority_key: Some("server:instance-b".to_string()),
+                    workspace_id: Some("ws-deleted-on-b".to_string()),
+                    preview: PreviewState::default(),
+                    panel: PanelPresentationState::default(),
+                    ..ParkedStateLayout::default()
+                },
+            );
+
+            // 3. Instance B's overview reconciles workspaces against B's active
+            //    workspace set, which does NOT contain `ws_a`.
+            assert!(!this.detach_workspace_if(|id| id != ws_b.as_str(), cx));
+            assert!(
+                this.parked_states.contains_key(ws_a.as_str()),
+                "Instance B's overview must not discard Instance A's parked editor tabs"
+            );
+            assert!(
+                !this.parked_states.contains_key("deleted-on-b"),
+                "deleted workspaces on the active authority must still be pruned"
+            );
+
+            // 4. Even if local persistence restores while switched to local,
+            //    Instance A's live parked tabs must remain intact.
+            this.set_authority_key(Some("local".to_string()));
+            this.restore_persisted_state(
+                PreviewState::default(),
+                Some("local-ws".to_string()),
+                BTreeMap::new(),
+                EditorRecoverySnapshot::default(),
+                Some("local-ws".to_string()),
+                "JetBrains Mono".to_string(),
+                13,
+                true,
+                false,
+                EditorAutosaveMode::AfterDelay,
+                1_000,
+                cx,
+            );
+            assert!(
+                this.parked_states.contains_key(ws_a.as_str()),
+                "local persisted restore must not drop another authority's live parked tabs"
+            );
+
+            // 5. Switch back to Instance A and re-bind `ws_a`: all open tabs
+            //    and editor buffer edits must be restored.
+            this.clear_backend(cx);
+            this.set_authority_key(Some("server:instance-a".to_string()));
+            this.sync_workspace(
+                vibex_backend::DisconnectedBackend::facade(),
+                ws_a.clone(),
+                PathBuf::from("/remote/a"),
+                Some(ws_a.as_str().to_string()),
+                cx,
+            );
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert!(this.preview.tabs.contains_key("file:src/lib.rs"));
+            assert!(this.preview.tabs.contains_key("file:README.md"));
+            assert_eq!(
+                this.editors
+                    .buffers
+                    .get("src/lib.rs")
+                    .map(|buffer| buffer.content.as_str()),
+                Some("pub fn edited_on_a() {}\n")
+            );
         });
     }
 

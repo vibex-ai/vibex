@@ -4901,6 +4901,51 @@ fn composer_subscription_survives_authority_switch_roundtrip(cx: &mut gpui::Test
     });
 }
 
+#[gpui::test]
+fn authority_switch_parks_workspace_layout_owner_and_restores_preview_visibility(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(gpui_component::init);
+    let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let slot = workbench.clone();
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            VibexWorkbench::with_initial_state(None, DesktopUiStateV1::default(), None, window, cx)
+        });
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workbench = workbench
+        .borrow()
+        .clone()
+        .expect("the window should have built the workbench");
+
+    workbench.update(cx, |this, cx| {
+        // Instance A has the editor preview panel open under `workspace_a`.
+        this.workspace_layout_owner = Some("workspace_a".to_string());
+        this.ui_state.workbench.preview_visible = true;
+        this.ui_state.workbench.right_rail_visible = true;
+
+        // Switching away parks Instance A's layout and clears the live owner
+        // so Instance B cannot overwrite or inherit A's panel visibility.
+        this.reset_authority_state(cx);
+        assert_eq!(this.workspace_layout_owner, None);
+        assert!(!this.ui_state.workbench.preview_visible);
+        assert!(
+            this.ui_state
+                .workspace_layouts
+                .get("workspace_a")
+                .is_some_and(|layout| layout.preview_visible && layout.right_rail_visible)
+        );
+
+        // Even if Instance B stays closed (or collapses its panel), returning
+        // to Instance A restores A's open preview panel.
+        this.switch_workspace_layout_owner(Some("workspace_a".to_string()), cx);
+        assert!(this.ui_state.workbench.preview_visible);
+        assert!(this.ui_state.workbench.right_rail_visible);
+    });
+}
+
 /// A picked reference is an atomic token, not plain text: the draft keeps
 /// the token so a restored composer still edits it as one unit.
 #[test]
