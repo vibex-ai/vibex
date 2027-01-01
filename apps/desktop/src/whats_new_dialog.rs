@@ -234,6 +234,7 @@ pub fn render_whats_new_floating_sidebar_card(
         "查看这次更新了什么",
         "查看這次更新了什麼",
     );
+    let radius = px(10.0);
 
     Some(
         div()
@@ -242,10 +243,8 @@ pub fn render_whats_new_floating_sidebar_card(
             .left(px(10.0))
             .right(px(10.0))
             .bottom(px(12.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(cx.theme().info.opacity(0.45))
-            .bg(cx.theme().popover)
+            .rounded(radius)
+            .bg(cx.theme().popover.alpha(1.0))
             .shadow_lg()
             .occlude()
             .child(
@@ -255,7 +254,7 @@ pub fn render_whats_new_floating_sidebar_card(
                     .px_3()
                     .py_2p5()
                     .pr(px(32.0))
-                    .rounded(px(9.0))
+                    .rounded(radius)
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().info.opacity(0.10)))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -347,9 +346,7 @@ pub fn render_whats_new_collapsed_floating_trigger(
             .left(px(12.0))
             .bottom(px(12.0))
             .rounded(px(9.0))
-            .border_1()
-            .border_color(cx.theme().info.opacity(0.45))
-            .bg(cx.theme().popover)
+            .bg(cx.theme().popover.alpha(1.0))
             .shadow_lg()
             .occlude()
             .child(

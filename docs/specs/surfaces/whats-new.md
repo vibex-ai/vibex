@@ -446,13 +446,13 @@ When `onboarding` is open on launch, What's New is not evaluated as a popup; onc
 ### 6.3 Presentation B: Floating Subtle Sidebar Card (GPUI, Patch Releases)
 
 - Rendered as a **floating overlay card pinned to the bottom of the left sidebar column, hovering above the sidebar surface/footer** (visible only when `decision == ShowSubtle` and not dismissed).
-- Positioned absolutely over the bottom inset of the left sidebar with subtle border elevation and backdrop separation so it never shifts sidebar tree layout or jumps scroll position, and clears cleanly once dismissed.
-- Layout: compact bordered floating card (`rounded-md`, subtle accent tint and soft elevation) displaying:
+- Positioned absolutely over the bottom inset of the left sidebar so it never shifts sidebar tree layout or jumps scroll position, and clears cleanly once dismissed.
+- Layout: compact, borderless floating card with a solid popover background, rounded corners, and a shadow, displaying:
   - Line 1: status dot + `Updated to v0.2.2` / `已更新到 v0.2.2`
   - Line 2: muted `See what changed` / `查看更新内容`
   - Top-right `×` close button (stops click propagation, dismisses card, and advances watermark).
 - Clicking the card body opens the centered NSH What's New dialog (`WhatsNewNshRoot`) for the pending range and clears the floating card.
-- In collapsed/rail-only sidebar widths, degrades to a floating compact dot-badged icon button pinned at the bottom of the rail with tooltip `Updated to v0.2.2` that opens the dialog on click.
+- In collapsed/rail-only sidebar widths, the same borderless surface wraps a compact dot-badged icon button pinned at the bottom of the rail with tooltip `Updated to v0.2.2` that opens the dialog on click.
 
 ### 6.4 Typed Action Routing (`apps/desktop`)
 
