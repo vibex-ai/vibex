@@ -7,7 +7,8 @@
 //! hairlines, active `2 px` cell focus ring, multi-cell range fill & outline,
 //! and highlighted row/column headers), and supports standard spreadsheet
 //! keyboard navigation (`Enter` commits & steps down, `Tab` commits & steps
-//! right, `F2`/double-click edits, `Delete`/`Backspace` clears range).
+//! right, direct typing / `F2` / double-click edits in place, `Escape` cancels,
+//! and `Delete`/`Backspace` clears range).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ use nsh_base::{
 use nsh_core::{
     Cursor,
     element::{Style, StyleRefinement},
+    keymap::Modifiers as KeyModifiers,
     prelude::*,
 };
 use vibex_core::{
@@ -479,10 +481,68 @@ pub fn map_anchor_to_table_selection(
 /// Indicates where keyboard focus belongs for an active spreadsheet cell edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XlsxEditFocusOrigin {
-    /// Editing directly inside the cell grid overlay (double-click or `F2`).
+    /// Editing directly inside the cell grid overlay (direct typing, double-click, or `F2`).
     InCell,
     /// Editing inside the top `fx` formula bar.
     FormulaBar,
+}
+
+/// Controls how opening a cell editor seeds the initial draft and caret offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellEditSeedMode {
+    /// Double-click / `F2` / formula bar focus: keep existing cell content and
+    /// place the caret at the end.
+    ExistingContent,
+    /// Excel-style direct typing on a selected cell: preserve `initial_value`
+    /// for `Escape` rollback and change detection, replace the draft with the
+    /// newly typed character(s), and place the caret right after them.
+    ReplaceWithTyped(String),
+}
+
+/// Computes `(initial_value, initial_draft, seed_caret_utf16)` for a newly
+/// activated cell edit.
+pub fn compute_cell_edit_seed(
+    existing_cell_value: String,
+    mode: CellEditSeedMode,
+) -> (String, String, u32) {
+    match mode {
+        CellEditSeedMode::ExistingContent => {
+            let caret = existing_cell_value.encode_utf16().count() as u32;
+            let draft = existing_cell_value.clone();
+            (existing_cell_value, draft, caret)
+        }
+        CellEditSeedMode::ReplaceWithTyped(typed) => {
+            let caret = typed.encode_utf16().count() as u32;
+            (existing_cell_value, typed, caret)
+        }
+    }
+}
+
+/// Classifies whether a `KeyDown` event bubbling from the focused spreadsheet
+/// grid should immediately begin Excel-style direct cell editing.
+///
+/// Excludes active IME composition, `Cmd`/`Ctrl`/`Alt` shortcut chords
+/// (allowing `AltGr`), multi-character named keys (`"Enter"`, `"ArrowDown"`,
+/// `"Backspace"`, `"F2"`, etc.), control characters, bare Space (`" "`), and
+/// the reserved `[` / `]` floating-island toggle keys.
+pub fn classify_direct_cell_typing_key(
+    key: &str,
+    modifiers: KeyModifiers,
+    is_composing: bool,
+) -> Option<String> {
+    if is_composing
+        || modifiers.cmd
+        || (modifiers.ctrl && !modifiers.alt_graph)
+        || (modifiers.alt && !modifiers.alt_graph)
+    {
+        return None;
+    }
+    let mut chars = key.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || ch.is_control() || matches!(ch, ' ' | '[' | ']') {
+        return None;
+    }
+    Some(ch.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,6 +554,7 @@ struct ActiveCellEdit {
     abs_col: u32,
     cell_a1: String,
     initial_value: String,
+    seed_caret_utf16: u32,
     origin: XlsxEditFocusOrigin,
 }
 
@@ -911,9 +972,9 @@ fn render_formula_subheader(
                                 }
                             })
                             .placeholder(locale.tr(
-                                "Double-click cell to edit in place, or enter value / =FORMULA here",
-                                "双击单元格直接原位编辑，或在此输入值与 =公式（Enter 下移 · Tab 右移）",
-                                "連按兩下儲存格直接原位編輯，或在此輸入值與 =公式（Enter 下移 · Tab 右移）",
+                                "Select cell and type, double-click to edit, or enter =FORMULA",
+                                "选中单元格直接输入、双击原位编辑，或在此输入 =公式（Enter 下移 · Tab 右移）",
+                                "選取儲存格直接輸入、連按兩下原位編輯，或在此輸入 =公式（Enter 下移 · Tab 右移）",
                             ))
                             .placeholder_color(base.fg_muted)
                             .caret_color(base.primary)
@@ -932,6 +993,7 @@ fn render_formula_subheader(
                                 } else {
                                     let (r, c) = parse_a1_cell_zero_based(&focus_cell_a1)
                                         .unwrap_or((0, 0));
+                                    let caret = cur_formula_focus.encode_utf16().count() as u32;
                                     formula_draft.set(cur_formula_focus.clone());
                                     active_cell_edit.set(Some(ActiveCellEdit {
                                         edit_serial: next_edit_serial(edit_serial_counter),
@@ -941,6 +1003,7 @@ fn render_formula_subheader(
                                         abs_col: c,
                                         cell_a1: focus_cell_a1.clone(),
                                         initial_value: cur_formula_focus.clone(),
+                                        seed_caret_utf16: caret,
                                         origin: XlsxEditFocusOrigin::FormulaBar,
                                     }));
                                     formula_editing.set(true);
@@ -958,6 +1021,7 @@ fn render_formula_subheader(
                                         abs_col: c,
                                         cell_a1: change_cell_a1.clone(),
                                         initial_value: cur_formula_change.clone(),
+                                        seed_caret_utf16: v.encode_utf16().count() as u32,
                                         origin: XlsxEditFocusOrigin::FormulaBar,
                                     }));
                                 }
@@ -1311,13 +1375,20 @@ fn maybe_request_shifted_columns(
     }
 }
 
+fn parse_primary_cell_from_anchor(anchor: &str) -> (u32, u32) {
+    let coord = anchor.rsplit_once('!').map_or(anchor, |(_, c)| c);
+    let primary_a1 = coord.split(':').next().unwrap_or("A1");
+    parse_a1_cell_zero_based(primary_a1).unwrap_or((0, 0))
+}
+
 fn resolve_selected_cell_edit(
     snap: &OfficeUiSnapshot,
     prepared: &Memo<Option<PreparedViewportGrid>>,
-    formula_draft: &Signal<String>,
+    optimistic_cell: Option<(usize, u32, u32)>,
     edit_serial_counter: Signal<u64>,
     origin: XlsxEditFocusOrigin,
-) -> Option<ActiveCellEdit> {
+    mode: CellEditSeedMode,
+) -> Option<(ActiveCellEdit, String)> {
     let (sheet_index, sheet_name, can_edit, cell_meta) = prepared.with_untracked(|g| {
         g.as_ref().map(|p| {
             (
@@ -1331,33 +1402,41 @@ fn resolve_selected_cell_edit(
     if !can_edit {
         return None;
     }
-    let coord = snap
-        .selection
-        .as_ref()
-        .map(|s| {
-            s.anchor
-                .rsplit_once('!')
-                .map(|(_, c)| c)
-                .unwrap_or(s.anchor.as_str())
-        })
-        .unwrap_or("A1");
-    let primary_a1 = coord.split(':').next().unwrap_or("A1");
-    let (r, abs_col) = parse_a1_cell_zero_based(primary_a1).unwrap_or((0, 0));
+    let (r, abs_col) = if let Some((opt_sheet, opt_r, opt_c)) = optimistic_cell
+        && opt_sheet == sheet_index
+    {
+        (opt_r, opt_c)
+    } else {
+        snap.selection
+            .as_ref()
+            .map_or((0, 0), |s| parse_primary_cell_from_anchor(&s.anchor))
+    };
     let cell_a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
-    let seed = cell_meta
+    let existing = cell_meta
         .get(&(r, abs_col))
-        .and_then(|(disp, raw)| raw.clone().or_else(|| Some(disp.clone())))
-        .unwrap_or_else(|| formula_draft.get_untracked());
-    Some(ActiveCellEdit {
-        edit_serial: next_edit_serial(edit_serial_counter),
-        sheet_index,
-        sheet_name,
-        row: r,
-        abs_col,
-        cell_a1,
-        initial_value: seed,
-        origin,
-    })
+        .map(|(disp, raw)| raw.clone().unwrap_or_else(|| disp.clone()))
+        .or_else(|| {
+            snap.selection.as_ref().and_then(|sel| {
+                (parse_primary_cell_from_anchor(&sel.anchor) == (r, abs_col))
+                    .then(|| sel.formula_or_raw.clone().unwrap_or_default())
+            })
+        })
+        .unwrap_or_default();
+    let (initial_value, initial_draft, seed_caret_utf16) = compute_cell_edit_seed(existing, mode);
+    Some((
+        ActiveCellEdit {
+            edit_serial: next_edit_serial(edit_serial_counter),
+            sheet_index,
+            sheet_name,
+            row: r,
+            abs_col,
+            cell_a1,
+            initial_value,
+            seed_caret_utf16,
+            origin,
+        },
+        initial_draft,
+    ))
 }
 
 fn mount_persistent_data_table(
@@ -1379,6 +1458,33 @@ fn mount_persistent_data_table(
     let table_total_h = signal(0.0_f32);
     let active_resize = signal(None::<ActiveColResize>);
     let hovered_divider = signal(None::<usize>);
+    // Tracks the latest selected primary `(sheet_index, row, abs_col)` locally
+    // at 0 ms so rapid sequences like `ArrowDown -> 5 -> Enter -> 6` immediately
+    // target the newly selected cell even before an async snapshot round-trip.
+    let optimistic_primary_cell = signal(None::<(usize, u32, u32)>);
+
+    {
+        let last_synced_anchor: Rc<RefCell<Option<(usize, String)>>> = Rc::new(RefCell::new(None));
+        effect(move || {
+            let snap = effective_snap.get();
+            let anchor = snap
+                .selection
+                .as_ref()
+                .map(|s| s.anchor.clone())
+                .unwrap_or_default();
+            let key = (snap.active_sheet_index, anchor.clone());
+            let mut prev = last_synced_anchor.borrow_mut();
+            if prev.as_ref() != Some(&key) {
+                *prev = Some(key);
+                let (r, c) = if anchor.is_empty() {
+                    (0, 0)
+                } else {
+                    parse_primary_cell_from_anchor(&anchor)
+                };
+                optimistic_primary_cell.set(Some((snap.active_sheet_index, r, c)));
+            }
+        });
+    }
 
     // Sync keyboard `F2` (which flips `formula_editing` to `true` from `lib.rs`)
     // and global `Escape` (which flips `formula_editing` to `false`) with the
@@ -1390,19 +1496,20 @@ fn mount_persistent_data_table(
             untracked(|| {
                 if editing {
                     if active_cell_edit.get_untracked().is_none()
-                        && let Some(next_edit) = resolve_selected_cell_edit(
+                        && let Some((next_edit, initial_draft)) = resolve_selected_cell_edit(
                             &effective_snap.get_untracked(),
                             &prepared,
-                            &formula_draft,
+                            optimistic_primary_cell.get_untracked(),
                             edit_serial_counter,
                             XlsxEditFocusOrigin::InCell,
+                            CellEditSeedMode::ExistingContent,
                         )
                     {
                         if let Some(api) = table_handle.api::<DataTableApi>() {
                             api.scroll_to_row(next_edit.row, Some(false));
                             api.scroll_to_column(format!("c{}", next_edit.abs_col), Some(false));
                         }
-                        formula_draft.set(next_edit.initial_value.clone());
+                        formula_draft.set(initial_draft);
                         active_cell_edit.set(Some(next_edit));
                     }
                 } else if active_cell_edit.get_untracked().is_some() {
@@ -1669,12 +1776,12 @@ fn mount_persistent_data_table(
             });
             active_cell_edit.set(None);
             formula_editing.set(false);
-            let _ = sheet_index;
             if let Some(range) = sel.range {
                 let r1 = range.start.row.min(range.end.row);
                 let r2 = range.start.row.max(range.end.row);
                 let c1 = col_start + range.start.column.min(range.end.column);
                 let c2 = col_start + range.start.column.max(range.end.column);
+                optimistic_primary_cell.set(Some((sheet_index, r1, c1)));
                 let a1_start = format!("{}{}", col_index_to_letters(c1), r1 + 1);
                 let a1_end = format!("{}{}", col_index_to_letters(c2), r2 + 1);
                 let range_str = if a1_start == a1_end {
@@ -1692,6 +1799,7 @@ fn mount_persistent_data_table(
                 });
             } else if let (Some(r), Some(c)) = (sel.row, sel.column) {
                 let abs_col = col_start + c;
+                optimistic_primary_cell.set(Some((sheet_index, r, abs_col)));
                 let a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
                 let anchor = format!("{sheet_name}!{a1}");
                 let (disp, formula_or_raw) = cell_meta
@@ -1710,6 +1818,7 @@ fn mount_persistent_data_table(
                     editable: editable_doc,
                 });
             } else if let Some(r) = sel.row {
+                optimistic_primary_cell.set(Some((sheet_index, r, 0)));
                 let last_col = prepared.with_untracked(|g| {
                     g.as_ref()
                         .map_or(25, |p| p.col_start + p.col_count.saturating_sub(1))
@@ -1724,6 +1833,7 @@ fn mount_persistent_data_table(
                 });
             } else if let Some(c) = sel.column {
                 let abs_col = col_start + c;
+                optimistic_primary_cell.set(Some((sheet_index, 0, abs_col)));
                 let col_ltr = col_index_to_letters(abs_col);
                 let last_row = prepared.with_untracked(|g| {
                     g.as_ref()
@@ -1771,6 +1881,7 @@ fn mount_persistent_data_table(
                     return;
                 };
                 let abs_col = col_start + c;
+                optimistic_primary_cell.set(Some((sheet_index, r, abs_col)));
                 let a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
                 let anchor = format!("{sheet_name}!{a1}");
                 let (disp, formula_or_raw) = cell_meta
@@ -1812,6 +1923,7 @@ fn mount_persistent_data_table(
                         } else {
                             (seed.clone(), seed)
                         };
+                    let caret_end = draft_val.encode_utf16().count() as u32;
                     formula_draft.set(draft_val);
                     active_cell_edit.set(Some(ActiveCellEdit {
                         edit_serial: next_edit_serial(edit_serial_counter),
@@ -1821,6 +1933,7 @@ fn mount_persistent_data_table(
                         abs_col,
                         cell_a1: a1,
                         initial_value: initial_val,
+                        seed_caret_utf16: caret_end,
                         origin: XlsxEditFocusOrigin::InCell,
                     }));
                     formula_editing.set(true);
@@ -2285,7 +2398,8 @@ fn mount_persistent_data_table(
     );
 
     // Excel-style floating in-cell editor mounted directly over the active cell
-    // whenever double-clicked or activated via `F2` (`XlsxEditFocusOrigin::InCell`).
+    // whenever typed directly, double-clicked, or activated via `F2`
+    // (`XlsxEditFocusOrigin::InCell`).
     let in_cell_mount_key = computed(move || {
         let edit = active_cell_edit.get()?;
         if edit.origin != XlsxEditFocusOrigin::InCell {
@@ -2298,7 +2412,7 @@ fn mount_persistent_data_table(
             edit.row,
             edit.abs_col,
             edit.cell_a1,
-            edit.initial_value,
+            edit.seed_caret_utf16,
         ))
     });
 
@@ -2352,12 +2466,11 @@ fn mount_persistent_data_table(
         .overflow_hidden()
         .pointer_events(PointerEvents::BoxNone)
         .child(dynamic(move || {
-            let Some((_serial, sheet_index, sheet_name, _row, _abs_col, cell_a1, initial_val)) =
+            let Some((_serial, sheet_index, sheet_name, _row, _abs_col, cell_a1, caret_end)) =
                 in_cell_mount_key.get()
             else {
                 return view().into_element();
             };
-            let caret_end = initial_val.encode_utf16().count() as u32;
             let b_submit = Arc::clone(&b_cell_edit);
             let b_tab = Arc::clone(&b_cell_edit);
             let dt_submit = dt_ref;
@@ -2426,6 +2539,9 @@ fn mount_persistent_data_table(
                                     (0, 1),
                                     &b_tab,
                                 );
+                                if let Some((nr, nc)) = stepped {
+                                    optimistic_primary_cell.set(Some((sheet_index, nr, nc)));
+                                }
                                 if let Some(api) = dt_tab.api::<DataTableApi>() {
                                     if let Some((nr, nc)) = stepped {
                                         api.scroll_to_row(nr, Some(false));
@@ -2444,6 +2560,9 @@ fn mount_persistent_data_table(
                                 (1, 0),
                                 &b_submit,
                             );
+                            if let Some((nr, nc)) = stepped {
+                                optimistic_primary_cell.set(Some((sheet_index, nr, nc)));
+                            }
                             if let Some(api) = dt_submit.api::<DataTableApi>() {
                                 if let Some((nr, nc)) = stepped {
                                     api.scroll_to_row(nr, Some(false));
@@ -2460,6 +2579,36 @@ fn mount_persistent_data_table(
         .relative()
         .w_full()
         .h_full()
+        .on_key_down({
+            let table_handle = dt_ref;
+            move |e: &KeyEvent| {
+                if formula_editing.get_untracked() || active_cell_edit.get_untracked().is_some() {
+                    return;
+                }
+                let Some(typed) =
+                    classify_direct_cell_typing_key(&e.key, e.modifiers, e.is_composing)
+                else {
+                    return;
+                };
+                let Some((next_edit, initial_draft)) = resolve_selected_cell_edit(
+                    &effective_snap.get_untracked(),
+                    &prepared,
+                    optimistic_primary_cell.get_untracked(),
+                    edit_serial_counter,
+                    XlsxEditFocusOrigin::InCell,
+                    CellEditSeedMode::ReplaceWithTyped(typed),
+                ) else {
+                    return;
+                };
+                if let Some(api) = table_handle.api::<DataTableApi>() {
+                    api.scroll_to_row(next_edit.row, Some(false));
+                    api.scroll_to_column(format!("c{}", next_edit.abs_col), Some(false));
+                }
+                formula_draft.set(initial_draft);
+                active_cell_edit.set(Some(next_edit));
+                formula_editing.set(true);
+            }
+        })
         .on_layout(move |b: &Bounds<Points>| {
             if b.size.width.0 > 0.0 && (table_total_w.get_untracked() - b.size.width.0).abs() > 0.5
             {
@@ -2783,5 +2932,139 @@ mod tests {
             0, 0, 0, 27.0, 40.0, 0, &widths, 0.0, 30.0, 800.0, 500.0, 50.0,
         );
         assert_eq!(scrolled_above, None);
+    }
+
+    #[test]
+    fn direct_cell_typing_key_classifier_accepts_printable_input_and_ignores_shortcuts_and_navigation()
+     {
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        };
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        let cmd = KeyModifiers {
+            cmd: true,
+            ..KeyModifiers::default()
+        };
+        let alt = KeyModifiers {
+            alt: true,
+            ..KeyModifiers::default()
+        };
+        let alt_gr = KeyModifiers {
+            ctrl: true,
+            alt: true,
+            alt_graph: true,
+            ..KeyModifiers::default()
+        };
+
+        // Digits, letters, formulas, symbols, and CJK/Unicode characters enter edit mode.
+        assert_eq!(
+            classify_direct_cell_typing_key("5", none, false),
+            Some("5".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key("0", none, false),
+            Some("0".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key("a", none, false),
+            Some("a".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key("Z", shift, false),
+            Some("Z".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key("=", none, false),
+            Some("=".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key("+", shift, false),
+            Some("+".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key("-", none, false),
+            Some("-".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key(".", none, false),
+            Some(".".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key("'", none, false),
+            Some("'".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key("中", none, false),
+            Some("中".to_owned())
+        );
+        assert_eq!(
+            classify_direct_cell_typing_key("@", alt_gr, false),
+            Some("@".to_owned())
+        );
+
+        // Shortcut chords, active IME composition, named navigation keys, Space, and `[` / `]` toggles are excluded.
+        assert_eq!(classify_direct_cell_typing_key("c", ctrl, false), None);
+        assert_eq!(classify_direct_cell_typing_key("v", cmd, false), None);
+        assert_eq!(classify_direct_cell_typing_key("q", alt, false), None);
+        assert_eq!(classify_direct_cell_typing_key("n", none, true), None);
+        assert_eq!(classify_direct_cell_typing_key(" ", none, false), None);
+        assert_eq!(classify_direct_cell_typing_key("[", none, false), None);
+        assert_eq!(classify_direct_cell_typing_key("]", none, false), None);
+        assert_eq!(classify_direct_cell_typing_key("\x08", none, false), None);
+        for named in [
+            "Enter",
+            "Escape",
+            "Tab",
+            "Backspace",
+            "Delete",
+            "ArrowUp",
+            "ArrowDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "F2",
+            "PageDown",
+            "Home",
+            "Shift",
+            "Unidentified",
+        ] {
+            assert_eq!(
+                classify_direct_cell_typing_key(named, none, false),
+                None,
+                "named key `{named}` must not trigger direct typing"
+            );
+        }
+    }
+
+    #[test]
+    fn cell_edit_seed_preserves_initial_value_for_escape_on_direct_typing_and_appends_on_f2() {
+        // Double-click / F2 keeps existing formula and places caret at UTF-16 end.
+        let (init_f2, draft_f2, caret_f2) =
+            compute_cell_edit_seed("=SUM(B2:B5)".to_owned(), CellEditSeedMode::ExistingContent);
+        assert_eq!(init_f2, "=SUM(B2:B5)");
+        assert_eq!(draft_f2, "=SUM(B2:B5)");
+        assert_eq!(caret_f2, 11);
+
+        // Direct typing replaces draft and places caret right after typed char while keeping `initial_value` for Escape rollback.
+        let (init_type, draft_type, caret_type) = compute_cell_edit_seed(
+            "1280.50".to_owned(),
+            CellEditSeedMode::ReplaceWithTyped("5".to_owned()),
+        );
+        assert_eq!(init_type, "1280.50");
+        assert_eq!(draft_type, "5");
+        assert_eq!(caret_type, 1);
+
+        // Non-BMP characters measure caret in UTF-16 code units.
+        let (init_emoji, draft_emoji, caret_emoji) = compute_cell_edit_seed(
+            String::new(),
+            CellEditSeedMode::ReplaceWithTyped("🧮".to_owned()),
+        );
+        assert_eq!(init_emoji, "");
+        assert_eq!(draft_emoji, "🧮");
+        assert_eq!(caret_emoji, 2);
     }
 }
