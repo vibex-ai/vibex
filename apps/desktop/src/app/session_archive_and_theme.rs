@@ -10023,6 +10023,8 @@ impl VibexWorkbench {
                 cx,
             );
             workbench.set_browser_preferences(self.ui_state.browser.clone(), cx);
+            workbench
+                .set_editor_tab_display_mode(self.ui_state.workbench.editor_tab_display_mode, cx);
             workbench.right_rail_mode = right_rail_mode;
             workbench.set_code_font(code_font_family, code_font_size, cx);
         });

@@ -1755,6 +1755,17 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    pub(in crate::app) fn set_editor_tab_display_mode(
+        &mut self,
+        mode: EditorTabDisplayMode,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self
+            .workbench
+            .update(cx, |this, cx| this.set_editor_tab_display_mode(mode, cx));
+        cx.notify();
+    }
+
     pub(in crate::app) fn undo_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self
             .workbench
@@ -5725,6 +5736,9 @@ impl FoundationSettings {
             }
             SettingsCommand::SetEditorAutosaveDelayMs(delay_ms) => {
                 self.set_editor_autosave_delay_ms(delay_ms, cx);
+            }
+            SettingsCommand::SetEditorTabDisplayMode(mode) => {
+                self.set_editor_tab_display_mode(mode, cx);
             }
             SettingsCommand::SetBotWorkspaceEnabled(enabled) => {
                 let _ = self.workbench.update(cx, |wb, cx| {

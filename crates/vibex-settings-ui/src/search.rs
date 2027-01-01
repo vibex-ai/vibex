@@ -669,6 +669,29 @@ pub fn settings_search_candidates_with_visibility(
         },
         SettingsSearchCandidate {
             section: SettingsSection::Workbench,
+            title: t("Editor tabs", "编辑器标签页展示", "編輯器分頁顯示"),
+            description: t(
+                "Single scrollable row or multi-row stacked tabs",
+                "单行横向滚动或多行堆叠展示标签页",
+                "單行橫向捲動或多行堆疊顯示分頁",
+            ),
+            keywords: &[
+                "editor",
+                "tabs",
+                "tab",
+                "wrap",
+                "stacked",
+                "multi-row",
+                "single-row",
+                "标签",
+                "标签页",
+                "多行",
+                "堆叠",
+                "单行",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Workbench,
             title: t(
                 "Workspace state scope",
                 "工作区状态作用域",

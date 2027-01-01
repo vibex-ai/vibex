@@ -8,8 +8,9 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::GatewayUserAgentMode;
 use vibex_desktop_model::{
     BACKGROUND_IMAGE_MAX_BLUR_PERCENT, BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit,
-    CloseBehavior, EditorAutosaveMode, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode,
-    NewSessionLocation, PreviewWindowMode, StartupDestination, ThemeMode, WorkspaceStateScope,
+    CloseBehavior, EditorAutosaveMode, EditorTabDisplayMode, LocaleMode,
+    MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode, NewSessionLocation, PreviewWindowMode,
+    StartupDestination, ThemeMode, WorkspaceStateScope,
 };
 
 use crate::{
@@ -2021,6 +2022,47 @@ pub fn render_workbench_page(
         theme,
     );
 
+    let tab_display_idx = match wb.editor_tab_display_mode {
+        EditorTabDisplayMode::SingleRow => 0,
+        EditorTabDisplayMode::MultiRow => 1,
+    };
+    let b_tabs = bridge.clone();
+    let tabs_title = locale.tr("Editor tabs", "编辑器标签页展示", "編輯器分頁顯示");
+    let tabs_row = setting_row(
+        tabs_title,
+        Some(
+            locale
+                .tr(
+                    "Show open editor tabs on a single scrollable row or wrap them into stacked rows by default.",
+                    "默认以单行横向滚动或多行堆叠的方式展示打开的编辑器标签页。",
+                    "預設以單行橫向捲動或多行堆疊的方式顯示開啟的編輯器分頁。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Single row", "单行", "單行")),
+                SegmentItem::text(locale.tr("Multi-row", "多行堆叠", "多行堆疊")),
+            ],
+            tab_display_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let mode = if idx == 0 {
+                    EditorTabDisplayMode::SingleRow
+                } else {
+                    EditorTabDisplayMode::MultiRow
+                };
+                b_tabs.send(SettingsCommand::SetEditorTabDisplayMode(mode));
+            },
+        ),
+        stacked,
+        is_highlighted(signals, tabs_title),
+        theme,
+    );
+
     let scope_idx = match wb.workspace_state_scope {
         WorkspaceStateScope::Project => 0,
         WorkspaceStateScope::Session => 1,
@@ -2077,6 +2119,7 @@ pub fn render_workbench_page(
     let auto_title = locale.tr("Editor autosave", "编辑器自动保存", "編輯器自動儲存");
     let mut editor_rows = vec![
         win_row,
+        tabs_row,
         scope_row,
         setting_row(
             auto_title,

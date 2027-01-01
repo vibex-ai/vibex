@@ -297,6 +297,7 @@ impl VibexWorkbench {
             .unwrap_or_else(|| crate::theme::default_mono_font_family().to_string());
         let code_font_size = ui_state.appearance.code_font.size;
         let initial_browser_preferences = ui_state.browser.clone();
+        let initial_editor_tab_display_mode = ui_state.workbench.editor_tab_display_mode;
         let initial_repo_hub_git_card = ui_state.workbench.repo_hub_git_branch_card;
         let initial_repo_hub_default_tab =
             repo_hub_tab_from_default(ui_state.workbench.repo_hub_default_tab);
@@ -326,6 +327,7 @@ impl VibexWorkbench {
             );
             workbench.right_rail_mode = restored_right_rail_mode;
             workbench.set_browser_preferences(initial_browser_preferences, cx);
+            workbench.set_editor_tab_display_mode(initial_editor_tab_display_mode, cx);
             workbench.set_repo_hub_enabled(initial_repo_hub_git_card, cx);
             workbench
         });
@@ -1472,6 +1474,9 @@ impl VibexWorkbench {
                 // settings': the write is queued here so a restart keeps it.
                 CodeWorkbenchEvent::BrowserCaptureQualityChanged(quality) => {
                     this.set_browser_capture_quality(*quality, cx);
+                }
+                CodeWorkbenchEvent::EditorTabDisplayModeChanged(mode) => {
+                    this.set_editor_tab_display_mode(*mode, cx);
                 }
                 CodeWorkbenchEvent::InlineUiSurfaceReady => {
                     cx.notify();

@@ -3073,6 +3073,23 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Updates how editor tabs are arranged (single scrollable row or stacked
+    /// multi-row) and applies the choice immediately to the open editor.
+    pub(crate) fn set_editor_tab_display_mode(
+        &mut self,
+        mode: EditorTabDisplayMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.workbench.editor_tab_display_mode != mode {
+            self.ui_state.workbench.editor_tab_display_mode = mode;
+            self.queue_ui_state();
+        }
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_editor_tab_display_mode(mode, cx);
+        });
+        cx.notify();
+    }
+
     pub(in crate::app) fn detach_preview_window(
         &mut self,
         origin_window: AnyWindowHandle,

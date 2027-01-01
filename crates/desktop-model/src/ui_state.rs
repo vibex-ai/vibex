@@ -211,6 +211,36 @@ impl PreviewWindowMode {
     }
 }
 
+/// How open tabs are arranged in an editor pane header.
+///
+/// The single-row mode keeps tabs on one horizontally scrollable strip, which
+/// is what a fresh install starts with; the multi-row mode wraps tabs across
+/// stacked rows so open tabs stay visible without horizontal scrolling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorTabDisplayMode {
+    #[default]
+    SingleRow,
+    MultiRow,
+}
+
+impl EditorTabDisplayMode {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::SingleRow)
+    }
+
+    pub const fn is_multi_row(self) -> bool {
+        matches!(self, Self::MultiRow)
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::SingleRow => Self::MultiRow,
+            Self::MultiRow => Self::SingleRow,
+        }
+    }
+}
+
 /// Which key scopes the workbench state a session restores.
 ///
 /// The right rail, the integrated panel, and the multi-tab preview are all
@@ -992,6 +1022,10 @@ pub struct WorkbenchUiState {
     /// or in a window of its own.
     #[serde(default)]
     pub preview_window_mode: PreviewWindowMode,
+    /// Default arrangement for editor tabs: a single scrollable row or wrapped
+    /// multi-row stacked tabs.
+    #[serde(default, skip_serializing_if = "EditorTabDisplayMode::is_default")]
+    pub editor_tab_display_mode: EditorTabDisplayMode,
     #[serde(default)]
     pub workspace_state_scope: WorkspaceStateScope,
     #[serde(default)]
@@ -1339,6 +1373,7 @@ impl Default for WorkbenchUiState {
             remember_layout: default_remember_layout(),
             show_git_change_count: default_show_git_change_count(),
             preview_window_mode: PreviewWindowMode::default(),
+            editor_tab_display_mode: EditorTabDisplayMode::default(),
             workspace_state_scope: WorkspaceStateScope::default(),
             default_new_session_location: NewSessionLocation::CurrentCheckout,
             favorite_project_directories: Vec::new(),
@@ -7063,6 +7098,52 @@ mod tests {
         assert_eq!(
             decoded.workbench.preview_window_mode,
             PreviewWindowMode::Inline
+        );
+    }
+
+    #[test]
+    fn editor_tab_display_mode_defaults_to_single_row_and_round_trips_multi_row() {
+        assert_eq!(
+            WorkbenchUiState::default().editor_tab_display_mode,
+            EditorTabDisplayMode::SingleRow
+        );
+        assert!(EditorTabDisplayMode::SingleRow.is_default());
+        assert!(!EditorTabDisplayMode::SingleRow.is_multi_row());
+        assert_eq!(
+            EditorTabDisplayMode::SingleRow.toggled(),
+            EditorTabDisplayMode::MultiRow
+        );
+        assert!(EditorTabDisplayMode::MultiRow.is_multi_row());
+        assert_eq!(
+            EditorTabDisplayMode::MultiRow.toggled(),
+            EditorTabDisplayMode::SingleRow
+        );
+
+        let mut state = DesktopUiStateV1::default();
+        state.workbench.editor_tab_display_mode = EditorTabDisplayMode::MultiRow;
+
+        let decoded = decode_and_migrate(&serde_json::to_vec(&state).unwrap()).unwrap();
+
+        assert_eq!(
+            decoded.workbench.editor_tab_display_mode,
+            EditorTabDisplayMode::MultiRow
+        );
+    }
+
+    #[test]
+    fn legacy_state_without_editor_tab_display_mode_defaults_to_single_row() {
+        let mut value = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
+        value
+            .get_mut("workbench")
+            .and_then(serde_json::Value::as_object_mut)
+            .unwrap()
+            .remove("editorTabDisplayMode");
+
+        let decoded = decode_and_migrate(&serde_json::to_vec(&value).unwrap()).unwrap();
+
+        assert_eq!(
+            decoded.workbench.editor_tab_display_mode,
+            EditorTabDisplayMode::SingleRow
         );
     }
 

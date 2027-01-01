@@ -3307,6 +3307,7 @@ impl VibexWorkbench {
         let editor_autosave_delay_ms = self.ui_state.preview.editor_autosave_delay_ms;
         let workspace_id = self.ui_state.workbench.selected_workspace_id.clone();
         let browser_preferences = self.ui_state.browser.clone();
+        let editor_tab_display_mode = self.ui_state.workbench.editor_tab_display_mode;
         let repo_hub_git_card = self.ui_state.workbench.repo_hub_git_branch_card;
         let repo_hub_default_tab =
             repo_hub_tab_from_default(self.ui_state.workbench.repo_hub_default_tab);
@@ -3337,6 +3338,7 @@ impl VibexWorkbench {
                 cx,
             );
             workbench.set_browser_preferences(browser_preferences, cx);
+            workbench.set_editor_tab_display_mode(editor_tab_display_mode, cx);
             workbench.right_rail_mode = right_rail_mode;
             workbench.set_repo_hub_enabled(repo_hub_git_card, cx);
         });
