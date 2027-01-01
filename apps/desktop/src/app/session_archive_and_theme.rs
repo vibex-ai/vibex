@@ -3922,30 +3922,17 @@ impl VibexWorkbench {
                         continue;
                     }
                     let button = match activity {
-                        RightRailActivity::Editor => crate::animated_icon::hover_icon_wrapper(
-                            "right-rail-icon:editor",
-                            cx.entity_id(),
-                            Button::new("activity-preview")
-                                .ghost()
-                                .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
-                                .p(px(0.0))
-                                .child(
-                                    crate::animated_icon::AnimatedIcon::for_hover_key(
-                                        crate::animated_icon::AnimatedIconKind::SidebarRight {
-                                            open: preview_open,
-                                        },
-                                        "right-rail-icon:editor",
-                                    )
-                                    .size(px(16.0)),
-                                )
+                        RightRailActivity::Editor => {
+                            right_rail_activity_button("activity-preview", activity.icon())
                                 .tooltip(if preview_open {
                                     locale::text("Collapse editor", "收起编辑器", "收起編輯器")
                                 } else {
                                     locale::text("Open editor", "打开编辑器", "開啟編輯器")
                                 })
                                 .selected(preview_open)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
-                        ),
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
+                                .into_any_element()
+                        }
                         RightRailActivity::Files => crate::animated_icon::hover_icon_wrapper(
                             "right-rail-icon:files",
                             cx.entity_id(),
@@ -11457,21 +11444,7 @@ impl VibexWorkbench {
         };
         // One glyph in both states: the rail beside it already shows whether the
         // sidebar is open, and the tooltip names the action.
-        let sidebar_toggle_icon: AnyElement = if cx.reduce_motion() {
-            Icon::default()
-                .path("icons/vibex/sidebar-left.svg")
-                .size(px(TITLE_BAR_CONTROL_ICON_SIZE))
-                .into_any_element()
-        } else {
-            crate::animated_icon::AnimatedIcon::for_hover_key(
-                crate::animated_icon::AnimatedIconKind::SidebarLeft {
-                    open: sidebar_selected,
-                },
-                "titlebar-icon:toggle-sidebar",
-            )
-            .size(px(TITLE_BAR_CONTROL_ICON_SIZE))
-            .into_any_element()
-        };
+        let sidebar_toggle_icon = Icon::default().path("icons/vibex/sidebar-left.svg");
         let is_linux = cfg!(target_os = "linux");
         let is_macos = cfg!(target_os = "macos");
         let is_web = cfg!(target_family = "wasm");
@@ -11649,18 +11622,11 @@ impl VibexWorkbench {
                                         div()
                                             .id("toggle-sidebar-hover-trigger")
                                             .on_hover(cx.listener(|this, hovered, _, cx| {
-                                                motion::set_hover(
-                                                    "titlebar-icon:toggle-sidebar",
-                                                    *hovered,
-                                                    cx.reduce_motion(),
-                                                    cx.entity_id(),
-                                                );
                                                 this.handle_sidebar_hover(
                                                     SidebarHoverSource::TitleToggle,
                                                     *hovered,
                                                     cx,
-                                                );
-                                                cx.notify();
+                                                )
                                             }))
                                             .child(
                                                 Button::new("toggle-sidebar")
@@ -11670,7 +11636,11 @@ impl VibexWorkbench {
                                                     .size(px(TITLE_BAR_CONTROL_SIZE))
                                                     .px_0()
                                                     .tooltip(sidebar_tooltip)
-                                                    .child(sidebar_toggle_icon)
+                                                    .child(
+                                                        sidebar_toggle_icon.size(px(
+                                                            TITLE_BAR_CONTROL_ICON_SIZE,
+                                                        )),
+                                                    )
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.toggle_sidebar(cx)
                                                     })),
@@ -12223,9 +12193,7 @@ impl VibexWorkbench {
                                 this.child(
                                     div()
                                         .relative()
-                                        .child(crate::animated_icon::hover_icon_wrapper(
-                                            "titlebar-icon:right-workbench",
-                                            cx.entity_id(),
+                                        .child(
                                             Button::new("title-toggle-right-workbench")
                                                 .small()
                                                 .with_variant(titlebar_right_button_variant)
@@ -12247,18 +12215,14 @@ impl VibexWorkbench {
                                                     )
                                                 })
                                                 .child(
-                                                    crate::animated_icon::AnimatedIcon::for_hover_key(
-                                                        crate::animated_icon::AnimatedIconKind::SidebarRight {
-                                                            open: unified_panel_open,
-                                                        },
-                                                        "titlebar-icon:right-workbench",
-                                                    )
-                                                    .size(px(17.0)),
+                                                    Icon::default()
+                                                        .path("icons/vibex/sidebar-right.svg")
+                                                        .size(px(17.0)),
                                                 )
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_unified_right_panel(cx)
                                                 })),
-                                        ))
+                                        )
                                         .when(unified_panel_has_signal && !unified_panel_open, |el| {
                                             el.child(
                                                 div()

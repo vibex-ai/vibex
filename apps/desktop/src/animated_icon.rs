@@ -45,7 +45,7 @@ pub enum AnimatedIconKind {
     Extensions,
     /// `speedometer.svg`: gauge arc with teardrop needle sweeping toward peak.
     Speedometer,
-    /// `git-branch.svg`: branch arc forking out from trunk with commit dot pop.
+    /// `git-branch.svg`: branch arc flexing smoothly with an upper commit bloom.
     GitBranch,
     /// `workflow.svg`: two-stage node cascade with conduit signal flow.
     Workflow,
@@ -72,12 +72,8 @@ pub enum AnimatedIconKind {
     Archive,
     /// `clock.svg`: full 360° minute sweep and 60° hour advance.
     Clock,
-    /// `square-terminal.svg`: `>` prompt punch, double-blinking `_`, and mini output line.
+    /// `square-terminal.svg`: `>` prompt and `_` cursor gliding calmly right.
     SquareTerminal,
-    /// `sidebar-left.svg`: inner sidebar divider gliding toward its toggled position.
-    SidebarLeft { open: bool },
-    /// `sidebar-right.svg`: inner right-panel divider gliding toward its toggled position.
-    SidebarRight { open: bool },
     /// `arrow-left.svg`: arrow gliding left with subtle shaft stretch.
     ArrowLeft,
     /// `arrow-right.svg`: arrow gliding right with subtle shaft stretch.
@@ -271,29 +267,6 @@ impl Vb {
     fn fill(&self, fill_rule: FillRule) -> PathBuilder {
         PathBuilder::fill().with_style(PathStyle::Fill(FillOptions { fill_rule }))
     }
-}
-
-#[inline]
-fn lerp_pt(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
-    [motion::lerp(a[0], b[0], t), motion::lerp(a[1], b[1], t)]
-}
-
-/// De Casteljau prefix subdivision of a cubic Bézier over `[0.0, u]`.
-#[inline]
-fn split_cubic_prefix(
-    p0: [f32; 2],
-    c1: [f32; 2],
-    c2: [f32; 2],
-    p3: [f32; 2],
-    u: f32,
-) -> ([f32; 2], [f32; 2], [f32; 2]) {
-    let q0 = lerp_pt(p0, c1, u);
-    let q1 = lerp_pt(c1, c2, u);
-    let q2 = lerp_pt(c2, p3, u);
-    let r0 = lerp_pt(q0, q1, u);
-    let r1 = lerp_pt(q1, q2, u);
-    let end = lerp_pt(r0, r1, u);
-    (q0, r0, end)
 }
 
 #[inline]
@@ -505,12 +478,6 @@ fn paint_vector_icon(
         AnimatedIconKind::Archive => paint_archive(t, bounds, color, window),
         AnimatedIconKind::Clock => paint_clock(t, bounds, color, window),
         AnimatedIconKind::SquareTerminal => paint_square_terminal(t, bounds, color, window),
-        AnimatedIconKind::SidebarLeft { open } => {
-            paint_sidebar_left(t, open, bounds, color, window)
-        }
-        AnimatedIconKind::SidebarRight { open } => {
-            paint_sidebar_right(t, open, bounds, color, window)
-        }
         AnimatedIconKind::ArrowLeft => paint_arrow_horizontal(t, -1.0, bounds, color, window),
         AnimatedIconKind::ArrowRight => paint_arrow_horizontal(t, 1.0, bounds, color, window),
         AnimatedIconKind::Bot => paint_bot(t, bounds, color, window),
@@ -753,60 +720,33 @@ fn paint_git_branch(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Wi
     // Stem x=6 from y=3..15, bottom commit (6, 18, r=3), upper commit (18, 6, r=3),
     // quarter-circle branch arc (6, 15) -> (15, 6).
     //
-    // Redesign: on hover the branch arm visibly retracts toward the trunk and
-    // shoots fresh out along the curve (De Casteljau trim-path), popping the
-    // upper commit node open with a solid commit dot blooming inside it.
-    let p0 = [6.0_f32, 15.0];
-    let c1 = [6.0_f32, 15.0 - 9.0 * CIRCLE_KAPPA];
-    let c2 = [15.0 - 9.0 * CIRCLE_KAPPA, 6.0];
-    let p3 = [15.0_f32, 6.0];
+    // A quiet nudge: the branch bows slightly as the upper commit node shifts.
+    let smooth = motion::EASE_IN_OUT.eval(t);
 
-    let (arc_u, node_pos, node_r, core_r) = if t <= 0.001 {
-        (1.0, [18.0, 6.0], 3.0, 0.0)
-    } else if t < 0.30 {
-        let s = motion::EASE_IN_OUT.eval(t / 0.30);
-        let u = motion::lerp(1.0, 0.10, s);
-        let (_, _, tip) = split_cubic_prefix(p0, c1, c2, p3, u);
-        let pos = lerp_pt([18.0, 6.0], [tip[0] + 2.4, tip[1] - 0.8], s);
-        let r = motion::lerp(3.0, 1.45, s);
-        (u, pos, r, 0.0)
-    } else {
-        let s = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
-        let u = motion::lerp(0.10, 1.0, motion::EASE_OUT_EXPO.eval(s));
-        let (_, _, tip) = split_cubic_prefix(p0, c1, c2, p3, u);
-        let shoot = motion::ease_out_back(s);
-        let pos = if s < 0.65 {
-            lerp_pt([tip[0] + 2.4, tip[1] - 0.8], [18.0, 6.0], s / 0.65)
-        } else {
-            let settle = (s - 0.65) / 0.35;
-            [18.0, 6.0 - (settle * PI).sin() * 0.65]
-        };
-        let r = motion::lerp(1.45, 3.0, shoot).clamp(1.2, 3.75);
-        let core_s = ((s - 0.42) / 0.58).clamp(0.0, 1.0);
-        let core = 1.45 * motion::ease_out_back(core_s).max(0.0);
-        (u, pos, r, core)
-    };
+    let top_cx = 18.0 + 0.45 * smooth;
+    let top_cy = 6.0 - 0.55 * smooth;
+    let top_r = 3.0 + 0.16 * smooth;
+    let attach_x = top_cx - top_r;
+    let attach_y = top_cy;
 
-    // Main trunk + echoing bottom commit node pulse.
-    let trunk_pulse = (t * PI).sin();
-    let bot_r = 3.0 + 0.55 * trunk_pulse;
+    let dx = attach_x - 6.0;
+    let dy = 15.0 - attach_y;
+    let arch_lift = 0.7 * smooth;
+
     let mut pb = vb.stroke(2.0);
-    pb.move_to(vb.pt(6.0, 3.0 - 0.55 * trunk_pulse));
+    pb.move_to(vb.pt(6.0, 3.0));
     pb.line_to(vb.pt(6.0, 15.0));
 
-    let (sub_c1, sub_c2, sub_end) = split_cubic_prefix(p0, c1, c2, p3, arc_u);
-    pb.move_to(vb.p(p0));
-    pb.cubic_bezier_to(vb.p(sub_end), vb.p(sub_c1), vb.p(sub_c2));
+    pb.move_to(vb.pt(6.0, 15.0));
+    pb.cubic_bezier_to(
+        vb.pt(attach_x, attach_y),
+        vb.pt(6.0, 15.0 - dy * CIRCLE_KAPPA - arch_lift * 0.65),
+        vb.pt(attach_x - dx * CIRCLE_KAPPA - arch_lift * 0.45, attach_y),
+    );
 
-    add_circle_contour(&mut pb, vb, node_pos[0], node_pos[1], node_r);
-    add_circle_contour(&mut pb, vb, 6.0, 18.0, bot_r);
+    add_circle_contour(&mut pb, vb, top_cx, top_cy, top_r);
+    add_circle_contour(&mut pb, vb, 6.0, 18.0, 3.0);
     paint_builder(pb, color, window);
-
-    if core_r > 0.15 {
-        let mut dot = vb.fill(FillRule::NonZero);
-        add_circle_contour(&mut dot, vb, node_pos[0], node_pos[1], core_r);
-        paint_builder(dot, color, window);
-    }
 }
 
 fn paint_workflow(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
@@ -1289,101 +1229,25 @@ fn paint_square_terminal(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &m
         return;
     };
     let smooth = motion::EASE_IN_OUT.eval(t);
-    let wave = (t * PI).sin();
 
-    // Redesign for strong readability at 14px:
-    // Outer frame breathes subtly, `>` chevron punches forward and scales up,
-    // `_` cursor slides and blinks twice crisply, and a mini output line types
-    // across the lower pane on hover.
-    let frame_side = 18.0 * (1.0 + 0.05 * wave);
-    let mut frame = vb.stroke(2.0);
-    add_rotated_rounded_rect(
-        &mut frame,
-        vb,
-        [12.0, 12.0],
-        [frame_side, frame_side],
-        2.0,
-        0.0,
-    );
-
-    let prompt_dx = 2.0 * wave + 0.85 * smooth;
-    let prompt_sc = 1.0 + 0.22 * wave;
-    let prompt_c = [8.0 + prompt_dx, 9.0];
-    frame.move_to(vb.p(scale_around([7.0 + prompt_dx, 11.0], prompt_c, prompt_sc)));
-    frame.line_to(vb.p(scale_around([9.0 + prompt_dx, 9.0], prompt_c, prompt_sc)));
-    frame.line_to(vb.p(scale_around([7.0 + prompt_dx, 7.0], prompt_c, prompt_sc)));
-    paint_builder(frame, color, window);
-
-    // Double-blinking cursor bar sliding rightward.
-    let cursor_shift = 1.4 * smooth;
-    let blink_alpha = if t > 0.03 && t < 0.96 {
-        let phase = (t * TAU * 1.5).cos();
-        if phase < -0.15 { 0.12 } else { 1.0 }
-    } else {
-        1.0
-    };
-    let mut cursor = vb.stroke(2.0);
-    cursor.move_to(vb.pt(11.0 + cursor_shift, 13.0));
-    cursor.line_to(vb.pt(15.0 + cursor_shift, 13.0));
-    paint_builder(cursor, color.opacity(blink_alpha), window);
-
-    // Mini typed command output line appearing inside the lower screen on hover.
-    if t > 0.20 {
-        let typed = motion::EASE_OUT_EXPO.eval(((t - 0.20) / 0.80).clamp(0.0, 1.0));
-        let mut out = vb.stroke(1.8);
-        out.move_to(vb.pt(7.0, 16.5));
-        out.line_to(vb.pt(7.0 + 6.8 * typed, 16.5));
-        paint_builder(out, color.opacity(typed * 0.9), window);
-    }
-}
-
-fn paint_sidebar_left(
-    t: f32,
-    open: bool,
-    bounds: Bounds<Pixels>,
-    color: Hsla,
-    window: &mut Window,
-) {
-    let Some(vb) = Vb::new(bounds, 24.0) else {
-        return;
-    };
-    let spring = motion::ease_out_back(t);
-    // Exact geometry from `icons/vibex/sidebar-left.svg`:
-    // rect(x=2, y=3, w=20, h=18, rx=2), divider x=9 from y=3..21.
-    let divider_x = if open {
-        motion::lerp(9.0, 6.2, spring)
-    } else {
-        motion::lerp(9.0, 12.2, spring)
-    };
+    // Exact paths from `square-terminal.svg`:
+    // rect(x=3, y=3, w=18, h=18, rx=2), prompt `m7 11 2-2-2-2`, cursor `M11 13 h4`.
+    //
+    // Calm, non-flashing motion: outer frame stays rock-steady while the `>`
+    // chevron and `_` cursor glide cleanly forward across the prompt line at
+    // steady full ink opacity.
     let mut pb = vb.stroke(2.0);
-    add_rotated_rounded_rect(&mut pb, vb, [12.0, 12.0], [20.0, 18.0], 2.0, 0.0);
-    pb.move_to(vb.pt(divider_x, 3.0));
-    pb.line_to(vb.pt(divider_x, 21.0));
-    paint_builder(pb, color, window);
-}
+    add_rotated_rounded_rect(&mut pb, vb, [12.0, 12.0], [18.0, 18.0], 2.0, 0.0);
 
-fn paint_sidebar_right(
-    t: f32,
-    open: bool,
-    bounds: Bounds<Pixels>,
-    color: Hsla,
-    window: &mut Window,
-) {
-    let Some(vb) = Vb::new(bounds, 24.0) else {
-        return;
-    };
-    let spring = motion::ease_out_back(t);
-    // Exact geometry from `icons/vibex/sidebar-right.svg`:
-    // rect(x=2, y=3, w=20, h=18, rx=2), divider x=15 from y=3..21.
-    let divider_x = if open {
-        motion::lerp(15.0, 17.8, spring)
-    } else {
-        motion::lerp(15.0, 11.8, spring)
-    };
-    let mut pb = vb.stroke(2.0);
-    add_rotated_rounded_rect(&mut pb, vb, [12.0, 12.0], [20.0, 18.0], 2.0, 0.0);
-    pb.move_to(vb.pt(divider_x, 3.0));
-    pb.line_to(vb.pt(divider_x, 21.0));
+    let prompt_dx = 0.85 * smooth;
+    pb.move_to(vb.pt(7.0 + prompt_dx, 11.0));
+    pb.line_to(vb.pt(9.0 + prompt_dx, 9.0));
+    pb.line_to(vb.pt(7.0 + prompt_dx, 7.0));
+
+    let cursor_x0 = 11.0 + 0.45 * smooth;
+    let cursor_x1 = 15.0 + 0.85 * smooth;
+    pb.move_to(vb.pt(cursor_x0, 13.0));
+    pb.line_to(vb.pt(cursor_x1, 13.0));
     paint_builder(pb, color, window);
 }
 
@@ -1634,7 +1498,7 @@ fn paint_crosshair(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Win
 mod tests {
     use super::*;
 
-    const ALL_VECTOR_KINDS: [AnimatedIconKind; 29] = [
+    const ALL_VECTOR_KINDS: [AnimatedIconKind; 27] = [
         AnimatedIconKind::Plus,
         AnimatedIconKind::MessageSquare,
         AnimatedIconKind::BotCircleFill,
@@ -1652,8 +1516,6 @@ mod tests {
         AnimatedIconKind::Archive,
         AnimatedIconKind::Clock,
         AnimatedIconKind::SquareTerminal,
-        AnimatedIconKind::SidebarLeft { open: true },
-        AnimatedIconKind::SidebarRight { open: false },
         AnimatedIconKind::ArrowLeft,
         AnimatedIconKind::ArrowRight,
         AnimatedIconKind::Bot,
@@ -1678,20 +1540,6 @@ mod tests {
         assert!((top_left[1] - 7.7535).abs() < 0.01, "y={}", top_left[1]);
         assert!((bot_left[0] - 11.4635).abs() < 0.01, "x={}", bot_left[0]);
         assert!((bot_left[1] - 10.7192).abs() < 0.01, "y={}", bot_left[1]);
-    }
-
-    #[test]
-    fn cubic_prefix_subdivision_matches_endpoints() {
-        let p0 = [6.0_f32, 15.0];
-        let c1 = [6.0_f32, 10.0];
-        let c2 = [10.0_f32, 6.0];
-        let p3 = [15.0_f32, 6.0];
-        let (_, _, start) = split_cubic_prefix(p0, c1, c2, p3, 0.0);
-        let (sc1, sc2, end) = split_cubic_prefix(p0, c1, c2, p3, 1.0);
-        assert_eq!(start, p0);
-        assert_eq!(sc1, c1);
-        assert_eq!(sc2, c2);
-        assert_eq!(end, p3);
     }
 
     #[test]

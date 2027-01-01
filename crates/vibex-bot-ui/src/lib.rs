@@ -3,6 +3,7 @@
 //! Embedded directly inside `apps/desktop` via `nsh_platform_gpui::AppView`
 //! using a typed bidirectional [`BotSpaceBridge`].
 
+pub mod animated_icon;
 pub mod avatar;
 pub mod bridge;
 pub mod carousel;

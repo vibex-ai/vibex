@@ -15,6 +15,7 @@ pub mod files;
 pub mod forge;
 mod generated_tokens;
 pub mod git;
+pub mod icon_hover;
 pub mod inline_token;
 pub use vibex_core::file_uri::{
     decode_file_uri_or_path, decode_file_uri_or_str, is_file_uri, local_path_from_file_uri,

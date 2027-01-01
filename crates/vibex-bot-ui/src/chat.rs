@@ -7426,7 +7426,7 @@ fn render_chat_popout_corner_trigger<F: Fn() + Clone + 'static>(
                 .tooltip(
                     tooltip()
                         .placement(Placement::Bottom)
-                        .delay(220.0)
+                        .delay(600.0)
                         .offset(Points(6.0))
                         .px(px(8.0))
                         .py(px(5.0))
@@ -14032,8 +14032,9 @@ pub fn render_direct_chat_stage(
                     )
                     .into_element()
             } else {
-                icon_btn(
-                    icons::mic(),
+                crate::animated_icon::animated_icon_btn(
+                    format!("bot-composer:{}:top:mic", direct_scope_key_memo.get()),
+                    crate::animated_icon::BotAnimatedIconKind::Mic,
                     28.0,
                     14.5,
                     theme.fg_secondary,
@@ -14056,8 +14057,12 @@ pub fn render_direct_chat_stage(
                 .items_center()
                 .gap(px(2.0));
             if allow_attachments {
-                media_actions = media_actions.child(icon_btn(
-                    icons::paperclip(),
+                media_actions = media_actions.child(crate::animated_icon::animated_icon_btn(
+                    format!(
+                        "bot-composer:{}:top:attachment",
+                        direct_scope_key_memo.get()
+                    ),
+                    crate::animated_icon::BotAnimatedIconKind::Paperclip,
                     28.0,
                     14.5,
                     theme.fg_secondary,
@@ -14118,6 +14123,7 @@ pub fn render_direct_chat_stage(
             row.child(media_actions)
                 .child(rt_chip)
                 .child(render_composer_action_buttons(
+                    format!("bot-composer:{}:top", direct_scope_key_memo.get()),
                     theme,
                     is_generating,
                     has_draft || recording_here_top,
@@ -14204,6 +14210,7 @@ pub fn render_direct_chat_stage(
             right_cluster = right_cluster
                 .child(rt_chip)
                 .child(render_composer_action_buttons(
+                    format!("bot-composer:{}:bottom", direct_scope_key_memo.get()),
                     theme,
                     is_generating,
                     has_draft || is_rec_here,
@@ -14278,8 +14285,9 @@ pub fn render_direct_chat_stage(
                     )
                     .into_element()
             } else {
-                icon_btn(
-                    icons::mic(),
+                crate::animated_icon::animated_icon_btn(
+                    format!("bot-composer:{}:slim:mic", direct_scope_key_memo.get()),
+                    crate::animated_icon::BotAnimatedIconKind::Mic,
                     30.0,
                     15.0,
                     theme.fg_secondary,
@@ -14330,8 +14338,12 @@ pub fn render_direct_chat_stage(
                 ));
             }
             if allow_attachments {
-                left_cluster = left_cluster.child(icon_btn(
-                    icons::paperclip(),
+                left_cluster = left_cluster.child(crate::animated_icon::animated_icon_btn(
+                    format!(
+                        "bot-composer:{}:slim:attachment",
+                        direct_scope_key_memo.get()
+                    ),
+                    crate::animated_icon::BotAnimatedIconKind::Paperclip,
                     30.0,
                     15.0,
                     theme.fg_secondary,
@@ -17046,8 +17058,9 @@ pub fn render_room_chat_stage(
                 .h(px(32.0))
                 .flex_row()
                 .items_center()
-                .child(icon_btn(
-                    icons::paperclip(),
+                .child(crate::animated_icon::animated_icon_btn(
+                    format!("bot-composer:{}:room-top:attachment", scope_key),
+                    crate::animated_icon::BotAnimatedIconKind::Paperclip,
                     28.0,
                     14.5,
                     theme.fg_secondary,
@@ -17063,6 +17076,7 @@ pub fn render_room_chat_stage(
         })
     };
 
+    let top_action_scope_key = room_scope_key.clone();
     let top_trailing_slot = dynamic(move || {
         if !is_slim_memo.get() {
             return view().into_element();
@@ -17079,6 +17093,7 @@ pub fn render_room_chat_stage(
             .items_center()
             .gap(px(4.0))
             .child(render_composer_action_buttons(
+                format!("bot-composer:{}:room-top", top_action_scope_key),
                 theme,
                 is_generating,
                 has_draft,
@@ -17116,8 +17131,9 @@ pub fn render_room_chat_stage(
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .child(icon_btn(
-                    icons::paperclip(),
+                .child(crate::animated_icon::animated_icon_btn(
+                    format!("bot-composer:{}:room-bottom:attachment", scope_key),
+                    crate::animated_icon::BotAnimatedIconKind::Paperclip,
                     30.0,
                     15.0,
                     theme.fg_secondary,
@@ -17130,6 +17146,7 @@ pub fn render_room_chat_stage(
                     },
                 ))
                 .child(render_composer_action_buttons(
+                    format!("bot-composer:{}:room-bottom", scope_key),
                     theme,
                     is_generating,
                     has_draft,
@@ -20600,6 +20617,7 @@ pub fn render_peer_bot_chat_stage(
             let can_send = peer_online && !sending && draft_sig.with(|t| !t.trim().is_empty());
             let dispatch = dispatch_btn.clone();
             render_composer_action_buttons(
+                format!("bot-composer:{seed_key}:peer"),
                 theme,
                 false,
                 can_send,

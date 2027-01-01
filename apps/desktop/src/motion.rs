@@ -49,6 +49,7 @@ use gpui::{
     SharedString, Style, StyleRefinement, Styled, Window, div, fill, point, px, size,
 };
 use gpui_component::StyledExt as _;
+use vibex_ui::icon_hover::{IconHover, MORPH_DURATION};
 
 pub use gpui::AnimationExt;
 
@@ -246,10 +247,6 @@ pub const SEGMENT_SLIDE: MotionSpec = MotionSpec::new(200, EASE_OUT);
 /// CSS `transition-colors` default: 150ms over [`EASE_TAILWIND`] — the temporal
 /// blend every interactive hover wash rides.
 pub const HOVER_FADE: MotionSpec = MotionSpec::new(150, EASE_TAILWIND);
-/// Hover morph duration for interactive vector icons: 300ms wall-clock ramp,
-/// giving path interpolation and articulated strokes room to read smoothly
-/// while remaining crisp and reversing continuously on mid-flight pointer leave.
-pub const ICON_HOVER_DURATION: Duration = Duration::from_millis(300);
 
 // ---------------------------------------------------------------------------
 // Element helpers (entrances)
@@ -357,19 +354,21 @@ const HOVER_LEASE: Duration = Duration::from_millis(400);
 /// One element's hover fade: progress runs `origin → target` over
 /// [`HOVER_FADE`], re-anchored at `origin` whenever the pointer flips
 /// direction mid-flight so the blend is continuous.
+///
+/// The icon morph runs independently of the ink fade, with its own cooldown.
 #[derive(Debug, Clone, Copy)]
 struct FadeEntry {
     origin: f32,
-    icon_origin: f32,
     target: f32,
     started: Instant,
+    icon: IconHover,
     /// Wall clock at the last read (liveness stamp — see [`HoverFades`]).
     seen: Instant,
     /// The view whose render reads this fade. A flip notifies it, and it is the
     /// view that gets the follow-up frame while the fade is mid-flight.
     owner: EntityId,
     /// True once [`HoverFades::icon_value_at`] reads this entry, keeping
-    /// follow-up frames running through [`ICON_HOVER_DURATION`].
+    /// follow-up frames running through the icon transition.
     uses_icon_morph: bool,
 }
 
@@ -383,21 +382,17 @@ impl FadeEntry {
         lerp(self.origin, self.target, HOVER_FADE.curve.eval(raw))
     }
 
-    fn icon_value(&self, now: Instant, duration: Duration) -> f32 {
-        let elapsed = now.saturating_duration_since(self.started);
-        if duration.is_zero() || elapsed >= duration {
-            return self.target;
-        }
-        let raw = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
-        lerp(self.icon_origin, self.target, raw)
+    fn settled(&self, now: Instant, fade_duration: Duration) -> bool {
+        let fade_settled = self.origin == self.target
+            || now.saturating_duration_since(self.started) >= fade_duration;
+        fade_settled && (!self.uses_icon_morph || !self.icon.is_animating(now))
     }
 
-    fn settled(&self, now: Instant, fade_duration: Duration, icon_duration: Duration) -> bool {
-        let elapsed = now.saturating_duration_since(self.started);
-        let fade_settled = self.origin == self.target || elapsed >= fade_duration;
-        let icon_settled =
-            !self.uses_icon_morph || self.icon_origin == self.target || elapsed >= icon_duration;
-        fade_settled && icon_settled
+    fn prune(&self, now: Instant, settled: bool) -> bool {
+        let cooling_down = self.uses_icon_morph && self.icon.is_cooling_down(now);
+        !cooling_down
+            && ((settled && self.target == 0.0)
+                || now.saturating_duration_since(self.seen) > HOVER_LEASE)
     }
 }
 
@@ -423,12 +418,8 @@ impl HoverFades {
         HOVER_FADE.total().mul_f32(speed_scale())
     }
 
-    fn icon_duration() -> Duration {
-        ICON_HOVER_DURATION.mul_f32(speed_scale())
-    }
-
     /// Pointer entered (`hovered`) or left the element behind `key`. Reduced
-    /// motion snaps straight to the endpoint.
+    /// motion snaps ink to the endpoint and leaves the glyph at rest.
     pub fn set_at(
         &mut self,
         key: &str,
@@ -439,25 +430,23 @@ impl HoverFades {
     ) {
         let target = if hovered { 1.0 } else { 0.0 };
         let duration = Self::duration();
-        let icon_duration = Self::icon_duration();
         let existing = self.entries.get(key).copied();
-        let current = existing.map(|e| e.value(now, duration)).unwrap_or(0.0);
-        let icon_current = existing
-            .map(|e| e.icon_value(now, icon_duration))
-            .unwrap_or(0.0);
-        let uses_icon_morph = existing.is_some_and(|e| e.uses_icon_morph);
         if target == 0.0 && existing.is_none() {
             return; // never-hovered element reporting a leave — nothing to do
         }
+        let current = existing.map(|e| e.value(now, duration)).unwrap_or(0.0);
+        let uses_icon_morph = existing.is_some_and(|e| e.uses_icon_morph);
+        let mut icon = existing.map_or_else(IconHover::default, |entry| entry.icon);
+        icon.set_hover(hovered, reduced, now, MORPH_DURATION.mul_f32(speed_scale()));
         let origin = if reduced { target } else { current };
-        let icon_origin = if reduced { target } else { icon_current };
+
         self.entries.insert(
             key.to_string(),
             FadeEntry {
                 origin,
-                icon_origin,
                 target,
                 started: now,
+                icon,
                 seen: now,
                 owner,
                 uses_icon_morph,
@@ -476,7 +465,7 @@ impl HoverFades {
         }
     }
 
-    /// Linear hover progress (0..1) over [`ICON_HOVER_DURATION`] for `key` at
+    /// Linear hover progress (0..1) over [`MORPH_DURATION`] for `key` at
     /// `now`; stamps liveness and extends frame scheduling to the icon morph
     /// span.
     pub fn icon_value_at(&mut self, key: &str, now: Instant) -> f32 {
@@ -484,7 +473,7 @@ impl HoverFades {
             Some(entry) => {
                 entry.seen = now;
                 entry.uses_icon_morph = true;
-                entry.icon_value(now, Self::icon_duration())
+                entry.icon.progress(now)
             }
             None => 0.0,
         }
@@ -496,18 +485,16 @@ impl HoverFades {
     /// to `schedule` so it can request its next frame.
     pub fn tick_at(&mut self, now: Instant, mut schedule: impl FnMut(EntityId)) {
         let duration = Self::duration();
-        let icon_duration = Self::icon_duration();
         let mut active: Vec<EntityId> = Vec::new();
         self.entries.retain(|_, entry| {
-            if now.saturating_duration_since(entry.seen) > HOVER_LEASE {
+            let settled = entry.settled(now, duration);
+            if entry.prune(now, settled) {
                 return false;
             }
-            let settled = entry.settled(now, duration, icon_duration);
             if !settled && !active.contains(&entry.owner) {
                 active.push(entry.owner);
             }
-            // Settled at rest — steady state, indistinguishable from absent.
-            !(settled && entry.target == 0.0)
+            true
         });
         for owner in active {
             schedule(owner);
@@ -524,20 +511,19 @@ impl HoverFades {
         mut schedule: impl FnMut(EntityId),
     ) {
         let duration = Self::duration();
-        let icon_duration = Self::icon_duration();
         let mut active = false;
         self.entries.retain(|_, entry| {
             if entry.owner != owner {
                 return true;
             }
-            if now.saturating_duration_since(entry.seen) > HOVER_LEASE {
+            let settled = entry.settled(now, duration);
+            if entry.prune(now, settled) {
                 return false;
             }
-            let settled = entry.settled(now, duration, icon_duration);
             if !settled {
                 active = true;
             }
-            !(settled && entry.target == 0.0)
+            true
         });
         if active {
             schedule(owner);
@@ -593,7 +579,7 @@ pub fn hover_t(key: &str) -> f32 {
     HOVER_FADES.with(|fades| fades.borrow_mut().value_at(key, Instant::now()))
 }
 
-/// Linear hover morph progress (0..1) over [`ICON_HOVER_DURATION`] for `key`.
+/// Linear hover morph progress (0..1) over [`MORPH_DURATION`] for `key`.
 pub fn icon_hover_t(key: &str) -> f32 {
     HOVER_FADES.with(|fades| fades.borrow_mut().icon_value_at(key, Instant::now()))
 }
@@ -2758,7 +2744,7 @@ mod tests {
         let t0 = Instant::now();
         fades.set_at("row", true, true, owner(), t0);
         assert_eq!(fades.value_at("row", t0), 1.0, "enter snaps to 1");
-        assert_eq!(fades.icon_value_at("row", t0), 1.0, "icon enter snaps to 1");
+        assert_eq!(fades.icon_value_at("row", t0), 0.0, "icon stays at rest");
         let mut scheduled = Vec::new();
         fades.tick_at(t0, |id| scheduled.push(id));
         assert!(
@@ -2795,6 +2781,17 @@ mod tests {
         );
         let settled = fades.icon_value_at("gear", ms(490));
         assert_eq!(settled, 0.0);
+
+        // Re-entering inside the cooldown window suppresses twitching while
+        // still letting the button's color wash respond immediately.
+        fades.set_at("gear", true, false, owner(), ms(520));
+        assert_eq!(fades.icon_value_at("gear", ms(600)), 0.0);
+        assert!(fades.value_at("gear", ms(600)) > 0.0);
+
+        // Once cooldown expires, leaving and hovering again triggers smoothly.
+        fades.set_at("gear", false, false, owner(), ms(700));
+        fades.set_at("gear", true, false, owner(), ms(720));
+        assert!(fades.icon_value_at("gear", ms(870)) > 0.4);
     }
 
     /// An inactive window only stops animating when the setting asks for it.

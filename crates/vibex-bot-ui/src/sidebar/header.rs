@@ -250,7 +250,7 @@ fn render_category_pill_bar(
                                 .tooltip(
                                     tooltip()
                                         .placement(Placement::Bottom)
-                                        .delay(220.0)
+                                        .delay(600.0)
                                         .offset(Points(6.0))
                                         .px(px(8.0))
                                         .py(px(5.0))
@@ -301,7 +301,7 @@ fn render_category_pill_bar(
                                 .tooltip(
                                     tooltip()
                                         .placement(Placement::Bottom)
-                                        .delay(220.0)
+                                        .delay(600.0)
                                         .offset(Points(6.0))
                                         .px(px(8.0))
                                         .py(px(5.0))
@@ -366,6 +366,9 @@ pub(crate) fn render_sidebar_header(
     });
 
     // Filter button with active indicator dot
+    let filter_hover = crate::animated_icon::BotIconHover::new("bot-sidebar:filter");
+    let filter_enter_hover = filter_hover.clone();
+    let filter_leave_hover = filter_hover.clone();
     let filter_btn = view()
         .relative()
         .child(
@@ -377,6 +380,8 @@ pub(crate) fn render_sidebar_header(
                         .filter_menu_open
                         .set(!signals.filter_menu_open.get_untracked());
                 })
+                .on_mouse_enter(move |_ev: &MouseEvent| filter_enter_hover.enter())
+                .on_mouse_leave(move |_ev: &MouseEvent| filter_leave_hover.leave())
                 .size(px(26.0))
                 .flex_shrink_0()
                 .rounded(px(7.0))
@@ -399,17 +404,22 @@ pub(crate) fn render_sidebar_header(
                 .ease_out()
                 .hover(move |s| s.bg(theme_memo.get_untracked().sidebar_hover_surface()))
                 .active(|s| s.scale(0.93))
-                .child(svg(icons::filter()).size(px(13.0)).text_color(move || {
-                    let theme = theme_memo.get();
-                    let active = signals.filter_menu_open.get()
-                        || signals.has_active_filters()
-                        || header_memo.get().has_non_default_sort;
-                    if active {
-                        theme.primary
-                    } else {
-                        theme.fg_secondary
-                    }
-                })),
+                .child(crate::animated_icon::bot_animated_icon_reactive(
+                    crate::animated_icon::BotAnimatedIconKind::Funnel,
+                    filter_hover,
+                    13.0,
+                    move || {
+                        let theme = theme_memo.get();
+                        let active = signals.filter_menu_open.get()
+                            || signals.has_active_filters()
+                            || header_memo.get().has_non_default_sort;
+                        if active {
+                            theme.primary
+                        } else {
+                            theme.fg_secondary
+                        }
+                    },
+                )),
         )
         .child(when(
             move || signals.has_active_filters() || header_memo.get().has_non_default_sort,
@@ -426,6 +436,9 @@ pub(crate) fn render_sidebar_header(
         ));
 
     // Search toggle button
+    let search_hover = crate::animated_icon::BotIconHover::new("bot-sidebar:search");
+    let search_enter_hover = search_hover.clone();
+    let search_leave_hover = search_hover.clone();
     let search_btn = button()
         .on_press(move || {
             signals.close_menus();
@@ -437,6 +450,8 @@ pub(crate) fn render_sidebar_header(
                 signals.search_highlight_idx.set(0);
             }
         })
+        .on_mouse_enter(move |_ev: &MouseEvent| search_enter_hover.enter())
+        .on_mouse_leave(move |_ev: &MouseEvent| search_leave_hover.leave())
         .size(px(26.0))
         .flex_shrink_0()
         .rounded(px(7.0))
@@ -456,19 +471,27 @@ pub(crate) fn render_sidebar_header(
         .ease_out()
         .hover(move |s| s.bg(theme_memo.get_untracked().sidebar_hover_surface()))
         .active(|s| s.scale(0.93))
-        .child(svg(icons::search()).size(px(13.5)).text_color(move || {
-            let theme = theme_memo.get();
-            if search_visible_memo.get() {
-                theme.primary
-            } else {
-                theme.fg_secondary
-            }
-        }));
+        .child(crate::animated_icon::bot_animated_icon_reactive(
+            crate::animated_icon::BotAnimatedIconKind::Search,
+            search_hover,
+            13.5,
+            move || {
+                let theme = theme_memo.get();
+                if search_visible_memo.get() {
+                    theme.primary
+                } else {
+                    theme.fg_secondary
+                }
+            },
+        ));
 
     // Unified `+` Create dropdown button
     let create_btn = when(
         move || header_memo.get().can_create,
         move || {
+            let create_hover = crate::animated_icon::BotIconHover::new("bot-sidebar:create");
+            let create_enter_hover = create_hover.clone();
+            let create_leave_hover = create_hover.clone();
             button()
                 .on_press(move || {
                     signals.context_menu.set(None);
@@ -477,6 +500,8 @@ pub(crate) fn render_sidebar_header(
                         .create_menu_open
                         .set(!signals.create_menu_open.get_untracked());
                 })
+                .on_mouse_enter(move |_ev: &MouseEvent| create_enter_hover.enter())
+                .on_mouse_leave(move |_ev: &MouseEvent| create_leave_hover.leave())
                 .size(px(26.0))
                 .flex_shrink_0()
                 .rounded(px(7.0))
@@ -499,17 +524,22 @@ pub(crate) fn render_sidebar_header(
                 .ease_out()
                 .hover(move |s| s.bg(theme_memo.get_untracked().sidebar_hover_surface()))
                 .active(|s| s.scale(0.93))
-                .child(svg(icons::plus()).size(px(14.5)).text_color(move || {
-                    let theme = theme_memo.get();
-                    let active = signals.create_menu_open.get()
-                        || signals.new_group_open.get()
-                        || header_memo.get().is_create_route_active;
-                    if active {
-                        theme.primary
-                    } else {
-                        theme.fg_secondary
-                    }
-                }))
+                .child(crate::animated_icon::bot_animated_icon_reactive(
+                    crate::animated_icon::BotAnimatedIconKind::Plus,
+                    create_hover,
+                    14.5,
+                    move || {
+                        let theme = theme_memo.get();
+                        let active = signals.create_menu_open.get()
+                            || signals.new_group_open.get()
+                            || header_memo.get().is_create_route_active;
+                        if active {
+                            theme.primary
+                        } else {
+                            theme.fg_secondary
+                        }
+                    },
+                ))
         },
     );
 

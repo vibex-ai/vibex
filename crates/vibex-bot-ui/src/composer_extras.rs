@@ -537,6 +537,7 @@ pub fn apply_mention_insertion(
 /// Renders the trailing send / queue-send / red-stop action cluster inside the
 /// composer pill.
 pub fn render_composer_action_buttons(
+    key_prefix: String,
     theme: SpaceTheme,
     is_generating: bool,
     has_draft: bool,
@@ -550,6 +551,7 @@ pub fn render_composer_action_buttons(
 
     let stop_bg = with_alpha(theme.danger, if theme.dark { 0.20 } else { 0.14 });
     let stop_hover_bg = with_alpha(theme.danger, if theme.dark { 0.30 } else { 0.22 });
+    let send_key = format!("{key_prefix}:send");
 
     let mut row = view()
         .flex_shrink_0()
@@ -559,9 +561,14 @@ pub fn render_composer_action_buttons(
 
     if is_generating {
         if has_draft {
+            let send_hover = crate::animated_icon::BotIconHover::new(send_key.clone());
+            let send_enter_hover = send_hover.clone();
+            let send_leave_hover = send_hover.clone();
             row = row.child(
                 button()
                     .on_press(on_send)
+                    .on_mouse_enter(move |_ev: &MouseEvent| send_enter_hover.enter())
+                    .on_mouse_leave(move |_ev: &MouseEvent| send_leave_hover.leave())
                     .size(px(30.0))
                     .flex_shrink_0()
                     .rounded_full()
@@ -574,11 +581,12 @@ pub fn render_composer_action_buttons(
                     .ease_out()
                     .hover(move |s| s.bg(hover_fill).scale(1.04))
                     .active(move |s| s.bg(active_fill).scale(0.93))
-                    .child(
-                        svg(icons::arrow_up())
-                            .size(px(15.0))
-                            .text_color(theme.canvas_bg),
-                    ),
+                    .child(crate::animated_icon::bot_animated_icon(
+                        crate::animated_icon::BotAnimatedIconKind::ArrowUp,
+                        send_hover,
+                        15.0,
+                        theme.canvas_bg,
+                    )),
             );
         }
         row = row.child(
@@ -605,10 +613,15 @@ pub fn render_composer_action_buttons(
                 ),
         );
     } else {
+        let send_hover = crate::animated_icon::BotIconHover::new(send_key);
+        let send_enter_hover = send_hover.clone();
+        let send_leave_hover = send_hover.clone();
         row = row.child(
             button()
                 .disabled(!has_draft)
                 .on_press(on_send)
+                .on_mouse_enter(move |_ev: &MouseEvent| send_enter_hover.enter())
+                .on_mouse_leave(move |_ev: &MouseEvent| send_leave_hover.leave())
                 .size(px(30.0))
                 .flex_shrink_0()
                 .rounded_full()
@@ -633,15 +646,16 @@ pub fn render_composer_action_buttons(
                         s
                     }
                 })
-                .child(
-                    svg(icons::arrow_up())
-                        .size(px(15.0))
-                        .text_color(if has_draft {
-                            theme.canvas_bg
-                        } else {
-                            disabled_ink
-                        }),
-                ),
+                .child(crate::animated_icon::bot_animated_icon(
+                    crate::animated_icon::BotAnimatedIconKind::ArrowUp,
+                    send_hover,
+                    15.0,
+                    if has_draft {
+                        theme.canvas_bg
+                    } else {
+                        disabled_ink
+                    },
+                )),
         );
     }
 
