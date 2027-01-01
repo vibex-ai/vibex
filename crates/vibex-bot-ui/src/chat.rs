@@ -10,7 +10,7 @@ use std::{
 };
 
 use futures_util::StreamExt as _;
-use nsh_base::{button, input};
+use nsh_base::{button, input, tooltip};
 use nsh_core::{LineHeight, prelude::*};
 use vibex_bot::{
     BotRoomDraftAudience, BotRoomMember, build_smart_snooze_presets, preview_room_draft_audience,
@@ -7363,6 +7363,89 @@ fn render_direct_persisted_row(
     wrapper.child(content)
 }
 
+/// Hover-revealed top-right "Pop out session" icon button mounted in Bot chat
+/// stages (Direct Bot, Multi-Bot Group Room, and Peer Bot). Suppressed when
+/// `snapshot.popout_mode` is already true so floating mini-windows never offer
+/// nested pop-out triggers.
+fn render_chat_popout_corner_trigger<F: Fn() + Clone + 'static>(
+    top_px: f32,
+    snapshot: Signal<Arc<BotSpaceSnapshot>>,
+    theme_memo: Memo<SpaceTheme>,
+    on_popout: F,
+) -> impl IntoElement + use<F> {
+    let hovered = signal(false);
+    let popout_meta = computed(move || snapshot.with(|snap| (snap.popout_mode, snap.locale)));
+    view()
+        .absolute()
+        .top(px(top_px))
+        .right(px(16.0))
+        .w(px(56.0))
+        .h(px(44.0))
+        .z_index(4)
+        .flex_row()
+        .items_start()
+        .justify_end()
+        .pt(px(4.0))
+        .pointer_events(move || {
+            if popout_meta.get().0 {
+                PointerEvents::None
+            } else {
+                PointerEvents::Auto
+            }
+        })
+        .on_mouse_enter(move |_ev: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_ev: &MouseEvent| hovered.set(false))
+        .child(dynamic(move || {
+            let (popout_mode, locale) = popout_meta.get();
+            if popout_mode || !hovered.get() {
+                return view().pointer_events(PointerEvents::None).into_element();
+            }
+            let theme = theme_memo.get();
+            let tip_label = locale.tr("Pop out session", "弹出会话", "彈出會話");
+            let on_popout = on_popout.clone();
+            button()
+                .pointer_events(PointerEvents::Auto)
+                .on_press(move || {
+                    hovered.set(false);
+                    on_popout();
+                })
+                .size(px(28.0))
+                .rounded_full()
+                .bg(with_alpha(theme.surface_elevated, 0.94))
+                .border_1()
+                .border_color(theme.border_subtle)
+                .shadow_sm()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .transition_all()
+                .duration(130.0)
+                .hover(move |s| s.bg(theme.surface_hover))
+                .active(|s| s.scale(0.96))
+                .tooltip(
+                    tooltip()
+                        .placement(Placement::Bottom)
+                        .delay(220.0)
+                        .offset(Points(6.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(theme.surface_elevated)
+                        .border_1()
+                        .border_color(theme.border)
+                        .shadow_md()
+                        .child(text(tip_label).text_size(px(11.0)).text_color(theme.fg)),
+                )
+                .child(
+                    svg(icons::popout_window())
+                        .size(px(13.0))
+                        .text_color(theme.fg_secondary),
+                )
+                .into_element()
+        }))
+}
+
 /// Renders the Direct Bot IM conversation stage with a persistent `scroll()`
 /// container and composer `input()` that stay mounted across snapshot updates.
 #[allow(clippy::too_many_arguments)]
@@ -8706,6 +8789,28 @@ pub fn render_direct_chat_stage(
 
                 pill.into_element()
             }))
+    };
+
+    let popout_corner_trigger = {
+        let bridge_popout = bridge.clone();
+        let bid_popout = bot_id.clone();
+        render_chat_popout_corner_trigger(48.0, snapshot, theme_memo, move || {
+            let session_id = snapshot.with_untracked(|snap| {
+                snap.selected_session_by_bot
+                    .get(&bid_popout)
+                    .cloned()
+                    .or_else(|| {
+                        snap.statuses
+                            .iter()
+                            .find(|s| s.bot.id == bid_popout)
+                            .and_then(|s| s.bot.home_session_id.clone())
+                    })
+            });
+            bridge_popout.send(BotSpaceCommand::PopOutBotDirect {
+                bot_id: bid_popout.clone(),
+                session_id,
+            });
+        })
     };
 
     let top_right_controls = {
@@ -15545,6 +15650,7 @@ pub fn render_direct_chat_stage(
         .child(floating_capsule)
         .child(top_left_topic_bar)
         .child(top_right_controls)
+        .child(popout_corner_trigger)
         .child(composer)
         .child(predicted_tab_binding)
         .child(direct_needs_you_tray_overlay)
@@ -15900,6 +16006,16 @@ pub fn render_room_chat_stage(
                     fg_muted: theme.fg_muted,
                 })
             })
+        })
+    };
+
+    let room_popout_corner_trigger = {
+        let bridge_popout = bridge.clone();
+        let rid_popout = room_id.clone();
+        render_chat_popout_corner_trigger(14.0, snapshot, theme_memo, move || {
+            bridge_popout.send(BotSpaceCommand::PopOutBotRoom {
+                room_id: rid_popout.clone(),
+            });
         })
     };
 
@@ -17577,6 +17693,7 @@ pub fn render_room_chat_stage(
         )
         .child(dynamic(move || render_top_fade_glass(theme_memo.get())))
         .child(floating_capsule)
+        .child(room_popout_corner_trigger)
         .child(composer)
         .child(composer_overlay)
 }
@@ -19969,6 +20086,18 @@ pub fn render_peer_bot_chat_stage(
                     .into_element()
             }));
 
+    let peer_popout_corner_trigger = {
+        let bridge_popout = bridge.clone();
+        let iid_popout = instance_id.clone();
+        let bid_popout = remote_bot_id.clone();
+        render_chat_popout_corner_trigger(48.0, snapshot, theme_memo, move || {
+            bridge_popout.send(BotSpaceCommand::PopOutPeerBot {
+                instance_id: iid_popout.clone(),
+                bot_id: bid_popout.clone(),
+            });
+        })
+    };
+
     // 3. Top-right simple Clear button only (no SayGo, no Inspector, no Device control).
     let top_right_clear = {
         let bridge = bridge.clone();
@@ -20519,6 +20648,7 @@ pub fn render_peer_bot_chat_stage(
         .child(floating_capsule)
         .child(top_left_peer_pill)
         .child(top_right_clear)
+        .child(peer_popout_corner_trigger)
         .child(composer)
 }
 

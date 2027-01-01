@@ -3421,6 +3421,9 @@ impl VibexWorkbench {
         window_id: WindowId,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_session_popout_window_closed(window_id, cx) {
+            return;
+        }
         if self.preview_window.map(|handle| handle.window_id()) == Some(window_id) {
             self.preview_window = None;
             self.code_workbench.update(cx, |workbench, cx| {

@@ -1275,6 +1275,9 @@ pub struct BotSpaceSnapshot {
     pub selected_runtime_id: Option<String>,
     /// Ordered runtime sections when `multi_instance_mode != BotSidebarMultiInstanceMode::Single`.
     pub runtime_sections: Vec<BotRuntimeSectionSnapshot>,
+    /// True when rendered inside a standalone popped-out session window (hides
+    /// the hover pop-out button and keeps chrome tailored to a mini window).
+    pub popout_mode: bool,
 }
 
 /// One nearby peer discovered on the local network via mDNS.
@@ -1542,11 +1545,13 @@ impl BotSpaceSnapshot {
             multi_instance_mode,
             selected_runtime_id,
             runtime_sections,
+            popout_mode,
         } = self;
 
         locale == &other.locale
             && dark_mode == &other.dark_mode
             && left_sidebar_visible == &other.left_sidebar_visible
+            && popout_mode == &other.popout_mode
             && inspector_width == &other.inspector_width
             && host_offline == &other.host_offline
             && all_paused == &other.all_paused
@@ -2769,6 +2774,20 @@ pub enum BotSpaceCommand {
     ArchiveIdleBots(Vec<BotId>),
     CopyText(String),
     ClearNotice,
+    /// Pops a Direct Bot conversation out into a standalone floating window.
+    PopOutBotDirect {
+        bot_id: BotId,
+        session_id: Option<VibexSessionId>,
+    },
+    /// Pops a Multi-Bot Group Room out into a standalone floating window.
+    PopOutBotRoom {
+        room_id: String,
+    },
+    /// Pops a Peer-linked external Bot chat out into a standalone floating window.
+    PopOutPeerBot {
+        instance_id: String,
+        bot_id: BotId,
+    },
 }
 
 /// Identifies which embedded Bot Space root should dismiss transient overlays

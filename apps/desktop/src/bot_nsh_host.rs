@@ -585,6 +585,21 @@ fn sync_bot_nsh_host_composer_draft(host: &mut BotNshHostState, scope_key: &str,
     host.bridge.update_latest_composer_draft(scope_key, text);
 }
 
+/// Live embedded `nsh_platform_gpui::AppView` state owned by one standalone
+/// popped-out Bot session window.
+pub(super) struct BotPopoutNshState {
+    pub app_view: Entity<nsh_platform_gpui::AppView>,
+    pub bridge: Arc<BotSpaceBridge>,
+    pub _command_task: Task<()>,
+    pub last_dark: bool,
+    pub last_ui_scale: f32,
+    pub last_font_scale: f32,
+    pub last_nsh_locale: Option<nsh_core::platform::Locale>,
+    pub last_snapshot: Option<Arc<BotSpaceSnapshot>>,
+    caches: BotNshProjectionCaches,
+    pub revision: u64,
+}
+
 /// Live embedded `nsh_platform_gpui::AppView` state owned by `BotShellState`.
 pub(super) struct BotNshHostState {
     pub sidebar_view: Entity<nsh_platform_gpui::AppView>,
@@ -1035,6 +1050,202 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    pub(super) fn create_bot_popout_nsh_state(
+        &mut self,
+        target: &super::session_popout::SessionPopoutTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BotPopoutNshState {
+        let mut caches = BotNshProjectionCaches::default();
+        let is_dark = cx.theme().is_dark();
+        let reduced_motion = crate::motion::reduced_motion(cx);
+        let animations_paused =
+            reduced_motion || crate::motion::pauses_while_inactive(!window.is_window_active());
+        let mut snapshot = self.build_bot_space_snapshot_inner(Some(target), &mut caches, cx);
+        let ui_scale = snapshot.appearance.ui_scale();
+        let font_scale = snapshot.appearance.font_scale();
+        let nsh_locale = bot_locale_to_nsh_locale(snapshot.locale);
+        let theme_override_colors = build_bot_nsh_theme_override_colors_key(cx);
+        let (theme_overrides_json_ref, _) = caches.theme_overrides.get_or_build(
+            is_dark,
+            snapshot.appearance.interface_font_family.as_deref(),
+            snapshot.appearance.code_font_family.as_deref(),
+            theme_override_colors,
+            || {
+                build_bot_nsh_theme_overrides_json_from_colors(
+                    &snapshot.appearance,
+                    &theme_override_colors,
+                )
+            },
+        );
+        let theme_overrides_init = theme_overrides_json_ref.to_owned();
+        snapshot.revision = 1;
+        let initial = Arc::new(snapshot);
+        let (bridge, mut command_rx) = BotSpaceBridge::new(Arc::clone(&initial));
+        bridge.set_animations_paused(animations_paused);
+        bridge.set_reduced_motion(reduced_motion);
+
+        let appearance = if is_dark {
+            nsh_platform_gpui::Appearance::Dark
+        } else {
+            nsh_platform_gpui::Appearance::Light
+        };
+        let app_id = format!("ai.vibex.bot-popout.{}", target.stable_key());
+        let options = nsh_platform_gpui::AppOptions {
+            inline_root: true,
+            transparent: true,
+            app_id: app_id.clone(),
+            appearance: nsh_platform_gpui::Appearance::System,
+            context: nsh_core::element::EngineContext::default().with(bridge.clone()),
+            ..Default::default()
+        };
+        let canvas_factory = self.bot_shell.canvas_manager.component_factory();
+        let app_view = cx.new(|cx| {
+            let view = nsh_platform_gpui::AppView::new(options, window, cx);
+            view.set_appearance(appearance, cx);
+            let _ = view.set_theme_overrides(Some(&theme_overrides_init), cx);
+            view.set_ui_scale(ui_scale, cx);
+            view.set_font_scale(Some(font_scale), cx);
+            view.set_locale(nsh_locale, cx);
+            view.register_component(BOT_HTML_CANVAS_COMPONENT, canvas_factory);
+            let mut root = nsh_platform_gpui::Root::of::<BotMainRoot>().app_id(app_id);
+            if let Ok(tokens) = nsh_base::tokens_of(None) {
+                root = root.tokens(tokens);
+            }
+            view.load(nsh_platform_gpui::App::Rust(root));
+            view
+        });
+
+        let mut tracked_target = target.clone();
+        let command_task = cx.spawn(async move |this, cx| {
+            while let Some(cmd) = command_rx.next().await {
+                let alive = this.update(cx, |this, cx| {
+                    if let BotSpaceCommand::SelectBotTopic {
+                        ref bot_id,
+                        ref session_id,
+                    } = cmd
+                        && matches!(
+                            &tracked_target,
+                            super::session_popout::SessionPopoutTarget::BotDirect {
+                                bot_id: cur_bot,
+                                ..
+                            } if cur_bot == bot_id
+                        )
+                    {
+                        let old = tracked_target.clone();
+                        this.rekey_bot_popout_topic(&old, bot_id.clone(), session_id.clone(), cx);
+                        tracked_target = super::session_popout::SessionPopoutTarget::BotDirect {
+                            bot_id: bot_id.clone(),
+                            session_id: Some(session_id.clone()),
+                        };
+                        cx.notify();
+                        return;
+                    }
+                    this.handle_bot_nsh_command(cmd, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        BotPopoutNshState {
+            app_view,
+            bridge,
+            _command_task: command_task,
+            last_dark: is_dark,
+            last_ui_scale: ui_scale,
+            last_font_scale: font_scale,
+            last_nsh_locale: nsh_locale,
+            last_snapshot: Some(initial),
+            caches,
+            revision: 1,
+        }
+    }
+
+    pub(super) fn sync_bot_popout_nsh_state(
+        &mut self,
+        target: &super::session_popout::SessionPopoutTarget,
+        state: &mut BotPopoutNshState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.maybe_drain_bot_composer_queue(cx);
+        let is_dark = cx.theme().is_dark();
+        let reduced_motion = crate::motion::reduced_motion(cx);
+        let animations_paused =
+            reduced_motion || crate::motion::pauses_while_inactive(!window.is_window_active());
+        state.bridge.set_animations_paused(animations_paused);
+        state.bridge.set_reduced_motion(reduced_motion);
+
+        let mut snapshot = self.build_bot_space_snapshot_inner(Some(target), &mut state.caches, cx);
+        let ui_scale = snapshot.appearance.ui_scale();
+        let font_scale = snapshot.appearance.font_scale();
+        let nsh_locale = bot_locale_to_nsh_locale(snapshot.locale);
+        let theme_override_colors = build_bot_nsh_theme_override_colors_key(cx);
+        let (theme_overrides_json_ref, theme_overrides_changed) =
+            state.caches.theme_overrides.get_or_build(
+                is_dark,
+                snapshot.appearance.interface_font_family.as_deref(),
+                snapshot.appearance.code_font_family.as_deref(),
+                theme_override_colors,
+                || {
+                    build_bot_nsh_theme_overrides_json_from_colors(
+                        &snapshot.appearance,
+                        &theme_override_colors,
+                    )
+                },
+            );
+
+        if state.last_dark != is_dark {
+            state.last_dark = is_dark;
+            let appearance = if is_dark {
+                nsh_platform_gpui::Appearance::Dark
+            } else {
+                nsh_platform_gpui::Appearance::Light
+            };
+            state.app_view.update(cx, |v, cx| {
+                v.set_appearance(appearance, cx);
+            });
+        }
+        if theme_overrides_changed {
+            let updated_overrides = theme_overrides_json_ref.to_owned();
+            state.app_view.update(cx, |v, cx| {
+                let _ = v.set_theme_overrides(Some(&updated_overrides), cx);
+            });
+        }
+        if (state.last_ui_scale - ui_scale).abs() > 1e-4 {
+            state.last_ui_scale = ui_scale;
+            state.app_view.update(cx, |v, cx| {
+                v.set_ui_scale(ui_scale, cx);
+            });
+        }
+        if (state.last_font_scale - font_scale).abs() > 1e-4 {
+            state.last_font_scale = font_scale;
+            state.app_view.update(cx, |v, cx| {
+                v.set_font_scale(Some(font_scale), cx);
+            });
+        }
+        if state.last_nsh_locale != nsh_locale {
+            state.last_nsh_locale = nsh_locale;
+            state.app_view.update(cx, |v, cx| {
+                v.set_locale(nsh_locale, cx);
+            });
+        }
+
+        let snapshot_changed = state
+            .last_snapshot
+            .as_deref()
+            .is_none_or(|prev| !prev.content_eq(&snapshot));
+        if snapshot_changed {
+            state.revision = state.revision.saturating_add(1);
+            snapshot.revision = state.revision;
+            let next_snap = Arc::new(snapshot);
+            state.last_snapshot = Some(Arc::clone(&next_snap));
+            state.bridge.push_snapshot(next_snap);
+        }
+    }
+
     /// Renders the NSH Bot main stage (`Chat / Group / Studio / Editor` + optional
     /// right inspector, without any duplicate left sidebar) inside the desktop's
     /// center workbench column.
@@ -1043,6 +1254,11 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(popout_target) = self.current_bot_space_popout_target()
+            && self.session_popouts.is_open(&popout_target)
+        {
+            return self.render_popped_out_session_placeholder(popout_target, cx);
+        }
         self.ensure_bot_nsh_host(window, cx);
         self.ensure_bot_device_event_bridges(window, cx);
         let (main_view, main_bridge) = {
@@ -1455,6 +1671,15 @@ impl VibexWorkbench {
         caches: &mut BotNshProjectionCaches,
         cx: &Context<Self>,
     ) -> BotSpaceSnapshot {
+        self.build_bot_space_snapshot_inner(None, caches, cx)
+    }
+
+    fn build_bot_space_snapshot_inner(
+        &self,
+        popout_override: Option<&super::session_popout::SessionPopoutTarget>,
+        caches: &mut BotNshProjectionCaches,
+        cx: &Context<Self>,
+    ) -> BotSpaceSnapshot {
         let locale = current_bot_locale();
         let dark_mode = cx.theme().is_dark();
         let theme_palette = Some(build_bot_theme_palette(
@@ -1504,36 +1729,71 @@ impl VibexWorkbench {
             .filter_map(|(bid, tag)| BotId::parse(bid).ok().map(|id| (id, tag.clone())))
             .collect();
 
-        let base_target = match self.bot_shell.space_target.as_ref() {
-            Some(BotSpaceTarget::Bot(id)) => BotSpaceViewTarget::Bot(id.clone()),
-            Some(BotSpaceTarget::Room(id)) => BotSpaceViewTarget::Room(id.clone()),
-            Some(BotSpaceTarget::PeerBot {
-                instance_id,
-                bot_id,
-            }) => BotSpaceViewTarget::PeerBot {
-                instance_id: instance_id.clone(),
-                bot_id: bot_id.clone(),
-            },
-            Some(BotSpaceTarget::NewGroup) => BotSpaceViewTarget::NewGroup,
-            None => BotSpaceViewTarget::None,
-        };
-        let (target, doc_editor) = match self.bot_shell.nsh_subview.as_ref() {
-            Some(BotNshSubView::CreateBot) => (BotSpaceViewTarget::CreateBot, None),
-            Some(BotNshSubView::MemoryDoc(editor)) => (base_target, Some(editor.clone())),
-            None => (base_target, None),
-        };
-
-        let active_bot_id = match &self.bot_shell.space_target {
-            Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
-            _ => self.bot_shell.selected_bot_id.clone(),
-        };
+        let popout_mode = popout_override.is_some();
+        let (target, doc_editor, active_bot_id, popout_direct_session_override) =
+            if let Some(override_target) = popout_override {
+                match override_target {
+                    super::session_popout::SessionPopoutTarget::BotDirect {
+                        bot_id,
+                        session_id,
+                    } => (
+                        BotSpaceViewTarget::Bot(bot_id.clone()),
+                        None,
+                        Some(bot_id.clone()),
+                        session_id.clone(),
+                    ),
+                    super::session_popout::SessionPopoutTarget::BotRoom { room_id } => {
+                        (BotSpaceViewTarget::Room(room_id.clone()), None, None, None)
+                    }
+                    super::session_popout::SessionPopoutTarget::BotPeer {
+                        instance_id,
+                        bot_id,
+                    } => (
+                        BotSpaceViewTarget::PeerBot {
+                            instance_id: instance_id.clone(),
+                            bot_id: bot_id.clone(),
+                        },
+                        None,
+                        None,
+                        None,
+                    ),
+                    super::session_popout::SessionPopoutTarget::ProjectSession(_) => {
+                        (BotSpaceViewTarget::None, None, None, None)
+                    }
+                }
+            } else {
+                let base_target = match self.bot_shell.space_target.as_ref() {
+                    Some(BotSpaceTarget::Bot(id)) => BotSpaceViewTarget::Bot(id.clone()),
+                    Some(BotSpaceTarget::Room(id)) => BotSpaceViewTarget::Room(id.clone()),
+                    Some(BotSpaceTarget::PeerBot {
+                        instance_id,
+                        bot_id,
+                    }) => BotSpaceViewTarget::PeerBot {
+                        instance_id: instance_id.clone(),
+                        bot_id: bot_id.clone(),
+                    },
+                    Some(BotSpaceTarget::NewGroup) => BotSpaceViewTarget::NewGroup,
+                    None => BotSpaceViewTarget::None,
+                };
+                let (target, doc_editor) = match self.bot_shell.nsh_subview.as_ref() {
+                    Some(BotNshSubView::CreateBot) => (BotSpaceViewTarget::CreateBot, None),
+                    Some(BotNshSubView::MemoryDoc(editor)) => (base_target, Some(editor.clone())),
+                    None => (base_target, None),
+                };
+                let active_bot_id = match &self.bot_shell.space_target {
+                    Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
+                    _ => self.bot_shell.selected_bot_id.clone(),
+                };
+                (target, doc_editor, active_bot_id, None)
+            };
 
         let active_bot = active_bot_id
             .as_ref()
             .and_then(|id| self.bot_shell.bots.iter().find(|b| &b.id == id));
 
-        let active_session_id =
-            active_bot.and_then(|bot| self.bot_shell.active_session_id_for_bot(&bot.id));
+        let active_session_id = popout_direct_session_override.or_else(|| {
+            active_bot.and_then(|bot| self.bot_shell.active_session_id_for_bot(&bot.id))
+        });
 
         let (
             direct_timeline,
@@ -1930,9 +2190,67 @@ impl VibexWorkbench {
                 .min(100) as u8
         });
 
+        let mut selected_session_by_bot = self.bot_shell.selected_session_by_bot.clone();
+        if popout_mode
+            && let (Some(bot_id), Some(sid)) = (active_bot_id.as_ref(), active_session_id.as_ref())
+        {
+            selected_session_by_bot.insert(bot_id.clone(), sid.clone());
+        }
+        let room_messages = match popout_override {
+            Some(super::session_popout::SessionPopoutTarget::BotRoom { room_id }) => self
+                .bot_shell
+                .room_messages_cache
+                .get(room_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if self.bot_shell.space_target.as_ref()
+                        == Some(&BotSpaceTarget::Room(room_id.clone()))
+                    {
+                        self.bot_shell.selected_room_messages.clone()
+                    } else {
+                        Vec::new()
+                    }
+                }),
+            _ => self.bot_shell.selected_room_messages.clone(),
+        };
+        let room_messages_has_older = match &target {
+            BotSpaceViewTarget::Room(room_id) => {
+                self.bot_shell.room_messages_has_older_for(room_id)
+            }
+            _ => false,
+        };
+        let peer_direct_messages = match popout_override {
+            Some(super::session_popout::SessionPopoutTarget::BotPeer {
+                instance_id,
+                bot_id,
+            }) => self
+                .bot_shell
+                .peer_direct_messages_cache
+                .get(&(instance_id.clone(), bot_id.clone()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    if matches!(
+                        self.bot_shell.space_target.as_ref(),
+                        Some(BotSpaceTarget::PeerBot {
+                            instance_id: cur_i,
+                            bot_id: cur_b,
+                        }) if cur_i == instance_id && cur_b == bot_id
+                    ) {
+                        self.bot_shell.peer_direct_messages.clone()
+                    } else {
+                        Vec::new()
+                    }
+                }),
+            _ => self.bot_shell.peer_direct_messages.clone(),
+        };
+
         let (multi_instance_mode, selected_runtime_id, runtime_sections) =
             self.build_bot_sidebar_multi_instance_state();
-        let active_direct_session_id = self.active_bot_direct_session_id();
+        let active_direct_session_id = if popout_mode {
+            active_session_id.clone()
+        } else {
+            self.active_bot_direct_session_id()
+        };
         let (active_device_controls, active_stage_modality, device_stage_capabilities) =
             self.build_bot_stage_snapshot_state(active_direct_session_id.as_ref());
 
@@ -1942,10 +2260,14 @@ impl VibexWorkbench {
             dark_mode,
             theme_palette,
             appearance,
-            left_sidebar_visible: resolve_bot_left_sidebar_visible(
-                self.last_visibility.sidebar_docked,
-                self.ui_state.workbench.sidebar_visible,
-            ),
+            left_sidebar_visible: if popout_mode {
+                false
+            } else {
+                resolve_bot_left_sidebar_visible(
+                    self.last_visibility.sidebar_docked,
+                    self.ui_state.workbench.sidebar_visible,
+                )
+            },
             inspector_width: self.ui_state.bot_sidebar.inspector_width.map(|w| w as f32),
             host_label,
             host_offline,
@@ -1971,7 +2293,7 @@ impl VibexWorkbench {
             bot_tags,
             bot_previews: self.bot_shell.bot_previews.clone(),
             bot_last_activity_ms,
-            selected_session_by_bot: self.bot_shell.selected_session_by_bot.clone(),
+            selected_session_by_bot,
             bot_topics,
             room_previews: self.bot_shell.room_previews.clone(),
             room_unread_counts: self.bot_shell.unread_room_counts.clone(),
@@ -1994,21 +2316,20 @@ impl VibexWorkbench {
             direct_btw,
             workspace_dir: self.bot_shell.nsh_workspace_dir.clone(),
             workspace_files: self.bot_shell.nsh_workspace_files.clone(),
-            file_preview: self.bot_shell.nsh_file_preview.clone(),
-            room_messages: self.bot_shell.selected_room_messages.clone(),
-            room_messages_loading_id: self.bot_shell.loading_room_messages_id.clone(),
-            room_messages_has_older: match self.bot_shell.space_target.as_ref() {
-                Some(BotSpaceTarget::Room(room_id)) => {
-                    self.bot_shell.room_messages_has_older_for(room_id)
-                }
-                _ => false,
+            file_preview: if popout_mode {
+                None
+            } else {
+                self.bot_shell.nsh_file_preview.clone()
             },
+            room_messages,
+            room_messages_loading_id: self.bot_shell.loading_room_messages_id.clone(),
+            room_messages_has_older,
             room_messages_loading_older_id: self.bot_shell.loading_older_room_messages_id.clone(),
             room_streaming_replies,
             projects,
             workspaces,
             idle_bots,
-            idle_review_open: self.bot_shell.nsh_idle_review_open,
+            idle_review_open: !popout_mode && self.bot_shell.nsh_idle_review_open,
             doc_editor,
             runtime_catalog,
             saved_runtime_selections_by_agent: self
@@ -2048,14 +2369,22 @@ impl VibexWorkbench {
                 .clone(),
             bot_peer_link_overrides: self.bot_shell.selected_peer_link_overrides.clone(),
             room_shared_items: self.bot_shell.selected_room_shared_items.clone(),
-            colleague_link_dialog: self.bot_shell.colleague_link_dialog.clone(),
+            colleague_link_dialog: if popout_mode {
+                Default::default()
+            } else {
+                self.bot_shell.colleague_link_dialog.clone()
+            },
             cloud_assistant_connectors: self.bot_shell.cloud_assistant_connectors.clone(),
             cloud_assistant_accounts: self.bot_shell.cloud_assistant_accounts.clone(),
             cloud_assistant_conversations: self.bot_shell.cloud_assistant_conversations.clone(),
             cloud_assistant_handoffs: self.bot_shell.cloud_assistant_handoffs.clone(),
             cloud_assistant_grants: self.bot_shell.cloud_assistant_grants.clone(),
-            cloud_assistant_dialog: self.bot_shell.cloud_assistant_dialog.clone(),
-            peer_direct_messages: self.bot_shell.peer_direct_messages.clone(),
+            cloud_assistant_dialog: if popout_mode {
+                Default::default()
+            } else {
+                self.bot_shell.cloud_assistant_dialog.clone()
+            },
+            peer_direct_messages,
             peer_direct_sending: self.bot_shell.peer_direct_sending,
             inbound_peer_links: self.bot_shell.inbound_peer_links.clone(),
             active_live_copilot: self.bot_shell.active_live_copilot.clone(),
@@ -2082,6 +2411,7 @@ impl VibexWorkbench {
             multi_instance_mode,
             selected_runtime_id,
             runtime_sections,
+            popout_mode,
         }
     }
 
@@ -3508,6 +3838,35 @@ impl VibexWorkbench {
                 self.bot_shell.export_notice = None;
                 cx.notify();
             }
+            BotSpaceCommand::PopOutBotDirect { bot_id, session_id } => {
+                let effective_sid =
+                    session_id.or_else(|| self.bot_shell.active_session_id_for_bot(&bot_id));
+                self.pop_out_bot_session(
+                    super::session_popout::SessionPopoutTarget::BotDirect {
+                        bot_id,
+                        session_id: effective_sid,
+                    },
+                    cx,
+                );
+            }
+            BotSpaceCommand::PopOutBotRoom { room_id } => {
+                self.pop_out_bot_session(
+                    super::session_popout::SessionPopoutTarget::BotRoom { room_id },
+                    cx,
+                );
+            }
+            BotSpaceCommand::PopOutPeerBot {
+                instance_id,
+                bot_id,
+            } => {
+                self.pop_out_bot_session(
+                    super::session_popout::SessionPopoutTarget::BotPeer {
+                        instance_id,
+                        bot_id,
+                    },
+                    cx,
+                );
+            }
         }
     }
 
@@ -3524,6 +3883,40 @@ impl VibexWorkbench {
         session_id: VibexSessionId,
         cx: &mut Context<Self>,
     ) {
+        let is_popped_out =
+            self.session_popouts
+                .is_open(&super::session_popout::SessionPopoutTarget::BotDirect {
+                    bot_id: bot_id.clone(),
+                    session_id: Some(session_id.clone()),
+                });
+        if is_popped_out {
+            self.with_session_view_for_render(Some(&session_id), |this| {
+                if this.timeline.session_id.as_ref() != Some(&session_id)
+                    || this.agent_loading
+                    || this.timeline_load_updates.upgrade().is_some()
+                    || !this.timeline_has_older
+                    || this.timeline_older_in_flight > 0
+                {
+                    return;
+                }
+                let Some(before_sequence) = this.timeline.items.first().map(|item| item.sequence)
+                else {
+                    return;
+                };
+                if !this.load_older_agent_timeline(
+                    session_id.clone(),
+                    before_sequence,
+                    this.session_generation,
+                    AGENT_TIMELINE_TURN_WINDOW,
+                    cx,
+                ) {
+                    return;
+                }
+                this.timeline_older_in_flight += 1;
+                cx.notify();
+            });
+            return;
+        }
         if self.bot_shell.space_target.as_ref() != Some(&BotSpaceTarget::Bot(bot_id.clone()))
             || self.bot_shell.active_session_id_for_bot(&bot_id).as_ref() != Some(&session_id)
             || self.selected_session_id.as_ref() != Some(&session_id)
@@ -3988,7 +4381,7 @@ impl VibexWorkbench {
         }
     }
 
-    fn stage_bot_composer_path(
+    pub(super) fn stage_bot_composer_path(
         &mut self,
         scope_key: &str,
         path: &Path,
@@ -4063,7 +4456,11 @@ impl VibexWorkbench {
         true
     }
 
-    fn paste_bot_composer_clipboard(&mut self, scope_key: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn paste_bot_composer_clipboard(
+        &mut self,
+        scope_key: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(clipboard) = cx.read_from_clipboard() else {
             return false;
         };
@@ -7899,7 +8296,7 @@ impl VibexWorkbench {
         .detach();
     }
 
-    fn open_peer_bot_chat_from_nsh(
+    pub(super) fn open_peer_bot_chat_from_nsh(
         &mut self,
         instance_id: String,
         bot_id: BotId,
@@ -7984,13 +8381,19 @@ impl VibexWorkbench {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(_)) = runner.await {
                 let _ = this.update(cx, |this, cx| {
+                    this.bot_shell
+                        .peer_direct_messages_cache
+                        .remove(&(req_iid.clone(), req_bid.clone()));
                     let still_target = matches!(
                         this.bot_shell.space_target.as_ref(),
                         Some(BotSpaceTarget::PeerBot { instance_id, bot_id })
                             if instance_id == &req_iid && bot_id == &req_bid
                     );
+                    let popped_out = this.session_popouts.has_bot_peer(&req_iid, &req_bid);
                     if still_target {
                         this.bot_shell.peer_direct_messages.clear();
+                        cx.notify();
+                    } else if popped_out {
                         cx.notify();
                     }
                 });

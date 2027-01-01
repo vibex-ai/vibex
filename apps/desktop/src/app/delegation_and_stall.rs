@@ -5460,6 +5460,7 @@ impl VibexWorkbench {
             pinned.extend(layout.painted_session_ids());
         }
         pinned.extend(self.pinned_side_chat_session_ids());
+        pinned.extend(self.session_popouts.pinned_session_ids(&self.bot_shell));
         pinned
     }
 
@@ -10025,6 +10026,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> RuntimeUiRepaint {
         let defer_streaming_work = !self.is_bot_stage_open()
+            && !self.session_popouts.has_any()
             && should_defer_timeline_streaming_work(
                 &self.ui_state.workbench.active_tab,
                 self.new_session_open,
@@ -10289,6 +10291,11 @@ impl VibexWorkbench {
             || (self.is_bot_sidebar_active() && bot_unread_changed)
         {
             return RuntimeUiRepaint::shell();
+        }
+        if self.session_popouts.has_bot_popouts()
+            && (timeline_changed || refetch_pending || bot_unread_changed)
+        {
+            self.session_popouts.notify_bot_host_views(cx);
         }
         let mut repaint = timeline_batch_repaint_narrowed(
             &self.ui_state.workbench.active_tab,

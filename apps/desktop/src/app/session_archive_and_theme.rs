@@ -1859,6 +1859,7 @@ impl VibexWorkbench {
 
     pub(super) fn sync_agent_streaming_surface_visibility(&mut self) {
         let visible = self.is_bot_stage_open()
+            || self.session_popouts.has_any()
             || (self.ui_state.workbench.active_tab == "agent" && !self.new_session_open);
         let was_visible = self
             .agent_streaming_surface_visible

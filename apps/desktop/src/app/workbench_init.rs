@@ -1152,6 +1152,7 @@ impl VibexWorkbench {
             quit_subscription: None,
             _agent_subscriptions: Vec::new(),
             bot_shell: initial_bot_shell,
+            session_popouts: session_popout::SessionPopoutManager::new(),
         };
         this.register_workbench_input_subscriptions(window, cx);
         this.register_workbench_panel_subscriptions(window, cx);

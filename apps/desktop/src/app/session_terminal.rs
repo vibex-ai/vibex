@@ -366,6 +366,9 @@ impl VibexWorkbench {
     /// that loses the keyboard keeps its grid polling.
     pub(in crate::app) fn visible_terminal_session_ids(&self) -> BTreeSet<String> {
         let mut visible = BTreeSet::new();
+        for popout_id in self.session_popouts.popped_out_project_session_ids() {
+            self.note_visible_terminal_session(&mut visible, &popout_id);
+        }
         if self.ui_state.workbench.active_tab != "agent"
             || self.new_session_open
             || self.settings_open
@@ -1395,6 +1398,11 @@ impl VibexWorkbench {
                 keys.push(side_chat_id);
             }
         }
+        for popout_id in self.session_popouts.popped_out_project_session_ids() {
+            if !keys.contains(&popout_id) {
+                keys.push(popout_id);
+            }
+        }
         keys
     }
 
@@ -2144,6 +2152,10 @@ impl VibexWorkbench {
                 notified_any = true;
             }
         }
+        if self.session_popouts.has_any() {
+            self.session_popouts.notify_all_host_views(cx);
+            notified_any = true;
+        }
         // Direct workbench probes in tests can render the timeline inline
         // without mounting a `TimelineView` or pane view; fall back to the
         // workbench only when no isolated timeline boundary exists yet.
@@ -2207,6 +2219,11 @@ impl VibexWorkbench {
             self.notify_timeline_surfaces(cx);
         } else if repaint.timeline_surface_only {
             self.notify_timeline_surface_views_only(cx);
+        }
+        if self.session_popouts.has_bot_popouts()
+            && (repaint.timeline || repaint.timeline_surface_only)
+        {
+            self.session_popouts.notify_bot_host_views(cx);
         }
         if repaint.sidebar {
             self.notify_sidebar_surface(cx);
@@ -3506,6 +3523,13 @@ impl VibexWorkbench {
         }
         let page = if let Some(host) = self.active_pane_host() {
             self.render_session_group_workspace(&host, cx)
+        } else if let Some(selected_id) = self.selected_session_id.clone()
+            && self.session_popouts.is_project_session_open(&selected_id)
+        {
+            self.render_popped_out_session_placeholder(
+                super::session_popout::SessionPopoutTarget::ProjectSession(selected_id),
+                cx,
+            )
         } else if self
             .selected_session()
             .is_some_and(AgentSession::is_terminal)
@@ -3513,9 +3537,20 @@ impl VibexWorkbench {
             // A terminal-mode session has no timeline: the Agent owns its own
             // interface inside the PTY, so the column hands the page over
             // instead of drawing an empty conversation beside it.
-            let terminal = self
-                .ensure_session_terminal_view(cx)
-                .cached(StyleRefinement::default().size_full())
+            let popout_trigger = self
+                .selected_session_id
+                .clone()
+                .and_then(|sid| self.render_project_popout_corner_trigger(&sid, cx));
+            let terminal = div()
+                .relative()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .child(
+                    self.ensure_session_terminal_view(cx)
+                        .cached(StyleRefinement::default().size_full()),
+                )
+                .when_some(popout_trigger, |this, trigger| this.child(trigger))
                 .into_any_element();
             self.render_single_session_drop_surface(terminal, cx)
         } else {
@@ -3524,11 +3559,17 @@ impl VibexWorkbench {
             // `.cached()` `TimelineSurfaceView` and its dynamic-height
             // (non-cached) `ComposerView` (2 Hz cursor blink, typing,
             // companion) without rebuilding `TimelineView` on every tick.
+            let popout_trigger = self
+                .selected_session_id
+                .clone()
+                .and_then(|sid| self.render_project_popout_corner_trigger(&sid, cx));
             let timeline = div()
+                .relative()
                 .size_full()
                 .min_w_0()
                 .min_h_0()
                 .child(self.ensure_timeline_view(cx))
+                .when_some(popout_trigger, |this, trigger| this.child(trigger))
                 .into_any_element();
             self.render_single_session_drop_surface(timeline, cx)
         };

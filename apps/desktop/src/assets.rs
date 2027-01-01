@@ -936,6 +936,21 @@ static VIBEX_ASSETS: &[(&str, &[u8])] = &[
             "/assets/icons/speedometer.svg"
         )),
     ),
+    // Pop-out and dock-back icons for standalone floating session windows.
+    (
+        "icons/vibex/popout-window.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/popout-window.svg"
+        )),
+    ),
+    (
+        "icons/vibex/dock-back.svg",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/icons/dock-back.svg"
+        )),
+    ),
 ];
 
 macro_rules! bundled_icon_asset {

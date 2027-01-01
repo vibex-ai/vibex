@@ -5204,13 +5204,24 @@ impl VibexWorkbench {
         let Some(pane_session) = self.registered_session(pane_session_id.as_str()).cloned() else {
             return Empty.into_any_element();
         };
+        if self
+            .session_popouts
+            .is_project_session_open(&pane_session_id)
+        {
+            return self.render_popped_out_session_placeholder(
+                super::session_popout::SessionPopoutTarget::ProjectSession(pane_session_id),
+                cx,
+            );
+        }
         // A terminal-mode session has no timeline: the Agent owns its own
         // interface inside the PTY. The pane draws that page — the same one the
         // single-session column draws — instead of an empty conversation and a
         // composer over it. This branch owns the whole pane, so it returns
         // before the timeline borrow the conversation path needs.
         if pane_session.is_terminal() {
+            let popout_trigger = self.render_project_popout_corner_trigger(&pane_session_id, cx);
             return div()
+                .relative()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
@@ -5224,6 +5235,7 @@ impl VibexWorkbench {
                     window,
                     cx,
                 ))
+                .when_some(popout_trigger, |this, trigger| this.child(trigger))
                 .into_any_element();
         }
         if let Some(error) = self.session_group_view_errors.get(session_id).cloned() {
@@ -5302,7 +5314,23 @@ impl VibexWorkbench {
         let composer = self
             .ensure_composer_view(Some(&pane_session_id), focused, focused, cx)
             .into_any_element();
-        self.session_group_pane_with_composer(conversation, conversation_find, composer, window, cx)
+        let pane_body = self.session_group_pane_with_composer(
+            conversation,
+            conversation_find,
+            composer,
+            window,
+            cx,
+        );
+        let popout_trigger = self.render_project_popout_corner_trigger(&pane_session_id, cx);
+        div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(pane_body)
+            .when_some(popout_trigger, |this, trigger| this.child(trigger))
+            .into_any_element()
     }
 
     /// Puts a pane's own composer under its conversation.

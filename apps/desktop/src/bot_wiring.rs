@@ -614,6 +614,8 @@ pub(super) struct BotShellState {
     pub cloud_assistant_dialog: vibex_bot_ui::bridge::BotCloudAssistantDialogState,
     pub cloud_assistant_task: Option<Task<()>>,
     pub peer_direct_messages: Vec<vibex_core::PeerDirectChatMessage>,
+    pub peer_direct_messages_cache:
+        HashMap<(String, BotId), Vec<vibex_core::PeerDirectChatMessage>>,
     pub peer_direct_sending: bool,
     pub peer_direct_task: Option<Task<()>>,
     pub inbound_peer_links: Vec<vibex_core::InboundPeerLinkSummary>,
@@ -1601,6 +1603,7 @@ impl BotShellState {
         self.cloud_assistant_dialog = Default::default();
         self.cloud_assistant_task = None;
         self.peer_direct_messages.clear();
+        self.peer_direct_messages_cache.clear();
         self.peer_direct_sending = false;
         self.peer_direct_task = None;
         self.inbound_peer_links.clear();
@@ -2830,6 +2833,13 @@ impl VibexWorkbench {
                     {
                         this.refresh_bot_room_messages(room_id, cx);
                     }
+                    for popped_room_id in this.session_popouts.popped_out_room_ids() {
+                        if this.bot_shell.space_target.as_ref()
+                            != Some(&BotSpaceTarget::Room(popped_room_id.clone()))
+                        {
+                            this.refresh_bot_room_messages(popped_room_id, cx);
+                        }
+                    }
                 }
             });
         }));
@@ -2907,9 +2917,10 @@ impl VibexWorkbench {
                         cx.notify();
                     }
                     BotEvent::RoomReplyCompleted { room_id, bot_id } => {
-                        let viewing_room = this.is_bot_stage_open()
+                        let viewing_room = (this.is_bot_stage_open()
                             && this.bot_shell.space_target.as_ref()
-                                == Some(&BotSpaceTarget::Room(room_id.clone()));
+                                == Some(&BotSpaceTarget::Room(room_id.clone())))
+                            || this.session_popouts.has_bot_room(&room_id);
                         let had_visible_reply = this.bot_shell.record_room_reply_completed(
                             &room_id,
                             &bot_id,
@@ -3004,6 +3015,19 @@ impl VibexWorkbench {
                         }) = this.bot_shell.space_target.clone()
                         {
                             this.refresh_peer_direct_messages(instance_id, bot_id, cx);
+                        }
+                        for (instance_id, bot_id) in this.session_popouts.popped_out_peer_targets()
+                        {
+                            let is_main = matches!(
+                                this.bot_shell.space_target.as_ref(),
+                                Some(BotSpaceTarget::PeerBot {
+                                    instance_id: cur_i,
+                                    bot_id: cur_b,
+                                }) if cur_i == &instance_id && cur_b == &bot_id
+                            );
+                            if !is_main {
+                                this.refresh_peer_direct_messages(instance_id, bot_id, cx);
+                            }
                         }
                         this.schedule_bot_event_refresh(true, cx);
                     }
@@ -3576,13 +3600,19 @@ impl VibexWorkbench {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                this.bot_shell
+                    .peer_direct_messages_cache
+                    .insert((req_iid.clone(), req_bid.clone()), messages.clone());
                 let still_target = matches!(
                     this.bot_shell.space_target.as_ref(),
                     Some(BotSpaceTarget::PeerBot { instance_id, bot_id })
                         if instance_id == &req_iid && bot_id == &req_bid
                 );
+                let popped_out = this.session_popouts.has_bot_peer(&req_iid, &req_bid);
                 if still_target {
                     this.bot_shell.peer_direct_messages = messages;
+                    cx.notify();
+                } else if popped_out {
                     cx.notify();
                 }
             });

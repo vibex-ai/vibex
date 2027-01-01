@@ -52,6 +52,8 @@ mod session_features;
 pub(crate) use session_features::{SelectionTranslationOverlayView, SideChatPaneView};
 #[path = "session_images.rs"]
 mod session_images;
+#[path = "session_popout.rs"]
+mod session_popout;
 use remote_read_pacing::{
     AUTO_CONTINUE_PROBE_MAX_BYTES, AUTO_CONTINUE_PROBE_PAGE_LIMIT, AgentOverviewTrigger,
     DELEGATED_REMOTE_FALLBACK_INTERVAL, OverviewRequest, RemoteReadState, RemoteRoute,
@@ -2367,4 +2369,5 @@ pub struct VibexWorkbench {
     quit_subscription: Option<Subscription>,
     _agent_subscriptions: Vec<Subscription>,
     bot_shell: bot_wiring::BotShellState,
+    session_popouts: session_popout::SessionPopoutManager,
 }

@@ -186,6 +186,9 @@ impl SystemTray {
         if !run_in_background {
             cx.set_quit_mode(QuitMode::LastWindowClosed);
             self.quitting = true;
+            self.workbench.update(cx, |workbench, cx| {
+                workbench.close_all_session_popouts(cx);
+            });
             return true;
         }
 
@@ -564,6 +567,9 @@ impl SystemTray {
                 self.close_bento_panel(cx);
                 self.quitting = true;
                 self.pending_actions.clear();
+                self.workbench.update(cx, |workbench, cx| {
+                    workbench.close_all_session_popouts(cx);
+                });
                 cx.quit();
             }
             _ => {}
@@ -654,6 +660,19 @@ pub(crate) fn update_locale(locale: ResolvedLocale, cx: &mut App) {
     if cx.has_global::<SystemTray>() {
         cx.update_global::<SystemTray, _>(|tray, _| tray.update_locale(locale));
     }
+}
+
+/// Restores the main workbench window (reopening it from the system tray when
+/// closed to background) and runs `action` once that window is visible.
+pub(crate) fn restore_main_window_and_run(
+    cx: &mut App,
+    action: impl FnOnce(&Entity<VibexWorkbench>, &mut Window, &mut App) + 'static,
+) -> bool {
+    if !cx.has_global::<SystemTray>() {
+        return false;
+    }
+    cx.update_global::<SystemTray, _>(|tray, cx| tray.with_visible_window(cx, action));
+    true
 }
 
 fn poll_events(cx: &mut App) {
