@@ -10,10 +10,11 @@ use nsh_core::{
     geometry::{Points, Size, px},
 };
 use vibex_core::{
-    OfficeCreateKind, OfficeDocumentSnapshot, OfficeEditOperation, OfficeEditRefusal,
-    OfficeEngineFamily, OfficeExportFormat, OfficeGitDiffSummary, OfficeHitBox,
+    OfficeCellValueKind, OfficeCreateKind, OfficeDocumentSnapshot, OfficeEditOperation,
+    OfficeEditRefusal, OfficeEngineFamily, OfficeExportFormat, OfficeGitDiffSummary, OfficeHitBox,
     OfficeMetafilePayload, OfficeOutlinePage, OfficeProposalDecision, OfficeProposalDiffRender,
-    OfficeProposalId, OfficeRenderedImage, OfficeSearchPage, OfficeSheetViewport,
+    OfficeProposalId, OfficeRenderedImage, OfficeSearchPage, OfficeSelectionStats,
+    OfficeSheetViewport,
 };
 use vibex_nsh_ui::{NshLocale, NshThemePalette, NshUiAppearance};
 
@@ -548,7 +549,9 @@ pub enum OfficeUiCommand {
     SheetViewportChanged {
         sheet_index: usize,
         row_start: u32,
+        col_start: u32,
         row_count: u32,
+        col_count: u32,
     },
     SelectAnchor {
         anchor: String,
@@ -613,3 +616,119 @@ pub enum OfficeUiCommand {
 
 /// Thread-safe bridge connecting the host and `OfficeWorkbenchRoot`.
 pub type OfficeBridge = vibex_nsh_ui::NshBridge<Arc<OfficeUiSnapshot>, OfficeUiCommand>;
+
+/// Parses a single A1 cell coordinate (with optional `Sheet!` prefix and `$`
+/// anchors) into zero-based `(row, col)`.
+pub fn parse_a1_cell_zero_based(raw: &str) -> Option<(u32, u32)> {
+    let coord = raw
+        .rsplit_once('!')
+        .map(|(_, c)| c.trim())
+        .unwrap_or_else(|| raw.trim());
+    if coord.is_empty() {
+        return None;
+    }
+    let mut col: u32 = 0;
+    let mut seen_letter = false;
+    let mut digits = String::new();
+    for ch in coord.chars() {
+        if ch == '$' {
+            continue;
+        }
+        if ch.is_ascii_alphabetic() && digits.is_empty() {
+            seen_letter = true;
+            col = col
+                .checked_mul(26)?
+                .checked_add(u32::from(ch.to_ascii_uppercase() as u8 - b'A' + 1))?;
+        } else if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else {
+            return None;
+        }
+    }
+    if !seen_letter || digits.is_empty() {
+        return None;
+    }
+    let row_one_based: u32 = digits.parse().ok()?;
+    if row_one_based == 0 {
+        return None;
+    }
+    Some((row_one_based - 1, col - 1))
+}
+
+/// Parses an A1 cell or `A1:D10` range (with optional `Sheet!` prefix) into
+/// normalized zero-based `(r1, c1, r2, c2)` where `r1 <= r2` and `c1 <= c2`.
+pub fn parse_a1_range_zero_based(raw: &str) -> Option<(u32, u32, u32, u32)> {
+    let coord = raw
+        .rsplit_once('!')
+        .map(|(_, c)| c.trim())
+        .unwrap_or_else(|| raw.trim());
+    if let Some((a, b)) = coord.split_once(':') {
+        let (r1, c1) = parse_a1_cell_zero_based(a)?;
+        let (r2, c2) = parse_a1_cell_zero_based(b)?;
+        Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
+    } else {
+        let (r, c) = parse_a1_cell_zero_based(coord)?;
+        Some((r, c, r, c))
+    }
+}
+
+/// Computes `OfficeSelectionStats` (`Count / Numeric / Sum / Avg / Min / Max`)
+/// directly from an in-memory [`OfficeSheetViewport`] when `(r1..=r2, c1..=c2)`
+/// lies wholly within the loaded viewport window. Returns `None` if the range
+/// cannot be parsed or extends outside the cached viewport window.
+pub fn compute_viewport_selection_stats(
+    vp: &OfficeSheetViewport,
+    range_or_anchor: &str,
+) -> Option<OfficeSelectionStats> {
+    let (r1, c1, r2, c2) = parse_a1_range_zero_based(range_or_anchor)?;
+    let vp_r_end = vp.row_start.saturating_add(vp.row_count);
+    let vp_c_end = vp.col_start.saturating_add(vp.col_count);
+    if r1 < vp.row_start || c1 < vp.col_start || r2 >= vp_r_end || c2 >= vp_c_end {
+        return None;
+    }
+
+    let mut non_empty_count = 0usize;
+    let mut numeric_count = 0usize;
+    let mut sum = 0.0_f64;
+    let mut min_val: Option<f64> = None;
+    let mut max_val: Option<f64> = None;
+
+    for cell in &vp.cells {
+        if cell.row < r1 || cell.row > r2 || cell.col < c1 || cell.col > c2 {
+            continue;
+        }
+        match cell.value_kind {
+            OfficeCellValueKind::Empty => {}
+            OfficeCellValueKind::Number => {
+                non_empty_count += 1;
+                let parsed = cell.raw_input.trim().parse::<f64>().ok().or_else(|| {
+                    cell.display_value
+                        .replace(',', "")
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                });
+                if let Some(val) = parsed.filter(|v| v.is_finite()) {
+                    numeric_count += 1;
+                    sum += val;
+                    min_val = Some(min_val.map_or(val, |m| m.min(val)));
+                    max_val = Some(max_val.map_or(val, |m| m.max(val)));
+                }
+            }
+            _ => {
+                if !cell.display_value.is_empty() || !cell.raw_input.is_empty() {
+                    non_empty_count += 1;
+                }
+            }
+        }
+    }
+
+    Some(OfficeSelectionStats {
+        non_empty_count,
+        numeric_count,
+        sum: (numeric_count > 0).then_some(sum),
+        average: (numeric_count > 0).then(|| sum / (numeric_count as f64)),
+        min: min_val,
+        max: max_val,
+    })
+}

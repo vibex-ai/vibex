@@ -39,7 +39,7 @@ pub use ods_fallback::OdsReadOnlyWorkbook;
 pub use proposals::StagedOfficeProposal;
 pub use service::{
     OfficeLeaseOwner, OfficeService, WorkspaceRootResolver, compute_fs_revision,
-    resolve_confined_office_path,
+    compute_path_fs_revision, resolve_confined_office_path,
 };
 pub use session::OfficeDocumentSession;
 pub use variants::{

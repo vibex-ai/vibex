@@ -333,6 +333,7 @@ impl XlsxEngineSession {
         }
 
         let selection_stats = selection_range_a1
+            .map(strip_sheet_prefix)
             .and_then(|raw| CellRange::parse_a1(raw).ok())
             .map(|range| compute_selection_stats(sheet, range));
 
@@ -442,9 +443,10 @@ impl XlsxEngineSession {
                     cell_a1,
                     input,
                 } => {
-                    let anchor = format!("sheet-{}:{cell_a1}", sheet_index + 1);
+                    let clean_cell = strip_sheet_prefix(cell_a1);
+                    let anchor = format!("sheet-{}:{clean_cell}", sheet_index + 1);
                     let sheet_id = SheetId(*sheet_index as u32);
-                    match CellRef::parse_a1(cell_a1) {
+                    match CellRef::parse_a1(clean_cell) {
                         Ok(cell_ref) => self
                             .workbook
                             .edit_cell(sheet_id, cell_ref, input, CalculationOptions::default())
@@ -459,15 +461,98 @@ impl XlsxEngineSession {
                         ))),
                     }
                 }
+                OfficeEditOperation::XlsxClearRange {
+                    sheet_index,
+                    range_a1,
+                } => {
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+                    let sheet_id = SheetId(*sheet_index as u32);
+                    match CellRange::parse_a1(clean_range) {
+                        Ok(range) => {
+                            let r_start = range.start.row.min(range.end.row);
+                            let r_end = range.start.row.max(range.end.row);
+                            let c_start = range.start.col.min(range.end.col);
+                            let c_end = range.start.col.max(range.end.col);
+                            let total_cells = (r_end.saturating_sub(r_start) as usize + 1)
+                                .saturating_mul(c_end.saturating_sub(c_start) as usize + 1);
+                            if total_cells > 4_000 {
+                                Err(Box::new((
+                                    anchor,
+                                    VibexError::validation(
+                                        office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                                        "Clear range exceeds the 4,000-cell interactive budget",
+                                    ),
+                                )))
+                            } else {
+                                let mut changed_acc = 0usize;
+                                let mut cycle_acc = 0usize;
+                                let mut clear_err = None;
+                                'clear_loop: for r in r_start..=r_end {
+                                    for c in c_start..=c_end {
+                                        let cref = CellRef::new(r, c);
+                                        let has_content = self
+                                            .workbook
+                                            .sheet(sheet_id)
+                                            .ok()
+                                            .and_then(|s| s.cell(cref))
+                                            .is_some_and(|mc| {
+                                                !matches!(mc.value, CellValue::Empty)
+                                            })
+                                            || self
+                                                .workbook
+                                                .cell(sheet_id, cref)
+                                                .ok()
+                                                .is_some_and(|s| !s.input.is_empty());
+                                        if has_content {
+                                            match self.workbook.edit_cell(
+                                                sheet_id,
+                                                cref,
+                                                "",
+                                                CalculationOptions::default(),
+                                            ) {
+                                                Ok(m) => {
+                                                    changed_acc =
+                                                        changed_acc.saturating_add(m.changed.len());
+                                                    cycle_acc = cycle_acc
+                                                        .saturating_add(m.cycle_cells.len());
+                                                }
+                                                Err(e) => {
+                                                    clear_err = Some(Box::new((
+                                                        anchor.clone(),
+                                                        map_xlsx_error(&e),
+                                                    )));
+                                                    break 'clear_loop;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                match clear_err {
+                                    Some(err) => Err(err),
+                                    None => Ok((changed_acc, cycle_acc)),
+                                }
+                            }
+                        }
+                        Err(_) => Err(Box::new((
+                            anchor,
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Invalid A1 cell range",
+                            ),
+                        ))),
+                    }
+                }
                 OfficeEditOperation::XlsxSetRangeNumberFormat {
                     sheet_index,
                     range_a1,
                     format_pattern,
                 } => {
-                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     let sheet_id = SheetId(*sheet_index as u32);
                     let mutation = parse_number_format_mutation(format_pattern);
-                    match CellRange::parse_a1(range_a1) {
+                    match CellRange::parse_a1(clean_range) {
                         Ok(range) => self
                             .workbook
                             .set_range_number_format(
@@ -547,7 +632,8 @@ impl XlsxEngineSession {
                     sheet_index,
                     range_a1,
                 } => {
-                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
                         Ok(sheet_id_str) => self.run_xlsx_batch_step(
                             anchor,
@@ -555,7 +641,7 @@ impl XlsxEngineSession {
                                 "op": "mergeCells",
                                 "target": {
                                     "sheetId": sheet_id_str,
-                                    "range": { "kind": "a1", "a1": range_a1 },
+                                    "range": { "kind": "a1", "a1": clean_range },
                                 },
                             }),
                         ),
@@ -566,7 +652,8 @@ impl XlsxEngineSession {
                     sheet_index,
                     range_a1,
                 } => {
-                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
                         Ok(sheet_id_str) => self.run_xlsx_batch_step(
                             anchor,
@@ -574,7 +661,7 @@ impl XlsxEngineSession {
                                 "op": "unmergeCells",
                                 "target": {
                                     "sheetId": sheet_id_str,
-                                    "range": { "kind": "a1", "a1": range_a1 },
+                                    "range": { "kind": "a1", "a1": clean_range },
                                 },
                             }),
                         ),
@@ -592,7 +679,8 @@ impl XlsxEngineSession {
                     horizontal_align,
                     wrap_text,
                 } => {
-                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
                         Ok(sheet_id_str) => {
                             let mut patch = serde_json::Map::new();
@@ -644,7 +732,7 @@ impl XlsxEngineSession {
                                     "op": "patchStyle",
                                     "target": {
                                         "sheetId": sheet_id_str,
-                                        "range": { "kind": "a1", "a1": range_a1 },
+                                        "range": { "kind": "a1", "a1": clean_range },
                                     },
                                     "patch": patch,
                                 }),
@@ -658,7 +746,8 @@ impl XlsxEngineSession {
                     range_a1,
                     enabled,
                 } => {
-                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
                         Ok(sheet_id_str) => self.run_xlsx_batch_step(
                             anchor,
@@ -666,7 +755,7 @@ impl XlsxEngineSession {
                                 "op": "setAutoFilter",
                                 "target": {
                                     "sheetId": sheet_id_str,
-                                    "range": { "kind": "a1", "a1": range_a1 },
+                                    "range": { "kind": "a1", "a1": clean_range },
                                 },
                                 "enabled": *enabled,
                             }),
@@ -679,7 +768,8 @@ impl XlsxEngineSession {
                     range_a1,
                     before,
                 } => {
-                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
                         Ok(sheet_id_str) => self.run_xlsx_batch_step(
                             anchor,
@@ -687,7 +777,7 @@ impl XlsxEngineSession {
                                 "op": "insertRows",
                                 "target": {
                                     "sheetId": sheet_id_str,
-                                    "range": { "kind": "a1", "a1": range_a1 },
+                                    "range": { "kind": "a1", "a1": clean_range },
                                 },
                                 "position": if *before { "before" } else { "after" },
                             }),
@@ -700,7 +790,8 @@ impl XlsxEngineSession {
                     range_a1,
                     before,
                 } => {
-                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
                         Ok(sheet_id_str) => self.run_xlsx_batch_step(
                             anchor,
@@ -708,7 +799,7 @@ impl XlsxEngineSession {
                                 "op": "insertColumns",
                                 "target": {
                                     "sheetId": sheet_id_str,
-                                    "range": { "kind": "a1", "a1": range_a1 },
+                                    "range": { "kind": "a1", "a1": clean_range },
                                 },
                                 "position": if *before { "before" } else { "after" },
                             }),
@@ -721,8 +812,9 @@ impl XlsxEngineSession {
                     range_a1,
                     ascending,
                 } => {
-                    let anchor = format!("sheet-{}:{range_a1}", sheet_index + 1);
-                    self.sort_xlsx_range(*sheet_index, range_a1, *ascending, anchor)
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+                    self.sort_xlsx_range(*sheet_index, clean_range, *ascending, anchor)
                 }
                 _ => Err(Box::new((
                     String::new(),
@@ -1086,4 +1178,12 @@ fn format_number(value: f64) -> String {
     } else {
         format!("{value}")
     }
+}
+
+fn strip_sheet_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .rsplit_once('!')
+        .map(|(_, coord)| coord.trim())
+        .unwrap_or(trimmed)
 }

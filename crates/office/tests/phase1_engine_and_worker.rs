@@ -982,3 +982,177 @@ fn history_undo_redo_markdown_export_ttc_font_unpacking_and_vsdx_reserved_work()
     assert_eq!(vsdx_snap.engine, OfficeEngineFamily::VsdxReserved);
     assert_eq!(vsdx_snap.detected_extension, "vsdx");
 }
+
+#[test]
+fn non_paraid_docx_table_indexing_alignment_row_ops_and_xlsx_clear_range_work() {
+    // 1. Build a valid OOXML DOCX without w14:paraId attributes containing a table between paragraphs.
+    let docx_parts = vec![
+        (
+            "[Content_Types].xml".to_owned(),
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#
+                .to_vec(),
+        ),
+        (
+            "_rels/.rels".to_owned(),
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#
+                .to_vec(),
+        ),
+        (
+            "word/document.xml".to_owned(),
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Lead Title</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Col A</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Col B</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Val 1</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Val 2</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p><w:r><w:t>Post Table Summary</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#
+                .to_vec(),
+        ),
+    ];
+    let raw_docx = betteroffice_opc::rezip_parts(&docx_parts).unwrap();
+    let mut session = OfficeDocumentSession::open_bytes(
+        None,
+        Some("table_no_paraid.docx".to_owned()),
+        None,
+        raw_docx,
+        false,
+        None,
+    )
+    .expect("open non-paraId docx");
+
+    let outline = session.read_outline(0, 50).expect("read outline");
+    assert_eq!(outline.docx_blocks.len(), 3);
+    // Block 0: p0, Block 1: table:0 (cells p1..p4), Block 2: p5 (NOT p1!)
+    match &outline.docx_blocks[1] {
+        vibex_core::OfficeDocxFlowBlock::Table { anchor, rows } => {
+            assert_eq!(anchor, "table:0");
+            assert_eq!(rows[0][0].para_anchor.as_deref(), Some("p1"));
+            assert_eq!(rows[1][1].para_anchor.as_deref(), Some("p4"));
+        }
+        other => panic!("expected table block, got {other:?}"),
+    }
+    match &outline.docx_blocks[2] {
+        vibex_core::OfficeDocxFlowBlock::Paragraph { anchor, text, .. } => {
+            assert_eq!(anchor, "p5");
+            assert_eq!(text, "Post Table Summary");
+        }
+        other => panic!("expected post-table paragraph p5, got {other:?}"),
+    }
+
+    let v0 = session.snapshot().unwrap().doc_version;
+    let outcome = session
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v0,
+            operations: vec![
+                OfficeEditOperation::DocxReplaceParagraphText {
+                    paragraph_index: 5,
+                    text: "Updated Post-Table Conclusion".to_owned(),
+                },
+                OfficeEditOperation::DocxFormatParagraph {
+                    anchor: "p0".to_owned(),
+                    bold: Some(true),
+                    italic: None,
+                    underline: None,
+                    strike: None,
+                    alignment: Some("center".to_owned()),
+                },
+                OfficeEditOperation::DocxAddTableRow {
+                    table_anchor: "table:0".to_owned(),
+                    after_row: Some(1),
+                },
+            ],
+        })
+        .expect("apply non-paraId edits");
+    assert!(outcome.applied, "refusal: {:?}", outcome.refusal);
+
+    let updated = session.read_outline(0, 50).unwrap();
+    match &updated.docx_blocks[0] {
+        vibex_core::OfficeDocxFlowBlock::Paragraph {
+            bold, alignment, ..
+        } => {
+            assert!(*bold);
+            assert_eq!(alignment.as_deref(), Some("center"));
+        }
+        other => panic!("unexpected block 0: {other:?}"),
+    }
+    match &updated.docx_blocks[1] {
+        vibex_core::OfficeDocxFlowBlock::Table { rows, .. } => {
+            assert_eq!(rows.len(), 3, "row should have been added to table:0");
+        }
+        other => panic!("unexpected block 1: {other:?}"),
+    }
+    assert!(
+        session
+            .export_markdown()
+            .unwrap()
+            .contains("Updated Post-Table Conclusion")
+    );
+
+    // 2. XlsxClearRange clears cells and recalculates dependent formulas.
+    let mut wb =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Xlsx, None, None).unwrap();
+    let wv0 = wb.snapshot().unwrap().doc_version;
+    let seeded = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: wv0,
+            operations: vec![
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "Sheet1!A1".to_owned(),
+                    input: "40".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "Sheet1!A2".to_owned(),
+                    input: "60".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "A3".to_owned(),
+                    input: "=SUM(A1:A2)".to_owned(),
+                },
+            ],
+        })
+        .unwrap();
+    assert!(seeded.applied);
+
+    let vp_before = wb
+        .read_xlsx_viewport(0, 0, 0, 10, 4, Some("Sheet1!A1:A2"))
+        .unwrap();
+    assert_eq!(
+        vp_before.selection_stats.as_ref().and_then(|s| s.sum),
+        Some(100.0)
+    );
+
+    let cleared = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: seeded.doc_version,
+            operations: vec![OfficeEditOperation::XlsxClearRange {
+                sheet_index: 0,
+                range_a1: "Sheet1!A1:A2".to_owned(),
+            }],
+        })
+        .unwrap();
+    assert!(cleared.applied);
+    let vp_after = wb.read_xlsx_viewport(0, 0, 0, 10, 4, None).unwrap();
+    let sum_cell = vp_after.cells.iter().find(|c| c.a1 == "A3").unwrap();
+    assert_eq!(sum_cell.display_value, "0");
+}

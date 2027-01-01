@@ -25,6 +25,7 @@ use vibex_office_ui::{
     OfficeActiveSelection, OfficeBridge, OfficeContentPhase, OfficeInteractionMode,
     OfficePreparedMetafile, OfficePreparedProposalDiff, OfficeRenderedPageEntry, OfficeReviewNote,
     OfficeSurfaceMode, OfficeUiCommand, OfficeUiSnapshot, PtrEqArc,
+    compute_viewport_selection_stats, parse_a1_cell_zero_based,
 };
 
 use crate::session::detach;
@@ -300,9 +301,7 @@ pub(crate) fn spawn_mobile_office_controller(
             match cmd {
                 OfficeUiCommand::SetInteractionMode(mode) => {
                     state.interaction_mode = mode;
-                    if mode == OfficeInteractionMode::Review {
-                        state.review_drawer_open = true;
-                    }
+                    state.review_drawer_open = mode == OfficeInteractionMode::Review;
                     push_next(&bridge, &mut state);
                 }
                 OfficeUiCommand::SetDocxLayout(layout) => {
@@ -543,30 +542,33 @@ pub(crate) fn spawn_mobile_office_controller(
                 OfficeUiCommand::SheetViewportChanged {
                     sheet_index,
                     row_start,
+                    col_start,
                     row_count,
+                    col_count,
                 } => {
-                    let cur_start = state
+                    let (cur_row_start, cur_col_start) = state
                         .xlsx_viewport
                         .as_ref()
-                        .map(|v| v.row_start)
-                        .unwrap_or(0);
+                        .map(|v| (v.row_start, v.col_start))
+                        .unwrap_or((0, 0));
                     if (sheet_index != state.active_sheet_index
-                        || row_start.abs_diff(cur_start) >= 20)
+                        || row_start.abs_diff(cur_row_start) >= 18
+                        || col_start.abs_diff(cur_col_start) >= 6)
                         && let Some(sid) = active_session.clone()
                     {
                         let b = Arc::clone(&office_backend);
                         let sel = state.selection.as_ref().map(|s| s.anchor.clone());
                         let (clamped_rows, clamped_cols) = clamp_xlsx_viewport_dimensions(
                             row_count.max(MOBILE_XLSX_ROW_WINDOW),
-                            MOBILE_XLSX_COL_WINDOW,
+                            col_count.max(MOBILE_XLSX_COL_WINDOW),
                         );
-                        if let Ok(Ok(vp)) = crate::runtime::handle()
+                        if let Ok(Ok(mut vp)) = crate::runtime::handle()
                             .spawn(async move {
                                 b.read_xlsx_viewport(ReadXlsxViewportRequest {
                                     session_id: sid,
                                     sheet_index,
                                     row_start,
-                                    col_start: 0,
+                                    col_start,
                                     row_count: clamped_rows,
                                     col_count: clamped_cols,
                                     selection_range_a1: sel,
@@ -575,6 +577,12 @@ pub(crate) fn spawn_mobile_office_controller(
                             })
                             .await
                         {
+                            if vp.selection_stats.is_none()
+                                && let Some(sel) = state.selection.as_ref()
+                            {
+                                vp.selection_stats =
+                                    compute_viewport_selection_stats(&vp, &sel.anchor);
+                            }
                             state.xlsx_viewport = Some(PtrEqArc::new(vp));
                             push_next(&bridge, &mut state);
                         }
@@ -607,6 +615,12 @@ pub(crate) fn spawn_mobile_office_controller(
                     formula_or_raw,
                     editable,
                 } => {
+                    let is_xlsx = state.document.as_ref().is_some_and(|d| {
+                        matches!(
+                            d.engine,
+                            OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly
+                        )
+                    });
                     let mut raw = formula_or_raw.or_else(|| {
                         state
                             .outline
@@ -614,7 +628,15 @@ pub(crate) fn spawn_mobile_office_controller(
                             .and_then(|o| o.items.iter().find(|it| it.anchor == anchor))
                             .and_then(|it| it.excerpt.clone())
                     });
-                    if raw.is_none()
+                    if is_xlsx {
+                        if let Some(vp_arc) = state.xlsx_viewport.as_ref()
+                            && let Some(stats) = compute_viewport_selection_stats(vp_arc, &anchor)
+                        {
+                            let mut next_vp = (**vp_arc).clone();
+                            next_vp.selection_stats = Some(stats);
+                            state.xlsx_viewport = Some(PtrEqArc::new(next_vp));
+                        }
+                    } else if raw.is_none()
                         && editable
                         && let Some(sid) = active_session.clone()
                     {
@@ -921,6 +943,9 @@ pub(crate) fn spawn_mobile_office_controller(
                                 .as_ref()
                                 .is_some_and(|d| d.access_mode.allows_in_place_save()),
                         });
+                        let (r0, c0) =
+                            parse_a1_cell_zero_based(trimmed.split(':').next().unwrap_or(&trimmed))
+                                .unwrap_or((0, 0));
                         let b = Arc::clone(&office_backend);
                         let (row_count, col_count) = clamp_xlsx_viewport_dimensions(
                             MOBILE_XLSX_ROW_WINDOW,
@@ -931,8 +956,8 @@ pub(crate) fn spawn_mobile_office_controller(
                                 b.read_xlsx_viewport(ReadXlsxViewportRequest {
                                     session_id: sid,
                                     sheet_index: sheet_idx,
-                                    row_start: 0,
-                                    col_start: 0,
+                                    row_start: r0.saturating_sub(4),
+                                    col_start: c0.saturating_sub(3),
                                     row_count,
                                     col_count,
                                     selection_range_a1: Some(anchor),

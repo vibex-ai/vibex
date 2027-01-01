@@ -7,11 +7,11 @@
 //! [`vibex_office::OfficeService`] for external files and isolated harnesses).
 
 use std::{
+    collections::VecDeque,
     io::{self},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, OnceLock},
-    time::Duration,
 };
 
 use futures_channel::mpsc::unbounded;
@@ -40,7 +40,7 @@ use vibex_office_ui::{
     OfficeGitDiffTab, OfficeInteractionMode, OfficeMetafileBackdrop, OfficePptxViewLayout,
     OfficePreparedMetafile, OfficePreparedProposalDiff, OfficeRenderedPageEntry,
     OfficeReviewFilter, OfficeReviewNote, OfficeSurfaceMode, OfficeUiCommand, OfficeUiSnapshot,
-    OfficeWorkbenchRoot, PtrEqArc,
+    OfficeWorkbenchRoot, PtrEqArc, compute_viewport_selection_stats, parse_a1_cell_zero_based,
 };
 
 use crate::locale;
@@ -52,7 +52,6 @@ const DEFAULT_RENDER_SCALE: f32 = 1.5;
 const INITIAL_OUTLINE_LIMIT: usize = 250;
 const INITIAL_XLSX_ROW_WINDOW: u32 = 120;
 const INITIAL_XLSX_COL_WINDOW: u32 = 32;
-const AUTOSAVE_DEBOUNCE_MS: u64 = 900;
 
 /// Events emitted from [`OfficeSurface`] up to `CodeWorkbench` for chat
 /// context grounding (`@path#anchor`) and targeted Agent/Bot edit prompts.
@@ -582,19 +581,6 @@ fn parse_slide_index_from_anchor(anchor: &str) -> Option<usize> {
     Some(one_based.saturating_sub(1))
 }
 
-fn parse_a1_first_row_zero_based(a1: &str) -> Option<u32> {
-    let head = a1.split(':').next()?.trim().trim_start_matches('$');
-    let after_letters = head
-        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-        .trim_start_matches('$');
-    let digits: String = after_letters
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    let one_based: u32 = digits.parse().ok()?;
-    Some(one_based.saturating_sub(1))
-}
-
 struct OfficeNshHostState {
     nsh_view: Entity<nsh_platform_gpui::AppView>,
     bridge: Arc<OfficeBridge>,
@@ -720,11 +706,16 @@ pub struct OfficeSurface {
     status_notice: Option<String>,
     busy: bool,
 
+    docx_pages_stale: bool,
+    edit_in_flight: bool,
+    queued_edit_batches: VecDeque<Vec<OfficeEditOperation>>,
+    last_local_applied_version: Option<String>,
+    known_fs_revisions: VecDeque<String>,
+
     snapshot_dirty: bool,
     nsh_host: Option<OfficeNshHostState>,
     _active_task: Option<Task<()>>,
     _updates_task: Option<Task<()>>,
-    _autosave_task: Option<Task<()>>,
 }
 
 impl Drop for OfficeSurface {
@@ -875,12 +866,29 @@ impl OfficeSurface {
             edit_refusal: None,
             status_notice: None,
             busy: false,
+            docx_pages_stale: false,
+            edit_in_flight: false,
+            queued_edit_batches: VecDeque::new(),
+            last_local_applied_version: None,
+            known_fs_revisions: VecDeque::new(),
             snapshot_dirty: true,
             nsh_host: None,
             _active_task: None,
             _updates_task: None,
-            _autosave_task: None,
         }
+    }
+
+    fn remember_fs_revision(&mut self, fs_rev: Option<&str>) {
+        let Some(rev) = fs_rev.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.known_fs_revisions.iter().any(|r| r == rev) {
+            return;
+        }
+        if self.known_fs_revisions.len() >= 12 {
+            self.known_fs_revisions.pop_front();
+        }
+        self.known_fs_revisions.push_back(rev.to_owned());
     }
 
     pub fn physical_observation(&self) -> OfficePhysicalObservation {
@@ -979,8 +987,11 @@ impl OfficeSurface {
     /// Notifies an open Office tab that the underlying workspace file changed
     /// on disk (`notify` watcher or external Agent write).
     ///
-    /// Clean sessions with zero pending proposals reload seamlessly; dirty
-    /// sessions or sessions with unreviewed proposals surface the conflict banner.
+    /// Watcher events caused by our own atomic saves (`fs_revision` matches the
+    /// session's current or recently saved `fs_revision`) are ignored completely.
+    /// Genuine external disk edits reload seamlessly in place when clean (without
+    /// flashing `Loading` or resetting scroll/page/sheet), or surface the
+    /// conflict banner when unsaved edits or pending proposals exist.
     pub fn notify_disk_changed(&mut self, cx: &mut Context<Self>) {
         if self.mode == OfficeSurfaceMode::GitDiff {
             if let (Some(ws), Some(path)) = (self.workspace_id.clone(), self.request_path.clone()) {
@@ -988,19 +999,97 @@ impl OfficeSurface {
             }
             return;
         }
-        let has_unsaved_or_pending = self.document.as_ref().is_some_and(|doc| {
-            doc.dirty
-                || doc
-                    .proposals
-                    .iter()
-                    .any(|p| p.status == OfficeProposalStatus::Pending)
-        });
+
+        if let Some(local_path) = self.local_path.clone() {
+            let probe = gpui_tokio::Tokio::spawn(cx, async move {
+                vibex_office::compute_path_fs_revision(&local_path)
+            });
+            cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                let Ok(disk_rev) = probe.await else {
+                    return;
+                };
+                let _ = entity.update(cx, |this, cx| {
+                    if let Some(ref rev) = disk_rev {
+                        let matches_current = this
+                            .document
+                            .as_ref()
+                            .and_then(|d| d.fs_revision.as_deref())
+                            == Some(rev.as_str());
+                        let matches_known = this.known_fs_revisions.iter().any(|r| r == rev);
+                        if matches_current || matches_known {
+                            return;
+                        }
+                    }
+                    this.apply_verified_external_disk_change(cx);
+                });
+            })
+            .detach();
+        } else {
+            self.apply_verified_external_disk_change(cx);
+        }
+    }
+
+    fn apply_verified_external_disk_change(&mut self, cx: &mut Context<Self>) {
+        let has_unsaved_or_pending = self.edit_in_flight
+            || !self.queued_edit_batches.is_empty()
+            || self.document.as_ref().is_some_and(|doc| {
+                doc.dirty
+                    || doc
+                        .proposals
+                        .iter()
+                        .any(|p| p.status == OfficeProposalStatus::Pending)
+            });
         if has_unsaved_or_pending {
             self.external_disk_conflict = true;
             self.mark_dirty(cx);
         } else {
-            self.open_or_reload(false, cx);
+            self.reload_clean_from_disk_preserving_view(cx);
         }
+    }
+
+    fn reload_clean_from_disk_preserving_view(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.request_path.clone() else {
+            return;
+        };
+        self.generation = self.generation.saturating_add(1).max(1);
+        let generation = self.generation;
+        self.external_disk_conflict = false;
+
+        let previous_session = self.active_session_id.take();
+        let driver = self.driver.clone();
+        let workspace_id = self.workspace_id.clone();
+        let keep_page = self.active_page_or_slide;
+        let keep_sheet = self.active_sheet_index;
+
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            if let Some(old_id) = previous_session {
+                let _ = driver.close_session(old_id).await;
+            }
+            let doc = driver
+                .open_session(OpenOfficeSessionRequest {
+                    workspace_id,
+                    path,
+                    instantiate_from_template: false,
+                })
+                .await?;
+            hydrate_stage_for_snapshot(&driver, doc, keep_page, keep_sheet, None).await
+        });
+
+        self._active_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let Ok(Ok(bundle)) = runner.await else {
+                return;
+            };
+            let _ = entity.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.active_session_id = Some(bundle.document.session_id.clone());
+                this.remember_fs_revision(bundle.document.fs_revision.as_deref());
+                this.apply_hydrated_bundle(bundle);
+                this.phase = OfficeContentPhase::Ready;
+                this.mark_dirty(cx);
+            });
+        }));
     }
 
     fn mark_dirty(&mut self, cx: &mut Context<Self>) {
@@ -1089,11 +1178,14 @@ impl OfficeSurface {
         let version_changed = prev_version.as_deref() != Some(incoming.doc_version.as_str());
         let proposals_changed = next_pending != prev_pending
             || self.document.as_ref().map(|d| d.proposals.len()) != Some(incoming.proposals.len());
+        let already_handled_locally =
+            self.last_local_applied_version.as_deref() == Some(incoming.doc_version.as_str());
 
+        self.remember_fs_revision(incoming.fs_revision.as_deref());
         self.document = Some(PtrEqArc::new(incoming.clone()));
         self.mark_dirty(cx);
 
-        if version_changed || proposals_changed {
+        if proposals_changed || (version_changed && !already_handled_locally) {
             self.rehydrate_current_session(incoming, cx);
         }
     }
@@ -1244,6 +1336,10 @@ impl OfficeSurface {
         if pending_exists && !self.review_drawer_open {
             self.review_drawer_open = true;
         }
+        if let Some(rev) = self.document.as_ref().and_then(|d| d.fs_revision.clone()) {
+            self.remember_fs_revision(Some(&rev));
+        }
+        self.docx_pages_stale = false;
     }
 
     fn load_git_diff(
@@ -1331,7 +1427,8 @@ impl OfficeSurface {
         self.generation = self.generation.saturating_add(1).max(1);
         self._active_task = None;
         self._updates_task = None;
-        self._autosave_task = None;
+        self.edit_in_flight = false;
+        self.queued_edit_batches.clear();
         if let Some(old_host) = self.nsh_host.take() {
             old_host.nsh_view.read(cx).stop();
         }
@@ -1393,14 +1490,16 @@ impl OfficeSurface {
         match cmd {
             OfficeUiCommand::SetInteractionMode(mode) => {
                 self.interaction_mode = mode;
-                if mode == OfficeInteractionMode::Review {
-                    self.review_drawer_open = true;
-                }
+                self.review_drawer_open = mode == OfficeInteractionMode::Review;
                 self.mark_dirty(cx);
             }
             OfficeUiCommand::SetDocxLayout(layout) => {
                 self.docx_layout = layout;
                 if layout == OfficeDocxViewLayout::PrintPages {
+                    if self.docx_pages_stale {
+                        self.rendered_pages = PtrEqArc::from_arc(Arc::from([]));
+                        self.docx_pages_stale = false;
+                    }
                     for idx in 0..4 {
                         self.ensure_page_or_slide_rendered(idx, cx);
                     }
@@ -1553,26 +1652,40 @@ impl OfficeSurface {
             }
             OfficeUiCommand::SelectSheet(sheet_index) => {
                 self.active_sheet_index = sheet_index;
-                self.fetch_xlsx_viewport(sheet_index, 0, INITIAL_XLSX_ROW_WINDOW, None, cx);
+                self.fetch_xlsx_viewport(
+                    sheet_index,
+                    0,
+                    0,
+                    INITIAL_XLSX_ROW_WINDOW,
+                    INITIAL_XLSX_COL_WINDOW,
+                    None,
+                    cx,
+                );
                 self.mark_dirty(cx);
             }
             OfficeUiCommand::SheetViewportChanged {
                 sheet_index,
                 row_start,
+                col_start,
                 row_count,
+                col_count,
             } => {
-                let current_start = self
+                let (current_row_start, current_col_start) = self
                     .xlsx_viewport
                     .as_ref()
-                    .map(|v| v.row_start)
-                    .unwrap_or(0);
-                if sheet_index != self.active_sheet_index || row_start.abs_diff(current_start) >= 25
+                    .map(|v| (v.row_start, v.col_start))
+                    .unwrap_or((0, 0));
+                if sheet_index != self.active_sheet_index
+                    || row_start.abs_diff(current_row_start) >= 18
+                    || col_start.abs_diff(current_col_start) >= 6
                 {
                     let sel = self.selection.as_ref().map(|s| s.anchor.clone());
                     self.fetch_xlsx_viewport(
                         sheet_index,
                         row_start,
+                        col_start,
                         row_count.max(INITIAL_XLSX_ROW_WINDOW),
+                        col_count.max(INITIAL_XLSX_COL_WINDOW),
                         sel,
                         cx,
                     );
@@ -1585,12 +1698,7 @@ impl OfficeSurface {
                 editable,
             } => {
                 let engine = self.document.as_ref().map(|d| d.engine);
-                let seeded_raw = formula_or_raw.or_else(|| {
-                    self.outline
-                        .as_ref()
-                        .and_then(|o| o.items.iter().find(|it| it.anchor == anchor))
-                        .and_then(|it| it.excerpt.clone())
-                });
+                let seeded_raw = formula_or_raw.or_else(|| self.lookup_cached_anchor_raw(&anchor));
                 self.selection = Some(OfficeActiveSelection {
                     anchor: anchor.clone(),
                     label,
@@ -1601,23 +1709,23 @@ impl OfficeSurface {
                     engine,
                     Some(OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly)
                 ) {
-                    let row_start = self
-                        .xlsx_viewport
-                        .as_ref()
-                        .map(|v| v.row_start)
-                        .unwrap_or(0);
-                    let row_count = self
-                        .xlsx_viewport
-                        .as_ref()
-                        .map(|v| v.row_count)
-                        .unwrap_or(INITIAL_XLSX_ROW_WINDOW);
-                    self.fetch_xlsx_viewport(
-                        self.active_sheet_index,
-                        row_start,
-                        row_count,
-                        Some(anchor),
-                        cx,
-                    );
+                    if let Some(vp_arc) = self.xlsx_viewport.as_ref() {
+                        if let Some(stats) = compute_viewport_selection_stats(vp_arc, &anchor) {
+                            let mut next_vp = (**vp_arc).clone();
+                            next_vp.selection_stats = Some(stats);
+                            self.xlsx_viewport = Some(PtrEqArc::new(next_vp));
+                        } else if anchor.contains(':') {
+                            self.fetch_xlsx_viewport(
+                                self.active_sheet_index,
+                                vp_arc.row_start,
+                                vp_arc.col_start,
+                                vp_arc.row_count,
+                                vp_arc.col_count,
+                                Some(anchor),
+                                cx,
+                            );
+                        }
+                    }
                 } else if seeded_raw.is_none()
                     && editable
                     && matches!(
@@ -1811,15 +1919,18 @@ impl OfficeSurface {
                 }
             }
             OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => {
-                if let Some((sheet_name, _cell)) = anchor.split_once('!')
+                if let Some((sheet_name, cell_part)) = anchor.split_once('!')
                     && let OfficeFormatSummary::Xlsx(x) = &doc.summary
                     && let Some(idx) = x.sheets.iter().position(|s| s.name == sheet_name)
                 {
+                    let (r0, c0) = parse_a1_cell_zero_based(cell_part).unwrap_or((0, 0));
                     self.active_sheet_index = idx;
                     self.fetch_xlsx_viewport(
                         idx,
-                        0,
+                        r0.saturating_sub(5),
+                        c0.saturating_sub(4),
                         INITIAL_XLSX_ROW_WINDOW,
+                        INITIAL_XLSX_COL_WINDOW,
                         Some(anchor.to_owned()),
                         cx,
                     );
@@ -1880,19 +1991,21 @@ impl OfficeSurface {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fetch_xlsx_viewport(
         &mut self,
         sheet_index: usize,
         row_start: u32,
+        col_start: u32,
         row_count: u32,
+        col_count: u32,
         selection_range_a1: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(session_id) = self.active_session_id.clone() else {
             return;
         };
-        let (clamped_rows, clamped_cols) =
-            clamp_xlsx_viewport_dimensions(row_count, INITIAL_XLSX_COL_WINDOW);
+        let (clamped_rows, clamped_cols) = clamp_xlsx_viewport_dimensions(row_count, col_count);
         let driver = self.driver.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             driver
@@ -1900,7 +2013,7 @@ impl OfficeSurface {
                     session_id,
                     sheet_index,
                     row_start,
-                    col_start: 0,
+                    col_start,
                     row_count: clamped_rows,
                     col_count: clamped_cols,
                     selection_range_a1,
@@ -1912,8 +2025,34 @@ impl OfficeSurface {
                 return;
             };
             let _ = entity.update(cx, |this, cx| match outcome {
-                Ok(viewport) => {
+                Ok(mut viewport) => {
                     if this.active_sheet_index == viewport.sheet_index {
+                        if viewport.selection_stats.is_none()
+                            && let Some(sel) = this.selection.as_ref()
+                        {
+                            viewport.selection_stats =
+                                compute_viewport_selection_stats(&viewport, &sel.anchor);
+                        }
+                        if let Some(sel) = this.selection.as_mut()
+                            && let Some((r, c)) = parse_a1_cell_zero_based(
+                                sel.anchor.split(':').next().unwrap_or(&sel.anchor),
+                            )
+                            && let Some(found) = viewport
+                                .cells
+                                .iter()
+                                .find(|cell| cell.row == r && cell.col == c)
+                        {
+                            sel.formula_or_raw = found
+                                .formula
+                                .clone()
+                                .or_else(|| {
+                                    (!found.raw_input.is_empty()).then(|| found.raw_input.clone())
+                                })
+                                .or_else(|| {
+                                    (!found.display_value.is_empty())
+                                        .then(|| found.display_value.clone())
+                                });
+                        }
                         this.xlsx_viewport = Some(PtrEqArc::new(viewport));
                         this.mark_dirty(cx);
                     }
@@ -2034,7 +2173,7 @@ impl OfficeSurface {
                 this.busy = false;
                 match outcome {
                     Ok(Ok(next_doc)) => {
-                        this.schedule_debounced_autosave_if_eligible(&next_doc, cx);
+                        this.last_local_applied_version = Some(next_doc.doc_version.clone());
                         this.rehydrate_current_session(next_doc, cx);
                     }
                     Ok(Err(err)) => {
@@ -2079,97 +2218,388 @@ impl OfficeSurface {
         .detach();
     }
 
+    fn lookup_cached_anchor_raw(&self, anchor: &str) -> Option<String> {
+        if let Some(outline) = self.outline.as_ref() {
+            for block in &outline.docx_blocks {
+                match block {
+                    vibex_core::OfficeDocxFlowBlock::Paragraph {
+                        anchor: a, text, ..
+                    } if a == anchor => {
+                        return Some(text.clone());
+                    }
+                    vibex_core::OfficeDocxFlowBlock::Table { rows, .. } => {
+                        for row in rows {
+                            for cell in row {
+                                if cell.para_anchor.as_deref() == Some(anchor) {
+                                    return Some(cell.text.clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(it) = outline.items.iter().find(|it| it.anchor == anchor)
+                && it.excerpt.is_some()
+            {
+                return it.excerpt.clone();
+            }
+        }
+        if let Some(vp) = self.xlsx_viewport.as_ref()
+            && let Some((r, c)) =
+                parse_a1_cell_zero_based(anchor.split(':').next().unwrap_or(anchor))
+            && let Some(cell) = vp.cells.iter().find(|cell| cell.row == r && cell.col == c)
+        {
+            return cell
+                .formula
+                .clone()
+                .or_else(|| (!cell.raw_input.is_empty()).then(|| cell.raw_input.clone()))
+                .or_else(|| (!cell.display_value.is_empty()).then(|| cell.display_value.clone()));
+        }
+        None
+    }
+
     fn apply_direct_edits(&mut self, operations: Vec<OfficeEditOperation>, cx: &mut Context<Self>) {
         if operations.is_empty() {
             return;
         }
-        let (Some(session_id), Some(expect_version)) = (
+        for op in &operations {
+            if let OfficeEditOperation::XlsxSetAutoFilter { enabled, .. } = op {
+                self.auto_filter_enabled = *enabled;
+            }
+        }
+        self.edit_refusal = None;
+        self.queued_edit_batches.push_back(operations);
+        if !self.edit_in_flight {
+            self.pump_next_edit_batch(cx);
+        }
+    }
+
+    fn pump_next_edit_batch(&mut self, cx: &mut Context<Self>) {
+        if self.edit_in_flight {
+            return;
+        }
+        let Some(operations) = self.queued_edit_batches.pop_front() else {
+            return;
+        };
+        let (Some(session_id), Some(expect_version), Some(engine)) = (
             self.active_session_id.clone(),
             self.document.as_ref().map(|d| d.doc_version.clone()),
+            self.document.as_ref().map(|d| d.engine),
         ) else {
+            self.queued_edit_batches.clear();
             return;
         };
 
-        // Track sheet count & auto-filter adjustments.
+        self.edit_in_flight = true;
+
         let deleting_sheet = operations
             .iter()
             .any(|op| matches!(op, OfficeEditOperation::XlsxDeleteSheet { .. }));
         let adding_sheet = operations
             .iter()
             .any(|op| matches!(op, OfficeEditOperation::XlsxAddSheet { .. }));
-        for op in &operations {
-            if let OfficeEditOperation::XlsxSetAutoFilter { enabled, .. } = op {
-                self.auto_filter_enabled = *enabled;
-            }
+        let renaming_sheet = operations
+            .iter()
+            .any(|op| matches!(op, OfficeEditOperation::XlsxRenameSheet { .. }));
+        let slide_topology_changed = operations.iter().any(|op| {
+            matches!(
+                op,
+                OfficeEditOperation::PptxInsertSlide { .. }
+                    | OfficeEditOperation::PptxDuplicateSlide { .. }
+                    | OfficeEditOperation::PptxDeleteSlide { .. }
+            )
+        });
+        let affected_slide = operations
+            .iter()
+            .find_map(|op| match op {
+                OfficeEditOperation::PptxSetSlideNotes { slide_index, .. }
+                | OfficeEditOperation::PptxReplaceShapeText { slide_index, .. }
+                | OfficeEditOperation::PptxAddTextBox { slide_index, .. }
+                | OfficeEditOperation::PptxAddComment { slide_index, .. }
+                | OfficeEditOperation::PptxPatchShapeStyle { slide_index, .. }
+                | OfficeEditOperation::PptxAddPresetShape { slide_index, .. }
+                | OfficeEditOperation::PptxTransformShape { slide_index, .. }
+                | OfficeEditOperation::PptxDeleteShape { slide_index, .. } => Some(*slide_index),
+                _ => None,
+            })
+            .unwrap_or(self.active_page_or_slide);
+
+        let docx_in_print_pages = self.docx_layout == OfficeDocxViewLayout::PrintPages;
+        let active_page = self.active_page_or_slide;
+        let cur_sheet_idx = self.active_sheet_index;
+        let (vp_row_start, vp_col_start, vp_row_count, vp_col_count) = self
+            .xlsx_viewport
+            .as_ref()
+            .map(|v| (v.row_start, v.col_start, v.row_count, v.col_count))
+            .unwrap_or((0, 0, INITIAL_XLSX_ROW_WINDOW, INITIAL_XLSX_COL_WINDOW));
+        let sel_anchor = self.selection.as_ref().map(|s| s.anchor.clone());
+        let driver = self.driver.clone();
+
+        struct IncrementalEditPatch {
+            outcome: OfficeEditOutcome,
+            next_doc: Option<OfficeDocumentSnapshot>,
+            next_outline: Option<OfficeOutlinePage>,
+            replaced_all_pages: Option<Vec<OfficeRenderedPageEntry>>,
+            single_page_update: Option<OfficeRenderedPageEntry>,
+            next_xlsx_viewport: Option<OfficeSheetViewport>,
+            next_sheet_index: usize,
+            next_page_or_slide: usize,
         }
 
-        self.busy = true;
-        self.edit_refusal = None;
-        self.mark_dirty(cx);
-
-        let driver = self.driver.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let outcome = driver
+            let mut outcome = driver
                 .apply_edits(ApplyOfficeEditsRequest {
                     session_id: session_id.clone(),
                     edit: OfficeEditRequest {
                         expect_version,
-                        operations,
+                        operations: operations.clone(),
                     },
                 })
                 .await?;
-            let snapshot = if outcome.applied {
-                driver.get_session(session_id).await.ok()
-            } else {
-                None
-            };
-            Ok::<(OfficeEditOutcome, Option<OfficeDocumentSnapshot>), BackendError>((
-                outcome, snapshot,
-            ))
+
+            // Transparent single-shot recovery if an asynchronous live snapshot or prior op
+            // advanced `doc_version` by the time this local UI command arrived.
+            if !outcome.applied
+                && outcome
+                    .refusal
+                    .as_ref()
+                    .is_some_and(|r| r.code == vibex_core::office_codes::STALE_VERSION)
+                && let Ok(fresh_doc) = driver.get_session(session_id.clone()).await
+            {
+                outcome = driver
+                    .apply_edits(ApplyOfficeEditsRequest {
+                        session_id: session_id.clone(),
+                        edit: OfficeEditRequest {
+                            expect_version: fresh_doc.doc_version,
+                            operations,
+                        },
+                    })
+                    .await?;
+            }
+
+            if !outcome.applied {
+                return Ok::<IncrementalEditPatch, BackendError>(IncrementalEditPatch {
+                    outcome,
+                    next_doc: None,
+                    next_outline: None,
+                    replaced_all_pages: None,
+                    single_page_update: None,
+                    next_xlsx_viewport: None,
+                    next_sheet_index: cur_sheet_idx,
+                    next_page_or_slide: active_page,
+                });
+            }
+
+            let next_doc = driver.get_session(session_id.clone()).await?;
+            let mut next_outline = None;
+            let mut replaced_all_pages = None;
+            let mut single_page_update = None;
+            let mut next_xlsx_viewport = None;
+            let mut next_sheet_index = cur_sheet_idx;
+            let mut next_page_or_slide = active_page;
+
+            match engine {
+                OfficeEngineFamily::Docx => {
+                    next_outline = driver
+                        .read_outline(ReadOfficeOutlineRequest {
+                            session_id: session_id.clone(),
+                            cursor: 0,
+                            limit: INITIAL_OUTLINE_LIMIT,
+                        })
+                        .await
+                        .ok();
+                    if docx_in_print_pages
+                        && let Ok(img) = driver
+                            .render_page(RenderOfficePageRequest {
+                                session_id,
+                                target: OfficeRenderTarget::DocxPage {
+                                    page_index: active_page,
+                                },
+                                scale: DEFAULT_RENDER_SCALE,
+                            })
+                            .await
+                    {
+                        single_page_update =
+                            Some(OfficeRenderedPageEntry::from_rendered(active_page, &img));
+                    }
+                }
+                OfficeEngineFamily::Pptx => {
+                    if let OfficeFormatSummary::Pptx(p) = &next_doc.summary
+                        && p.slide_count > 0
+                    {
+                        next_page_or_slide = active_page.min(p.slide_count - 1);
+                    }
+                    next_outline = driver
+                        .read_outline(ReadOfficeOutlineRequest {
+                            session_id: session_id.clone(),
+                            cursor: 0,
+                            limit: INITIAL_OUTLINE_LIMIT,
+                        })
+                        .await
+                        .ok();
+                    if slide_topology_changed {
+                        let slide_total = match &next_doc.summary {
+                            OfficeFormatSummary::Pptx(p) => p.slide_count,
+                            _ => 1,
+                        };
+                        let mut pages = Vec::new();
+                        for idx in 0..slide_total.min(12) {
+                            if let Ok(img) = driver
+                                .render_page(RenderOfficePageRequest {
+                                    session_id: session_id.clone(),
+                                    target: OfficeRenderTarget::PptxSlide { slide_index: idx },
+                                    scale: DEFAULT_RENDER_SCALE,
+                                })
+                                .await
+                            {
+                                pages.push(OfficeRenderedPageEntry::from_rendered(idx, &img));
+                            }
+                        }
+                        replaced_all_pages = Some(pages);
+                    } else {
+                        let target_idx = affected_slide.min(next_page_or_slide.max(affected_slide));
+                        if let Ok(img) = driver
+                            .render_page(RenderOfficePageRequest {
+                                session_id,
+                                target: OfficeRenderTarget::PptxSlide {
+                                    slide_index: target_idx,
+                                },
+                                scale: DEFAULT_RENDER_SCALE,
+                            })
+                            .await
+                        {
+                            single_page_update =
+                                Some(OfficeRenderedPageEntry::from_rendered(target_idx, &img));
+                        }
+                    }
+                }
+                OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => {
+                    if let OfficeFormatSummary::Xlsx(x) = &next_doc.summary {
+                        if adding_sheet && !x.sheets.is_empty() {
+                            next_sheet_index = x.sheets.len() - 1;
+                        } else if deleting_sheet && !x.sheets.is_empty() {
+                            next_sheet_index = cur_sheet_idx.min(x.sheets.len() - 1);
+                        }
+                    }
+                    if adding_sheet || deleting_sheet || renaming_sheet {
+                        next_outline = driver
+                            .read_outline(ReadOfficeOutlineRequest {
+                                session_id: session_id.clone(),
+                                cursor: 0,
+                                limit: INITIAL_OUTLINE_LIMIT,
+                            })
+                            .await
+                            .ok();
+                    }
+                    let (r_start, c_start) = if next_sheet_index != cur_sheet_idx {
+                        (0, 0)
+                    } else {
+                        (vp_row_start, vp_col_start)
+                    };
+                    let (clamped_rows, clamped_cols) =
+                        clamp_xlsx_viewport_dimensions(vp_row_count, vp_col_count);
+                    next_xlsx_viewport = driver
+                        .read_xlsx_viewport(ReadXlsxViewportRequest {
+                            session_id,
+                            sheet_index: next_sheet_index,
+                            row_start: r_start,
+                            col_start: c_start,
+                            row_count: clamped_rows,
+                            col_count: clamped_cols,
+                            selection_range_a1: sel_anchor,
+                        })
+                        .await
+                        .ok();
+                }
+                _ => {}
+            }
+
+            Ok(IncrementalEditPatch {
+                outcome,
+                next_doc: Some(next_doc),
+                next_outline,
+                replaced_all_pages,
+                single_page_update,
+                next_xlsx_viewport,
+                next_sheet_index,
+                next_page_or_slide,
+            })
         });
 
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let result = runner.await;
             let _ = entity.update(cx, |this, cx| {
-                this.busy = false;
+                this.edit_in_flight = false;
                 match result {
-                    Ok(Ok((outcome, maybe_doc))) => {
-                        if let Some(refusal) = outcome.refusal {
+                    Ok(Ok(patch)) => {
+                        if let Some(refusal) = patch.outcome.refusal {
                             this.edit_refusal = Some(refusal);
-                        } else if let Some(next_doc) = maybe_doc {
-                            if let OfficeFormatSummary::Xlsx(x) = &next_doc.summary {
-                                if adding_sheet && !x.sheets.is_empty() {
-                                    this.active_sheet_index = x.sheets.len() - 1;
-                                } else if deleting_sheet && !x.sheets.is_empty() {
-                                    this.active_sheet_index =
-                                        this.active_sheet_index.min(x.sheets.len() - 1);
+                            this.queued_edit_batches.clear();
+                        } else if let Some(next_doc) = patch.next_doc {
+                            this.last_local_applied_version = Some(next_doc.doc_version.clone());
+                            this.remember_fs_revision(next_doc.fs_revision.as_deref());
+                            this.active_sheet_index = patch.next_sheet_index;
+                            this.active_page_or_slide = patch.next_page_or_slide;
+
+                            if next_doc.engine == OfficeEngineFamily::Docx
+                                && this.docx_layout == OfficeDocxViewLayout::AdaptiveFlow
+                            {
+                                this.docx_pages_stale = true;
+                            }
+
+                            this.document = Some(PtrEqArc::new(next_doc));
+                            if let Some(outline) = patch.next_outline {
+                                this.outline = Some(PtrEqArc::new(outline));
+                            }
+                            if let Some(all_pages) = patch.replaced_all_pages {
+                                this.rendered_pages = PtrEqArc::from_arc(Arc::from(all_pages));
+                            } else if let Some(updated_page) = patch.single_page_update {
+                                let mut next_pages =
+                                    this.rendered_pages.iter().cloned().collect::<Vec<_>>();
+                                if let Some(slot) = next_pages
+                                    .iter_mut()
+                                    .find(|p| p.index == updated_page.index)
+                                {
+                                    *slot = updated_page;
+                                } else {
+                                    next_pages.push(updated_page);
+                                    next_pages.sort_by_key(|p| p.index);
                                 }
+                                this.rendered_pages = PtrEqArc::from_arc(Arc::from(next_pages));
                             }
-                            if let OfficeFormatSummary::Pptx(p) = &next_doc.summary
-                                && p.slide_count > 0
-                            {
-                                this.active_page_or_slide =
-                                    this.active_page_or_slide.min(p.slide_count - 1);
+                            if let Some(mut vp) = patch.next_xlsx_viewport {
+                                if vp.selection_stats.is_none()
+                                    && let Some(sel) = this.selection.as_ref()
+                                {
+                                    vp.selection_stats =
+                                        compute_viewport_selection_stats(&vp, &sel.anchor);
+                                }
+                                this.xlsx_viewport = Some(PtrEqArc::new(vp));
                             }
-                            if let Some(cur_anchor) =
-                                this.selection.as_ref().map(|s| s.anchor.clone())
-                                && matches!(
-                                    next_doc.engine,
-                                    OfficeEngineFamily::Docx | OfficeEngineFamily::Pptx
-                                )
-                            {
-                                this.fetch_anchor_raw_text(cur_anchor, cx);
+
+                            // Synchronously refresh active selection raw value from updated cache.
+                            let cached_raw = this
+                                .selection
+                                .as_ref()
+                                .and_then(|s| this.lookup_cached_anchor_raw(&s.anchor));
+                            if let (Some(sel), Some(raw)) = (this.selection.as_mut(), cached_raw) {
+                                sel.formula_or_raw = Some(raw);
                             }
-                            this.schedule_debounced_autosave_if_eligible(&next_doc, cx);
-                            this.rehydrate_current_session(next_doc, cx);
                         }
                     }
                     Ok(Err(err)) => {
                         this.status_notice = Some(format!("{}: {}", err.code, err.message));
+                        this.queued_edit_batches.clear();
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        this.queued_edit_batches.clear();
+                    }
                 }
                 this.mark_dirty(cx);
+                if !this.queued_edit_batches.is_empty() {
+                    this.pump_next_edit_batch(cx);
+                }
             });
         })
         .detach();
@@ -2275,8 +2705,11 @@ impl OfficeSurface {
                 .unwrap_or_else(|| "Sheet1".to_owned()),
             _ => return,
         };
-        let row_zero_based = parse_a1_first_row_zero_based(&cell_part).unwrap_or(0);
+        let (row_zero_based, col_zero_based) =
+            parse_a1_cell_zero_based(cell_part.split(':').next().unwrap_or(&cell_part))
+                .unwrap_or((0, 0));
         let row_start = row_zero_based.saturating_sub(5);
+        let col_start = col_zero_based.saturating_sub(4);
         let full_anchor = format!("{sheet_name}!{cell_part}");
         self.active_sheet_index = sheet_idx;
         self.selection = Some(OfficeActiveSelection {
@@ -2288,7 +2721,9 @@ impl OfficeSurface {
         self.fetch_xlsx_viewport(
             sheet_idx,
             row_start,
+            col_start,
             INITIAL_XLSX_ROW_WINDOW,
+            INITIAL_XLSX_COL_WINDOW,
             Some(full_anchor),
             cx,
         );
@@ -2340,7 +2775,7 @@ impl OfficeSurface {
             let _ = entity.update(cx, |this, cx| {
                 this.busy = false;
                 if let Ok(Ok(next_doc)) = outcome {
-                    this.schedule_debounced_autosave_if_eligible(&next_doc, cx);
+                    this.last_local_applied_version = Some(next_doc.doc_version.clone());
                     this.rehydrate_current_session(next_doc, cx);
                 }
                 this.mark_dirty(cx);
@@ -2412,38 +2847,6 @@ impl OfficeSurface {
         .detach();
     }
 
-    fn schedule_debounced_autosave_if_eligible(
-        &mut self,
-        doc: &OfficeDocumentSnapshot,
-        cx: &mut Context<Self>,
-    ) {
-        let has_backing_path = doc.path.as_deref().is_some_and(|p| !p.trim().is_empty());
-        if !doc.dirty
-            || !has_backing_path
-            || !doc.access_mode.allows_in_place_save()
-            || self.external_disk_conflict
-        {
-            return;
-        }
-        let expected_session = doc.session_id.clone();
-        self._autosave_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(AUTOSAVE_DEBOUNCE_MS))
-                .await;
-            let _ = entity.update(cx, |this, cx| {
-                let still_dirty = this.active_session_id.as_ref() == Some(&expected_session)
-                    && !this.external_disk_conflict
-                    && this
-                        .document
-                        .as_ref()
-                        .is_some_and(|d| d.dirty && d.access_mode.allows_in_place_save());
-                if still_dirty {
-                    this.save_document_internal(None, true, cx);
-                }
-            });
-        }));
-    }
-
     fn save_document(&mut self, target_path: Option<String>, cx: &mut Context<Self>) {
         self.save_document_internal(target_path, false, cx);
     }
@@ -2454,7 +2857,6 @@ impl OfficeSurface {
         quiet_autosave: bool,
         cx: &mut Context<Self>,
     ) {
-        self._autosave_task = None;
         let Some(session_id) = self.active_session_id.clone() else {
             return;
         };
@@ -2494,6 +2896,8 @@ impl OfficeSurface {
                 match outcome {
                     Ok(Ok(receipt)) => {
                         this.external_disk_conflict = false;
+                        this.remember_fs_revision(receipt.fs_revision.as_deref());
+                        this.last_local_applied_version = Some(receipt.doc_version.clone());
                         if let Some(doc_arc) = this.document.as_ref() {
                             let mut next = (**doc_arc).clone();
                             next.dirty = false;
@@ -2846,8 +3250,8 @@ mod tests {
         assert_eq!(parse_slide_index_from_anchor("slide1:shape2"), Some(0));
         assert_eq!(parse_slide_index_from_anchor("slide12"), Some(11));
         assert_eq!(parse_slide_index_from_anchor("p4"), None);
-        assert_eq!(parse_a1_first_row_zero_based("C15:F30"), Some(14));
-        assert_eq!(parse_a1_first_row_zero_based("$AA$1"), Some(0));
+        assert_eq!(parse_a1_cell_zero_based("C15"), Some((14, 2)));
+        assert_eq!(parse_a1_cell_zero_based("$AA$1"), Some((0, 26)));
     }
 
     #[cfg(target_os = "linux")]

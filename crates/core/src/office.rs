@@ -342,6 +342,8 @@ pub enum OfficeDocxFlowBlock {
         heading_level: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         style_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alignment: Option<String>,
         #[serde(default)]
         is_list_item: bool,
         #[serde(default)]
@@ -602,14 +604,29 @@ pub enum OfficeEditOperation {
         underline: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         strike: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alignment: Option<String>,
     },
     DocxDeleteParagraph {
         anchor: String,
+    },
+    DocxAddTableRow {
+        table_anchor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_row: Option<usize>,
+    },
+    DocxDeleteTableRow {
+        table_anchor: String,
+        row_index: usize,
     },
     XlsxSetCellInput {
         sheet_index: usize,
         cell_a1: String,
         input: String,
+    },
+    XlsxClearRange {
+        sheet_index: usize,
+        range_a1: String,
     },
     XlsxSetRangeNumberFormat {
         sheet_index: usize,

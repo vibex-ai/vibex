@@ -251,12 +251,17 @@ fn render_nav_jump_capsule(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .max_w(px(if snap.compact_mode { 148.0 } else { 228.0 }))
+        .min_w(px(0.0))
+        .max_w(px(if snap.compact_mode { 152.0 } else { 236.0 }))
+        .overflow_hidden()
         .child(
             text(place_title)
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(base.fg)
+                .flex_1()
+                .min_w(px(0.0))
+                .number_of_lines(1)
                 .truncate(),
         );
 
@@ -352,20 +357,45 @@ fn current_place_badge(
             (name, Some(format!("{cur}/{total}")))
         }
         OfficeFormatSummary::Docx(_) => {
-            let headings: Vec<String> = snap
-                .outline
-                .as_ref()
-                .map(|o| {
-                    o.items
-                        .iter()
-                        .filter(|n| n.kind == OfficeOutlineNodeKind::Heading)
-                        .map(|n| clean_human_label(&n.label, &n.anchor, locale))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(first) = headings.first() {
-                (first.clone(), Some(format!("{}§", headings.len())))
-            } else if !snap.display_title.is_empty() {
+            if let Some(outline) = snap.outline.as_ref() {
+                let headings: Vec<(&str, String)> = outline
+                    .items
+                    .iter()
+                    .filter(|n| n.kind == OfficeOutlineNodeKind::Heading)
+                    .map(|n| {
+                        (
+                            n.anchor.as_str(),
+                            clean_human_label(&n.label, &n.anchor, locale),
+                        )
+                    })
+                    .collect();
+                if !headings.is_empty() {
+                    let active_heading = snap
+                        .selection
+                        .as_ref()
+                        .and_then(|sel| {
+                            let mut current: Option<&str> = None;
+                            for item in &outline.items {
+                                if item.kind == OfficeOutlineNodeKind::Heading {
+                                    current = Some(item.anchor.as_str());
+                                }
+                                if item.anchor == sel.anchor {
+                                    return current;
+                                }
+                            }
+                            None
+                        })
+                        .and_then(|ha| {
+                            headings
+                                .iter()
+                                .find(|(a, _)| *a == ha)
+                                .map(|(_, title)| title.clone())
+                        })
+                        .unwrap_or_else(|| headings[0].1.clone());
+                    return (active_heading, Some(format!("{}§", headings.len())));
+                }
+            }
+            if !snap.display_title.is_empty() {
                 (snap.display_title.clone(), None)
             } else {
                 (
@@ -531,7 +561,7 @@ fn render_sync_or_access_pill(
         OfficeAccessMode::Editable => {
             if snap.busy && doc.dirty {
                 status_pill(
-                    locale.tr("Syncing", "正在同步", "正在同步"),
+                    locale.tr("Saving", "正在保存", "正在儲存"),
                     base.info,
                     true,
                     base,
@@ -541,16 +571,17 @@ fn render_sync_or_access_pill(
                 button()
                     .on_press(move || bridge.send(OfficeUiCommand::Save))
                     .rounded(px(999.0))
+                    .flex_shrink_0()
                     .child(status_pill(
-                        locale.tr("Pending sync", "待落盘同步", "待落盤同步"),
-                        base.info,
+                        locale.tr("Unsaved · Save", "未保存 · 点击落盘", "未儲存 · 點擊落盤"),
+                        base.warning,
                         true,
                         base,
                     ))
                     .into_element()
             } else {
                 status_pill(
-                    locale.tr("Lossless synced", "无损同步", "無損同步"),
+                    locale.tr("Synced", "已同步", "已同步"),
                     base.success,
                     true,
                     base,

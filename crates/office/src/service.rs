@@ -1315,6 +1315,15 @@ pub fn compute_fs_revision(path: &Path, bytes: &[u8]) -> String {
     format!("fsrev_{}_{mtime_ns}_{sha_prefix}", bytes.len())
 }
 
+/// Computes the authoritative `fs_revision` token for an on-disk Office file,
+/// matching the exact token produced by [`OfficeService::open_session`] and
+/// [`OfficeService::save_document`].
+pub fn compute_path_fs_revision(path: &Path) -> Option<String> {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let bytes = read_office_source_file(&canon, OFFICE_MAX_OOXML_SOURCE_BYTES).ok()?;
+    Some(compute_fs_revision(&canon, &bytes))
+}
+
 fn write_office_file_atomic(dest: &Path, bytes: &[u8]) -> VibexResult<()> {
     let parent = dest
         .parent()

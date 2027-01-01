@@ -1,9 +1,10 @@
-//! Spatial 16:9 PPTX stage (`pptx_stage.rs`) supporting 3 presentation modes:
-//! - `SingleSlide`: Centered slide canvas with 8-handle object selection frame,
-//!   target-anchored floating object format bar, inline shape text editing, and
-//!   aligned floating Speaker Notes card
-//! - `SlideWall`: Responsive multi-column visual storyboard grid
-//! - `Presentation`: Full-stage distraction-free presentation playback
+//! Spatial 16:9 persistent PPTX stage (`pptx_stage.rs`) supporting 3 modes:
+//! - `SingleSlide`: Persistent `Scroll` stage with constant headroom (`0 px`
+//!   jump on selection), direct drag-move & interactive 8-handle resize
+//!   (`PptxTransformShape`), double-click coordinate-aligned multiline text
+//!   editing, target-anchored floating object bar, and floating Speaker Notes.
+//! - `SlideWall`: Persistent `Scroll` responsive visual storyboard grid.
+//! - `Presentation`: Full-stage distraction-free presentation playback.
 
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use crate::{
         OfficeBridge, OfficeInteractionMode, OfficePptxViewLayout, OfficeRenderedPageEntry,
         OfficeUiCommand, OfficeUiSnapshot, clean_human_label,
     },
-    docx_stage::{flow_review_badge, mini_bar_btn, render_hit_box_overlay},
+    docx_stage::{flow_review_badge, mini_bar_btn},
     overlays::build_anchor_text_edit_op,
     theme::{
         FLOATING_BOTTOM_CLEARANCE_PX, NAVIGATOR_WIDTH_PX, OfficeTheme, REVIEW_DRAWER_WIDTH_PX,
@@ -28,38 +29,63 @@ use crate::{
 };
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_pptx_stage(
-    snap: &OfficeUiSnapshot,
-    doc: &OfficeDocumentSnapshot,
+pub fn render_persistent_pptx_single_stage(
+    effective_snap: Memo<Arc<OfficeUiSnapshot>>,
     inline_edit_open: Signal<bool>,
     inline_edit_draft: Signal<String>,
     notes_editing: Signal<bool>,
     notes_draft: Signal<String>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
-    theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
-    match snap.pptx_layout {
-        OfficePptxViewLayout::Presentation => render_presentation_theater(snap, doc, theme, bridge),
-        OfficePptxViewLayout::SlideWall => render_slide_wall(snap, doc, theme, bridge),
-        OfficePptxViewLayout::SingleSlide => render_single_slide_stage(
-            snap,
-            doc,
-            inline_edit_open,
-            inline_edit_draft,
-            notes_editing,
-            notes_draft,
-            ai_popover_open,
-            note_popover_open,
-            theme,
-            bridge,
-        ),
-    }
+    view()
+        .w_full()
+        .h_full()
+        .bg(move || OfficeTheme::from_snapshot(&effective_snap.get()).stage_well_bg)
+        .child(scroll().w_full().h_full().child(dynamic(move || {
+            let snap = effective_snap.get();
+            let Some(doc) = snap.document.as_ref() else {
+                return view().w_full().into_element();
+            };
+            let theme = OfficeTheme::from_snapshot(&snap);
+            render_single_slide_inner(
+                &snap,
+                doc,
+                inline_edit_open,
+                inline_edit_draft,
+                notes_editing,
+                notes_draft,
+                ai_popover_open,
+                note_popover_open,
+                theme,
+                Arc::clone(&bridge),
+            )
+        })))
+        .into_element()
+}
+
+pub fn render_persistent_pptx_wall_stage(
+    effective_snap: Memo<Arc<OfficeUiSnapshot>>,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    view()
+        .w_full()
+        .h_full()
+        .bg(move || OfficeTheme::from_snapshot(&effective_snap.get()).stage_well_bg)
+        .child(scroll().w_full().h_full().child(dynamic(move || {
+            let snap = effective_snap.get();
+            let Some(doc) = snap.document.as_ref() else {
+                return view().w_full().into_element();
+            };
+            let theme = OfficeTheme::from_snapshot(&snap);
+            render_slide_wall_inner(&snap, doc, theme, Arc::clone(&bridge))
+        })))
+        .into_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_single_slide_stage(
+fn render_single_slide_inner(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
     inline_edit_open: Signal<bool>,
@@ -98,9 +124,7 @@ fn render_single_slide_stage(
     let Some(slide_entry) = active_page else {
         return view()
             .w_full()
-            .h_full()
             .p(px(24.0))
-            .bg(theme.stage_well_bg)
             .child(empty_state(
                 icons::monitor(),
                 locale.tr(
@@ -115,8 +139,10 @@ fn render_single_slide_stage(
             .into_element();
     };
 
-    let display_w = (slide_entry.page_width_pt * scale).round().max(260.0);
-    let display_h = (slide_entry.page_height_pt * scale).round().max(146.0);
+    let page_w_pt = slide_entry.page_width_pt.max(100.0);
+    let page_h_pt = slide_entry.page_height_pt.max(75.0);
+    let display_w = (page_w_pt * scale).round().max(260.0);
+    let display_h = (page_h_pt * scale).round().max(146.0);
     let scale_x = if slide_entry.width_px > 0 {
         display_w / (slide_entry.width_px as f32)
     } else {
@@ -127,6 +153,8 @@ fn render_single_slide_stage(
     } else {
         scale
     };
+    let display_to_pt_x = page_w_pt / display_w;
+    let display_to_pt_y = page_h_pt / display_h;
 
     let selected_hit: Option<&OfficeHitBox> = snap.selection.as_ref().and_then(|sel| {
         slide_entry
@@ -135,8 +163,7 @@ fn render_single_slide_stage(
             .find(|h| h.anchor == sel.anchor)
     });
 
-    // Outer stage frame adds `44 px` top headroom when a shape near the top edge
-    // is selected so its target-anchored floating bar never gets clipped.
+    let b_bg_clear = Arc::clone(&bridge);
     let mut slide_card = view()
         .w(px(display_w))
         .h(px(display_h))
@@ -147,6 +174,10 @@ fn render_single_slide_stage(
         .border_color(theme.paper_border)
         .shadow_lg()
         .overflow_hidden()
+        .on_press(move |_: &PressEvent| {
+            inline_edit_open.set(false);
+            b_bg_clear.send(OfficeUiCommand::ClearSelection);
+        })
         .child(
             image(slide_entry.image_src.clone())
                 .w(px(display_w))
@@ -154,18 +185,24 @@ fn render_single_slide_stage(
         );
 
     for hit in &slide_entry.interactive_boxes {
-        slide_card = slide_card.child(render_hit_box_overlay(
+        slide_card = slide_card.child(render_interactive_slide_shape(
             snap,
+            active_idx,
             hit,
             scale_x,
             scale_y,
+            display_to_pt_x,
+            display_to_pt_y,
+            page_w_pt,
+            page_h_pt,
+            can_edit,
+            inline_edit_open,
+            inline_edit_draft,
             theme,
             Arc::clone(&bridge),
         ));
     }
 
-    // Wrap slide_card in an unclipped positioning container so 8-handle selection
-    // frames and target-anchored floating object bars sit crisply over the slide!
     let mut slide_stage_wrapper = view()
         .w(px(display_w))
         .h(px(display_h))
@@ -173,8 +210,19 @@ fn render_single_slide_stage(
         .child(slide_card);
 
     if let Some(hit) = selected_hit {
-        slide_stage_wrapper =
-            slide_stage_wrapper.child(render_shape_selection_handles(hit, scale_x, scale_y, theme));
+        slide_stage_wrapper = slide_stage_wrapper.child(render_shape_selection_handles(
+            active_idx,
+            hit,
+            scale_x,
+            scale_y,
+            display_to_pt_x,
+            display_to_pt_y,
+            page_w_pt,
+            page_h_pt,
+            can_edit,
+            theme,
+            Arc::clone(&bridge),
+        ));
         slide_stage_wrapper = slide_stage_wrapper.child(render_anchored_shape_bar(
             snap,
             active_idx,
@@ -208,9 +256,10 @@ fn render_single_slide_stage(
         }
     }
 
+    // Constant 42 px top headroom so selecting/deselecting shapes causes 0 px jump!
     let mut stage_stack = view()
         .w_full()
-        .pt(px(if selected_hit.is_some() { 44.0 } else { 24.0 }))
+        .pt(px(42.0))
         .pb(px(FLOATING_BOTTOM_CLEARANCE_PX + 20.0))
         .pl(px(left_pad))
         .pr(px(right_pad))
@@ -232,19 +281,164 @@ fn render_single_slide_stage(
         ));
     }
 
-    view()
-        .w_full()
-        .h_full()
-        .bg(theme.stage_well_bg)
-        .child(scroll().w_full().h_full().child(stage_stack))
-        .into_element()
+    stage_stack.into_element()
 }
 
-fn render_shape_selection_handles(
+#[allow(clippy::too_many_arguments)]
+fn render_interactive_slide_shape(
+    snap: &OfficeUiSnapshot,
+    slide_idx: usize,
     hit: &OfficeHitBox,
     scale_x: f32,
     scale_y: f32,
+    display_to_pt_x: f32,
+    display_to_pt_y: f32,
+    page_w_pt: f32,
+    page_h_pt: f32,
+    can_edit: bool,
+    inline_edit_open: Signal<bool>,
+    inline_edit_draft: Signal<String>,
     theme: OfficeTheme,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let base = theme.base;
+    let is_selected = snap
+        .selection
+        .as_ref()
+        .is_some_and(|s| s.anchor == hit.anchor);
+    let has_pending = snap.anchor_has_pending_proposal(&hit.anchor);
+    let note_num = snap.review_note_number_for_anchor(&hit.anchor);
+
+    let (bg, border) = if is_selected {
+        (theme.selection_wash, theme.selection_border)
+    } else if has_pending {
+        (theme.proposal_wash, theme.proposal_border)
+    } else if note_num.is_some() {
+        (vibex_nsh_ui::with_alpha(base.warning, 0.14), base.warning)
+    } else {
+        (rgba(0x00000000).into(), rgba(0x00000000).into())
+    };
+    let hover_wash = theme.selection_wash;
+    let hover_border = theme.selection_border;
+
+    let x = (hit.x_px * scale_x).max(0.0);
+    let y = (hit.y_px * scale_y).max(0.0);
+    let w = (hit.width_px * scale_x).max(16.0);
+    let h = (hit.height_px * scale_y).max(14.0);
+
+    let base_x_pt = x * display_to_pt_x;
+    let base_y_pt = y * display_to_pt_y;
+    let base_w_pt = w * display_to_pt_x;
+    let base_h_pt = h * display_to_pt_y;
+
+    let anchor = hit.anchor.clone();
+    let label = hit
+        .label
+        .clone()
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| clean_human_label(&hit.anchor, &hit.anchor, snap.locale));
+    let raw_excerpt = hit.text_excerpt.clone();
+    let editable = hit.editable;
+    let b_press = Arc::clone(&bridge);
+
+    let mut box_el = view()
+        .on_press(move |e: &PressEvent| {
+            b_press.send(OfficeUiCommand::SelectAnchor {
+                anchor: anchor.clone(),
+                label: label.clone(),
+                formula_or_raw: raw_excerpt.clone(),
+                editable,
+            });
+            if can_edit && editable && e.clicks >= 2 {
+                inline_edit_draft.set(raw_excerpt.clone().unwrap_or_default());
+                inline_edit_open.set(true);
+            } else if !is_selected {
+                inline_edit_open.set(false);
+            }
+        })
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(w))
+        .h(px(h))
+        .rounded(px(3.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .hover(move |s| s.bg(hover_wash).border_color(hover_border));
+
+    // Direct canvas drag-move in Edit mode (`PptxTransformShape`).
+    if can_edit && let Some(shape_id) = extract_shape_id(&hit.anchor) {
+        let a_drag = hit.anchor.clone();
+        let l_drag = hit
+            .label
+            .clone()
+            .unwrap_or_else(|| clean_human_label(&hit.anchor, &hit.anchor, snap.locale));
+        let r_drag = hit.text_excerpt.clone();
+        let b_drag = bridge;
+        box_el = box_el.on_pan_end(move |e: &PanEvent| {
+            if e.cancelled || (e.translation.x.0.abs() < 3.0 && e.translation.y.0.abs() < 3.0) {
+                return;
+            }
+            let dx_pt = e.translation.x.0 * display_to_pt_x;
+            let dy_pt = e.translation.y.0 * display_to_pt_y;
+            let next_x = (base_x_pt + dx_pt)
+                .clamp(0.0, (page_w_pt - base_w_pt.min(page_w_pt)).max(0.0))
+                .round() as i32;
+            let next_y = (base_y_pt + dy_pt)
+                .clamp(0.0, (page_h_pt - base_h_pt.min(page_h_pt)).max(0.0))
+                .round() as i32;
+            if !is_selected {
+                b_drag.send(OfficeUiCommand::SelectAnchor {
+                    anchor: a_drag.clone(),
+                    label: l_drag.clone(),
+                    formula_or_raw: r_drag.clone(),
+                    editable,
+                });
+            }
+            b_drag.send(OfficeUiCommand::ApplyEdits(vec![
+                OfficeEditOperation::PptxTransformShape {
+                    slide_index: slide_idx,
+                    shape_id: shape_id.clone(),
+                    x_pt: next_x,
+                    y_pt: next_y,
+                    width_pt: base_w_pt.round().max(24.0) as i32,
+                    height_pt: base_h_pt.round().max(18.0) as i32,
+                },
+            ]));
+        });
+    }
+
+    if has_pending {
+        box_el = box_el.child(
+            view()
+                .absolute()
+                .top(px(2.0))
+                .right(px(2.0))
+                .child(flow_review_badge("P", base.primary, base.primary_fg)),
+        );
+    } else if let Some(n) = note_num {
+        box_el = box_el.child(view().absolute().top(px(2.0)).right(px(2.0)).child(
+            flow_review_badge(&format!("#{n}"), base.warning, base.canvas_bg),
+        ));
+    }
+
+    box_el.into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_shape_selection_handles(
+    slide_idx: usize,
+    hit: &OfficeHitBox,
+    scale_x: f32,
+    scale_y: f32,
+    display_to_pt_x: f32,
+    display_to_pt_y: f32,
+    page_w_pt: f32,
+    page_h_pt: f32,
+    can_edit: bool,
+    theme: OfficeTheme,
+    bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
     let base = theme.base;
     let x = (hit.x_px * scale_x).max(0.0);
@@ -252,39 +446,106 @@ fn render_shape_selection_handles(
     let w = (hit.width_px * scale_x).max(16.0);
     let h = (hit.height_px * scale_y).max(14.0);
 
+    let base_x_pt = x * display_to_pt_x;
+    let base_y_pt = y * display_to_pt_y;
+    let base_w_pt = (w * display_to_pt_x).max(24.0);
+    let base_h_pt = (h * display_to_pt_y).max(18.0);
+    let shape_id = extract_shape_id(&hit.anchor);
+
     let mut frame = view()
         .absolute()
         .left(px(x))
         .top(px(y))
         .w(px(w))
         .h(px(h))
-        .pointer_events(PointerEvents::None)
+        .pointer_events(PointerEvents::BoxNone)
         .border_2()
         .border_color(base.primary);
 
-    let hs = 7.0_f32;
+    let hs = 8.5_f32;
     let half = hs * 0.5;
-    for (hx, hy) in [
-        (-half, -half),
-        (w * 0.5 - half, -half),
-        (w - half, -half),
-        (-half, h * 0.5 - half),
-        (w - half, h * 0.5 - half),
-        (-half, h - half),
-        (w * 0.5 - half, h - half),
-        (w - half, h - half),
+    // (hx, hy, dir_x: -1 left | 0 none | 1 right, dir_y: -1 top | 0 none | 1 bottom)
+    for (hx, hy, dir_x, dir_y) in [
+        (-half, -half, -1i32, -1i32),
+        (w * 0.5 - half, -half, 0, -1),
+        (w - half, -half, 1, -1),
+        (-half, h * 0.5 - half, -1, 0),
+        (w - half, h * 0.5 - half, 1, 0),
+        (-half, h - half, -1, 1),
+        (w * 0.5 - half, h - half, 0, 1),
+        (w - half, h - half, 1, 1),
     ] {
-        frame = frame.child(
-            view()
-                .absolute()
-                .left(px(hx))
-                .top(px(hy))
-                .size(px(hs))
-                .rounded(px(2.0))
-                .bg(theme.paper_surface)
-                .border_1()
-                .border_color(base.primary),
-        );
+        let mut handle = view()
+            .absolute()
+            .left(px(hx))
+            .top(px(hy))
+            .size(px(hs))
+            .rounded(px(2.5))
+            .bg(theme.paper_surface)
+            .border_1()
+            .border_color(base.primary)
+            .hit_slop(EdgeInsets::all(Points(5.0)));
+
+        if can_edit && let Some(ref sid) = shape_id {
+            let sid_handle = sid.clone();
+            let b_resize = Arc::clone(&bridge);
+            handle = handle
+                .pointer_events(PointerEvents::Auto)
+                .hover(move |s| s.bg(base.primary))
+                .on_pan_end(move |e: &PanEvent| {
+                    if e.cancelled
+                        || (e.translation.x.0.abs() < 2.0 && e.translation.y.0.abs() < 2.0)
+                    {
+                        return;
+                    }
+                    let dx_pt = e.translation.x.0 * display_to_pt_x;
+                    let dy_pt = e.translation.y.0 * display_to_pt_y;
+
+                    let (mut nx, mut nw) = match dir_x {
+                        -1 => {
+                            let max_shift = (base_w_pt - 24.0).max(0.0);
+                            let shift = dx_pt.clamp(-base_x_pt, max_shift);
+                            (base_x_pt + shift, base_w_pt - shift)
+                        }
+                        1 => (
+                            base_x_pt,
+                            (base_w_pt + dx_pt).clamp(24.0, (page_w_pt - base_x_pt).max(24.0)),
+                        ),
+                        _ => (base_x_pt, base_w_pt),
+                    };
+                    let (mut ny, mut nh) = match dir_y {
+                        -1 => {
+                            let max_shift = (base_h_pt - 18.0).max(0.0);
+                            let shift = dy_pt.clamp(-base_y_pt, max_shift);
+                            (base_y_pt + shift, base_h_pt - shift)
+                        }
+                        1 => (
+                            base_y_pt,
+                            (base_h_pt + dy_pt).clamp(18.0, (page_h_pt - base_y_pt).max(18.0)),
+                        ),
+                        _ => (base_y_pt, base_h_pt),
+                    };
+                    nx = nx.max(0.0);
+                    ny = ny.max(0.0);
+                    nw = nw.max(24.0);
+                    nh = nh.max(18.0);
+
+                    b_resize.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::PptxTransformShape {
+                            slide_index: slide_idx,
+                            shape_id: sid_handle.clone(),
+                            x_pt: nx.round() as i32,
+                            y_pt: ny.round() as i32,
+                            width_pt: nw.round() as i32,
+                            height_pt: nh.round() as i32,
+                        },
+                    ]));
+                });
+        } else {
+            handle = handle.pointer_events(PointerEvents::None);
+        }
+
+        frame = frame.child(handle);
     }
 
     frame.into_element()
@@ -315,7 +576,7 @@ fn render_anchored_shape_bar(
 
     let bar_w_est = if can_edit { 420.0_f32 } else { 230.0_f32 };
     let bar_left = x.clamp(4.0, (slide_w - bar_w_est).max(4.0));
-    let bar_top = if y >= 38.0 {
+    let bar_top = if y >= 10.0 {
         y - 36.0
     } else {
         (y + h + 8.0).min((slide_h - 34.0).max(4.0))
@@ -540,7 +801,7 @@ fn render_anchored_shape_bar(
             22.0,
             12.0,
             base.fg_muted,
-            snap.busy,
+            false,
             base,
             move || {
                 inline_edit_open.set(false);
@@ -580,12 +841,19 @@ fn render_anchored_shape_editor(
     let base = theme.base;
     let x = (hit.x_px * scale_x).max(4.0);
     let y = (hit.y_px * scale_y).max(4.0);
-    let w = (hit.width_px * scale_x).clamp(240.0, (slide_w - 16.0).max(240.0));
+    let w = (hit.width_px * scale_x).clamp(260.0, (slide_w - 16.0).max(260.0));
+    let min_h = (hit.height_px * scale_y).clamp(64.0, (slide_h - 16.0).max(64.0));
     let left = x.min((slide_w - w - 4.0).max(4.0));
-    let top = y.min((slide_h - 46.0).max(4.0));
+    let top = y.min((slide_h - min_h - 4.0).max(4.0));
 
-    let a_enter = hit.anchor.clone();
-    let b_enter = Arc::clone(&bridge);
+    let orig_text = snap
+        .selection
+        .as_ref()
+        .and_then(|s| s.formula_or_raw.clone())
+        .or_else(|| hit.text_excerpt.clone())
+        .unwrap_or_default();
+    let a_blur = hit.anchor.clone();
+    let b_blur = Arc::clone(&bridge);
     let a_save = hit.anchor.clone();
     let b_save = bridge;
 
@@ -594,62 +862,84 @@ fn render_anchored_shape_editor(
         .left(px(left))
         .top(px(top))
         .w(px(w))
-        .p(px(7.0))
+        .min_h(px(min_h))
+        .p(px(8.0))
         .rounded(px(9.0))
         .bg(theme.island_bg)
-        .border_1()
+        .border_2()
         .border_color(base.primary)
         .shadow_lg()
-        .flex_row()
-        .items_center()
+        .flex_col()
         .gap(px(6.0))
         .child(
             input()
+                .multiline(true)
                 .value(move || inline_edit_draft.get())
                 .placeholder(locale.tr(
-                    "Edit shape text (Enter to apply, Esc to cancel)",
-                    "直接编辑元素文案（Enter 应用，Esc 取消）",
-                    "直接編輯元素文案（Enter 套用，Esc 取消）",
+                    "Edit shape text (multiline supported, Esc to cancel)",
+                    "直接编辑元素文本（支持多行段落，点击外部自动生效，Esc 取消）",
+                    "直接編輯元素文字（支援多行段落，點擊外部自動生效，Esc 取消）",
                 ))
                 .placeholder_color(base.fg_muted)
                 .caret_color(base.primary)
-                .text_size(px(12.5))
+                .text_size(px(13.0))
                 .text_color(base.fg)
                 .auto_focus(true)
-                .flex_1()
+                .w_full()
                 .on_change(move |v: &str| inline_edit_draft.set(v.to_owned()))
                 .on_key_press(move |k: &str| {
                     if k == "Escape" {
                         inline_edit_open.set(false);
                     }
                 })
-                .on_submit(move |v: &str| {
-                    if let Some(op) = build_anchor_text_edit_op(
-                        &a_enter,
-                        Some(OfficeEngineFamily::Pptx),
-                        v.to_owned(),
-                    ) {
-                        b_enter.send(OfficeUiCommand::ApplyEdits(vec![op]));
+                .on_blur(move || {
+                    if inline_edit_open.get_untracked() {
+                        let val = inline_edit_draft.get_untracked();
                         inline_edit_open.set(false);
+                        if val != orig_text
+                            && let Some(op) = build_anchor_text_edit_op(
+                                &a_blur,
+                                Some(OfficeEngineFamily::Pptx),
+                                val,
+                            )
+                        {
+                            b_blur.send(OfficeUiCommand::ApplyEdits(vec![op]));
+                        }
                     }
                 }),
         )
-        .child(primary_btn(
-            locale.tr("Apply", "确定", "確定"),
-            Some(icons::check()),
-            snap.busy,
-            24.0,
-            base,
-            move || {
-                let val = inline_edit_draft.get_untracked();
-                if let Some(op) =
-                    build_anchor_text_edit_op(&a_save, Some(OfficeEngineFamily::Pptx), val)
-                {
-                    b_save.send(OfficeUiCommand::ApplyEdits(vec![op]));
-                    inline_edit_open.set(false);
-                }
-            },
-        ))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .justify_end()
+                .gap(px(6.0))
+                .child(secondary_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    false,
+                    false,
+                    24.0,
+                    base,
+                    move || inline_edit_open.set(false),
+                ))
+                .child(primary_btn(
+                    locale.tr("Apply", "完成", "完成"),
+                    Some(icons::check()),
+                    false,
+                    24.0,
+                    base,
+                    move || {
+                        let val = inline_edit_draft.get_untracked();
+                        inline_edit_open.set(false);
+                        if let Some(op) =
+                            build_anchor_text_edit_op(&a_save, Some(OfficeEngineFamily::Pptx), val)
+                        {
+                            b_save.send(OfficeUiCommand::ApplyEdits(vec![op]));
+                        }
+                    },
+                )),
+        )
         .into_element()
 }
 
@@ -684,26 +974,24 @@ fn render_floating_speaker_notes_card(
 
     let body: AnyElement = if can_edit {
         let cur_notes = authored_notes.clone();
-        let b_enter = Arc::clone(&bridge);
         let b_save = bridge;
         view()
             .w_full()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap(px(8.0))
             .child(
                 view()
                     .flex_1()
-                    .h(px(30.0))
-                    .px(px(9.0))
+                    .min_h(px(44.0))
+                    .p(px(8.0))
                     .rounded(px(8.0))
                     .bg(base.field_bg(false))
                     .border_1()
                     .border_color(base.input_border)
-                    .flex_row()
-                    .items_center()
                     .child(
                         input()
+                            .multiline(true)
                             .value(move || {
                                 if notes_editing.get() {
                                     notes_draft.get()
@@ -712,9 +1000,9 @@ fn render_floating_speaker_notes_card(
                                 }
                             })
                             .placeholder(locale.tr(
-                                "Speaker notes for this slide (Enter to save)",
-                                "输入当前幻灯片演讲者备注（按 Enter 保存）",
-                                "輸入目前投影片講者備忘稿（按 Enter 儲存）",
+                                "Speaker notes for this slide",
+                                "输入当前幻灯片演讲者备注",
+                                "輸入目前投影片講者備忘稿",
                             ))
                             .placeholder_color(base.fg_muted)
                             .caret_color(base.primary)
@@ -729,22 +1017,13 @@ fn render_floating_speaker_notes_card(
                                 if k == "Escape" {
                                     notes_editing.set(false);
                                 }
-                            })
-                            .on_submit(move |v: &str| {
-                                notes_editing.set(false);
-                                b_enter.send(OfficeUiCommand::ApplyEdits(vec![
-                                    OfficeEditOperation::PptxSetSlideNotes {
-                                        slide_index: active_idx,
-                                        text: v.to_owned(),
-                                    },
-                                ]));
                             }),
                     ),
             )
             .child(primary_btn(
-                locale.tr("Save", "保存", "儲存"),
+                locale.tr("Save", "保存备注", "儲存備忘"),
                 Some(icons::check()),
-                snap.busy,
+                false,
                 26.0,
                 base,
                 move || {
@@ -837,7 +1116,7 @@ fn render_floating_speaker_notes_card(
 // Slide Wall Grid (`OfficePptxViewLayout::SlideWall`)
 // ---------------------------------------------------------------------------
 
-fn render_slide_wall(
+fn render_slide_wall_inner(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
     theme: OfficeTheme,
@@ -939,21 +1218,13 @@ fn render_slide_wall(
 
     view()
         .w_full()
-        .h_full()
-        .bg(theme.stage_well_bg)
-        .child(
-            scroll().w_full().h_full().child(
-                view()
-                    .w_full()
-                    .pt(px(24.0))
-                    .pb(px(FLOATING_BOTTOM_CLEARANCE_PX + 24.0))
-                    .pl(px(left_pad))
-                    .pr(px(right_pad))
-                    .flex_col()
-                    .items_center()
-                    .child(grid),
-            ),
-        )
+        .pt(px(24.0))
+        .pb(px(FLOATING_BOTTOM_CLEARANCE_PX + 24.0))
+        .pl(px(left_pad))
+        .pr(px(right_pad))
+        .flex_col()
+        .items_center()
+        .child(grid)
         .into_element()
 }
 
@@ -1025,6 +1296,9 @@ fn render_wall_card(
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(base.fg)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
                         .truncate(),
                 ),
         );
@@ -1074,7 +1348,7 @@ fn render_wall_card(
 // Presentation Theater Mode (`OfficePptxViewLayout::Presentation`)
 // ---------------------------------------------------------------------------
 
-fn render_presentation_theater(
+pub fn render_pptx_presentation_stage(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
     theme: OfficeTheme,
@@ -1199,7 +1473,7 @@ fn render_presentation_theater(
         .into_element()
 }
 
-fn extract_shape_id(anchor: &str) -> Option<String> {
+pub fn extract_shape_id(anchor: &str) -> Option<String> {
     let (_, sub) = anchor.split_once('/')?;
     if sub == "notes" {
         return None;

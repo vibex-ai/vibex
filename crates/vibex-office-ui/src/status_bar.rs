@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use nsh_base::button;
+use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     OfficeDocumentSnapshot, OfficeDocxFlowBlock, OfficeEditOperation, OfficeEngineFamily,
@@ -42,6 +42,8 @@ pub fn render_bottom_floating_dock(
     dock_popover: Signal<OfficeDockPopover>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
+    sheet_renaming: Signal<Option<usize>>,
+    sheet_rename_draft: Signal<String>,
     font_anchor: &ElementRef,
     font_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -52,7 +54,14 @@ pub fn render_bottom_floating_dock(
     );
 
     let left_slot: AnyElement = if is_spreadsheet && !snap.compact_mode {
-        render_left_sheet_capsule(snap, doc, theme, Arc::clone(&bridge))
+        render_left_sheet_capsule(
+            snap,
+            doc,
+            theme,
+            sheet_renaming,
+            sheet_rename_draft,
+            Arc::clone(&bridge),
+        )
     } else {
         view().w(px(1.0)).into_element()
     };
@@ -106,11 +115,14 @@ fn render_left_sheet_capsule(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
     theme: OfficeTheme,
+    sheet_renaming: Signal<Option<usize>>,
+    sheet_rename_draft: Signal<String>,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let base = theme.base;
-    let is_editing = snap.effective_interaction_mode() == OfficeInteractionMode::Edit;
+    let is_editing = snap.effective_interaction_mode() == OfficeInteractionMode::Edit
+        && doc.access_mode.allows_in_place_save();
 
     let sheet_names: Vec<(usize, String)> = match &doc.summary {
         OfficeFormatSummary::Xlsx(x) => {
@@ -120,6 +132,11 @@ fn render_left_sheet_capsule(
         _ => Vec::new(),
     };
     let sheet_count = sheet_names.len();
+    let active_sheet_name = sheet_names
+        .iter()
+        .find(|(i, _)| *i == snap.active_sheet_index)
+        .map(|(_, n)| n.clone())
+        .unwrap_or_default();
 
     let mut tabs_well = view()
         .h(px(28.0))
@@ -132,58 +149,131 @@ fn render_left_sheet_capsule(
 
     for (idx, name) in sheet_names.into_iter().take(6) {
         let active = idx == snap.active_sheet_index;
-        let b_tab = Arc::clone(&bridge);
-        tabs_well = tabs_well.child(
-            button()
-                .on_press(move || b_tab.send(OfficeUiCommand::SelectSheet(idx)))
-                .h(px(24.0))
-                .px(px(9.0))
-                .rounded(px(7.0))
-                .bg(if active {
-                    theme.island_bg
-                } else {
-                    rgba(0x00000000).into()
-                })
-                .hover(move |s| if active { s } else { s.bg(base.surface_hover) })
-                .flex_row()
-                .items_center()
-                .max_w(px(110.0))
-                .child(
-                    text(name)
-                        .text_size(px(11.5))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
+        if is_editing && sheet_renaming.get() == Some(idx) {
+            let b_rename = Arc::clone(&bridge);
+            let orig_name = name.clone();
+            tabs_well = tabs_well.child(
+                view()
+                    .w(px(108.0))
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(theme.island_bg)
+                    .border_1()
+                    .border_color(base.primary)
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        input()
+                            .value(move || sheet_rename_draft.get())
+                            .placeholder("Sheet")
+                            .placeholder_color(base.fg_muted)
+                            .caret_color(base.primary)
+                            .text_size(px(11.5))
+                            .text_color(base.fg)
+                            .auto_focus(true)
+                            .select_text_on_focus(true)
+                            .w_full()
+                            .on_change(move |v: &str| sheet_rename_draft.set(v.to_owned()))
+                            .on_key_press(move |k: &str| {
+                                if k == "Escape" {
+                                    sheet_renaming.set(None);
+                                }
+                            })
+                            .on_submit(move |v: &str| {
+                                let trimmed = v.trim().to_owned();
+                                sheet_renaming.set(None);
+                                if !trimmed.is_empty() && trimmed != orig_name {
+                                    b_rename.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::XlsxRenameSheet {
+                                            sheet_index: idx,
+                                            name: trimmed,
+                                        },
+                                    ]));
+                                }
+                            }),
+                    ),
+            );
+        } else {
+            let b_tab = Arc::clone(&bridge);
+            let seed_name = name.clone();
+            tabs_well = tabs_well.child(
+                view()
+                    .on_press(move |e: &PressEvent| {
+                        if active && is_editing && e.clicks >= 2 {
+                            sheet_rename_draft.set(seed_name.clone());
+                            sheet_renaming.set(Some(idx));
                         } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active { base.fg } else { base.fg_secondary })
-                        .truncate(),
-                ),
-        );
+                            sheet_renaming.set(None);
+                            b_tab.send(OfficeUiCommand::SelectSheet(idx));
+                        }
+                    })
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(if active {
+                        theme.island_bg
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .hover(move |s| if active { s } else { s.bg(base.surface_hover) })
+                    .flex_row()
+                    .items_center()
+                    .max_w(px(110.0))
+                    .child(
+                        text(name)
+                            .text_size(px(11.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active { base.fg } else { base.fg_secondary })
+                            .truncate(),
+                    ),
+            );
+        }
     }
 
     if is_editing && doc.engine == OfficeEngineFamily::Xlsx {
+        let cur_sheet = snap.active_sheet_index;
         let b_add = Arc::clone(&bridge);
-        tabs_well = tabs_well.child(pod_icon_btn(
-            icons::plus(),
-            false,
-            snap.busy,
-            theme,
-            move || {
-                b_add.send(OfficeUiCommand::ApplyEdits(vec![
-                    OfficeEditOperation::XlsxAddSheet { name: None },
-                ]));
-            },
-        ));
+        tabs_well = tabs_well
+            .child(pod_icon_btn(
+                icons::pencil(),
+                sheet_renaming.get() == Some(cur_sheet),
+                false,
+                theme,
+                move || {
+                    if sheet_renaming.get_untracked() == Some(cur_sheet) {
+                        sheet_renaming.set(None);
+                    } else {
+                        sheet_rename_draft.set(active_sheet_name.clone());
+                        sheet_renaming.set(Some(cur_sheet));
+                    }
+                },
+            ))
+            .child(pod_icon_btn(
+                icons::plus(),
+                false,
+                false,
+                theme,
+                move || {
+                    sheet_renaming.set(None);
+                    b_add.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxAddSheet { name: None },
+                    ]));
+                },
+            ));
         if sheet_count > 1 {
             let b_del = Arc::clone(&bridge);
-            let cur_sheet = snap.active_sheet_index;
             tabs_well = tabs_well.child(pod_icon_btn(
                 icons::trash(),
                 false,
-                snap.busy,
+                false,
                 theme,
                 move || {
+                    sheet_renaming.set(None);
                     b_del.send(OfficeUiCommand::ApplyEdits(vec![
                         OfficeEditOperation::XlsxDeleteSheet {
                             sheet_index: cur_sheet,
@@ -200,19 +290,26 @@ fn render_left_sheet_capsule(
         && let Some(stats) = vp.selection_stats.as_ref()
         && stats.non_empty_count > 1
     {
-        let summary = if let Some(sum) = stats.sum {
-            format!(
+        let summary = match (stats.sum, stats.average) {
+            (Some(sum), Some(avg)) if stats.numeric_count >= 2 => format!(
+                "Σ {:.2} · {} {:.2} · {} {}",
+                sum,
+                locale.tr("Avg", "均值", "平均"),
+                avg,
+                locale.tr("Cnt", "计数", "計數"),
+                stats.non_empty_count
+            ),
+            (Some(sum), _) => format!(
                 "Σ {:.2} · {} {}",
                 sum,
                 locale.tr("Cnt", "计数", "計數"),
                 stats.non_empty_count
-            )
-        } else {
-            format!(
+            ),
+            _ => format!(
                 "{} {}",
                 locale.tr("Count", "计数", "計數"),
                 stats.non_empty_count
-            )
+            ),
         };
         outer = outer.child(
             view().px(px(7.0)).flex_row().items_center().child(
@@ -812,6 +909,7 @@ fn render_edit_mode_pod(
                                 italic: None,
                                 underline: None,
                                 strike: None,
+                                alignment: None,
                             },
                         ]));
                     },
@@ -832,6 +930,7 @@ fn render_edit_mode_pod(
                                 italic: Some(!cur_italic),
                                 underline: None,
                                 strike: None,
+                                alignment: None,
                             },
                         ]));
                     },
@@ -852,6 +951,7 @@ fn render_edit_mode_pod(
                                 italic: None,
                                 underline: Some(!cur_underline),
                                 strike: None,
+                                alignment: None,
                             },
                         ]));
                     },
@@ -872,6 +972,7 @@ fn render_edit_mode_pod(
                                 italic: None,
                                 underline: None,
                                 strike: Some(!cur_strike),
+                                alignment: None,
                             },
                         ]));
                     },
@@ -1446,10 +1547,29 @@ pub fn render_dock_popover_overlay(
             let next_filter = !snap.auto_filter_enabled;
             let b_row = Arc::clone(&bridge);
             let r_row = range_a1.clone();
-            let b_col = bridge;
-            let r_col = range_a1;
+            let b_col = Arc::clone(&bridge);
+            let r_col = range_a1.clone();
+            let b_clr = bridge;
+            let r_clr = range_a1;
 
             popover_card_shell(216.0, theme)
+                .child(popover_item_btn(
+                    locale.tr(
+                        "Clear selected cells (Del)",
+                        "清空所选单元格 (Del)",
+                        "清空所選儲存格 (Del)",
+                    ),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_clr.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxClearRange {
+                                sheet_index: sheet_idx,
+                                range_a1: r_clr.clone(),
+                            },
+                        ]));
+                    },
+                ))
                 .child(popover_item_btn(
                     locale.tr("Sort ascending (A → Z)", "按首列升序排列", "按首欄遞增排序"),
                     theme,

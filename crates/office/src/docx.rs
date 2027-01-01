@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use betteroffice_docx::{
     BlockContent, ContentControlsOptions, Document, EditRequest as DocxBatchEditRequest,
-    ExportOptions, OpenOptions, ParagraphContent, PngTarget, RenderOptions, RevisionView,
-    content_controls::ControlValue, get_paragraph_text,
+    ExportOptions, InlineNode, OpenOptions, Paragraph, ParagraphContent, PngTarget, RenderOptions,
+    RevisionView, RunContent, content_controls::ControlValue, get_paragraph_text,
 };
 use serde_json::json;
 use vibex_core::{
@@ -193,89 +195,15 @@ impl DocxEngineSession {
 
     fn extract_flow_blocks(&self, max_blocks: usize) -> Vec<OfficeDocxFlowBlock> {
         let mut blocks = Vec::new();
-        let mut body_para_idx = 0usize;
-        let mut table_idx = 0usize;
-
-        for block in &self.document.body().content {
-            if blocks.len() >= max_blocks {
-                break;
-            }
-            match block {
-                BlockContent::Paragraph(para) => {
-                    let current_idx = body_para_idx;
-                    body_para_idx = body_para_idx.saturating_add(1);
-                    let text = get_paragraph_text(para);
-                    let trimmed = text.trim();
-                    let heading_level = detect_paragraph_heading_level(para);
-                    if trimmed.is_empty() && heading_level.is_none() {
-                        continue;
-                    }
-                    let anchor = para
-                        .para_id
-                        .as_deref()
-                        .map(|id| format!("para:{id}"))
-                        .unwrap_or_else(|| format!("p{current_idx}"));
-                    let style_id = para.formatting.as_ref().and_then(|f| f.style_id.clone());
-                    let is_list_item = para.list_rendering.is_some();
-                    let (bold, italic, underline, strike) = inspect_paragraph_run_marks(para);
-
-                    blocks.push(OfficeDocxFlowBlock::Paragraph {
-                        anchor,
-                        para_id: para.para_id.clone(),
-                        text: trimmed.to_owned(),
-                        heading_level,
-                        style_id,
-                        is_list_item,
-                        bold,
-                        italic,
-                        underline,
-                        strike,
-                    });
-                }
-                BlockContent::Table(table) => {
-                    let cur_table = table_idx;
-                    table_idx = table_idx.saturating_add(1);
-                    let mut rows_out = Vec::with_capacity(table.rows.len().min(64));
-                    for (r_idx, row) in table.rows.iter().take(64).enumerate() {
-                        let mut cells_out = Vec::with_capacity(row.cells.len().min(20));
-                        for cell in row.cells.iter().take(20) {
-                            let mut cell_lines = Vec::new();
-                            let mut first_anchor: Option<String> = None;
-                            let mut any_bold = r_idx == 0;
-                            for cb in &cell.content {
-                                if let BlockContent::Paragraph(cp) = cb {
-                                    if first_anchor.is_none() {
-                                        first_anchor =
-                                            cp.para_id.as_deref().map(|id| format!("para:{id}"));
-                                    }
-                                    let (b, _, _, _) = inspect_paragraph_run_marks(cp);
-                                    if b {
-                                        any_bold = true;
-                                    }
-                                    let t = get_paragraph_text(cp);
-                                    let tt = t.trim();
-                                    if !tt.is_empty() {
-                                        cell_lines.push(tt.to_owned());
-                                    }
-                                }
-                            }
-                            cells_out.push(OfficeDocxTableCell {
-                                para_anchor: first_anchor,
-                                text: cell_lines.join("\n"),
-                                bold: any_bold,
-                            });
-                        }
-                        rows_out.push(cells_out);
-                    }
-                    blocks.push(OfficeDocxFlowBlock::Table {
-                        anchor: format!("table:{cur_table}"),
-                        rows: rows_out,
-                    });
-                }
-                _ => {}
-            }
-        }
-
+        let mut global_para_idx = 0usize;
+        let mut global_table_idx = 0usize;
+        collect_flow_blocks_aligned(
+            &self.document.body().content,
+            max_blocks,
+            &mut global_para_idx,
+            &mut global_table_idx,
+            &mut blocks,
+        );
         blocks
     }
 
@@ -500,10 +428,18 @@ impl DocxEngineSession {
                         return Ok(());
                     }
                 }
-                self.document
+                if self
+                    .document
                     .replace_paragraph_text_at(*paragraph_index, text)
-                    .map(|_| ())
-                    .map_err(|e| Box::new((anchor, map_docx_error(&e))))
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                mutate_paragraph_in_model(
+                    &mut self.document.model_mut().body.content,
+                    &anchor,
+                    |para| set_paragraph_plain_text(para, text),
+                )
             }
             OfficeEditOperation::DocxReplaceParagraphById { paragraph_id, text } => {
                 let anchor = format!("para:{paragraph_id}");
@@ -522,46 +458,71 @@ impl DocxEngineSession {
                         return Ok(());
                     }
                 }
-                self.document
+                if self
+                    .document
                     .replace_paragraph_text(paragraph_id, text)
-                    .map(|_| ())
-                    .map_err(|e| Box::new((anchor, map_docx_error(&e))))
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                mutate_paragraph_in_model(
+                    &mut self.document.model_mut().body.content,
+                    &anchor,
+                    |para| set_paragraph_plain_text(para, text),
+                )
             }
             OfficeEditOperation::DocxInsertParagraph {
                 after_anchor,
                 text,
                 style_id,
             } => {
-                let para_id = self.resolve_paragraph_id_for_anchor(after_anchor)?;
-                let mut para_input = json!({ "text": text });
-                if let Some(style) = style_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                    para_input["styleId"] = json!(style);
+                if let Ok(para_id) = self.resolve_paragraph_id_for_anchor(after_anchor) {
+                    let mut para_input = json!({ "text": text });
+                    if let Some(style) = style_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        para_input["styleId"] = json!(style);
+                    }
+                    let mut step = json!({
+                        "op": "insertParagraphs",
+                        "target": {
+                            "story": "body",
+                            "paraId": para_id,
+                        },
+                        "at": "end",
+                        "paragraphs": [para_input],
+                    });
+                    if let Some(suggest) = suggest_obj {
+                        step["suggest"] = suggest;
+                    }
+                    if self.run_docx_json_step(after_anchor.clone(), step).is_ok() {
+                        return Ok(());
+                    }
                 }
-                let mut step = json!({
-                    "op": "insertParagraphs",
-                    "target": {
-                        "story": "body",
-                        "paraId": para_id,
-                    },
-                    "at": "end",
-                    "paragraphs": [para_input],
-                });
-                if let Some(suggest) = suggest_obj {
-                    step["suggest"] = suggest;
-                }
-                self.run_docx_json_step(after_anchor.clone(), step)
+                insert_paragraph_after_in_model(
+                    &mut self.document.model_mut().body.content,
+                    after_anchor,
+                    text,
+                    style_id.as_deref(),
+                )
             }
             OfficeEditOperation::DocxSetParagraphStyle { anchor, style_id } => {
-                let para_id = self.resolve_paragraph_id_for_anchor(anchor)?;
-                let step = json!({
-                    "op": "setParagraphStyle",
-                    "target": {
-                        "story": "body",
-                        "paraId": para_id,
-                    },
-                    "styleId": style_id,
-                });
-                self.run_docx_json_step(anchor.clone(), step)
+                if let Ok(para_id) = self.resolve_paragraph_id_for_anchor(anchor) {
+                    let step = json!({
+                        "op": "setParagraphStyle",
+                        "target": {
+                            "story": "body",
+                            "paraId": para_id,
+                        },
+                        "styleId": style_id,
+                    });
+                    if self.run_docx_json_step(anchor.clone(), step).is_ok() {
+                        return Ok(());
+                    }
+                }
+                mutate_paragraph_in_model(
+                    &mut self.document.model_mut().body.content,
+                    anchor,
+                    |para| apply_paragraph_style_in_model(para, style_id),
+                )
             }
             OfficeEditOperation::DocxSetContentControlText {
                 control_index,
@@ -623,73 +584,116 @@ impl DocxEngineSession {
                 italic,
                 underline,
                 strike,
+                alignment,
             } => {
-                let para_id = self.resolve_paragraph_id_for_anchor(anchor)?;
-                let para_text = self
-                    .document
-                    .paragraph(&para_id)
-                    .map(get_paragraph_text)
-                    .unwrap_or_default();
-                if para_text.trim().is_empty() {
-                    return Ok(());
-                }
-                let mut set_map = serde_json::Map::new();
-                let mut clear_vec: Vec<&str> = Vec::new();
-                match bold {
-                    Some(true) => {
-                        set_map.insert("bold".to_owned(), json!(true));
+                let has_inline_patch =
+                    bold.is_some() || italic.is_some() || underline.is_some() || strike.is_some();
+                if alignment.is_none()
+                    && has_inline_patch
+                    && let Ok(para_id) = self.resolve_paragraph_id_for_anchor(anchor)
+                {
+                    let para_text = self
+                        .document
+                        .paragraph(&para_id)
+                        .map(get_paragraph_text)
+                        .unwrap_or_default();
+                    if para_text.trim().is_empty() {
+                        return Ok(());
                     }
-                    Some(false) => clear_vec.push("bold"),
-                    None => {}
-                }
-                match italic {
-                    Some(true) => {
-                        set_map.insert("italic".to_owned(), json!(true));
+                    let mut set_map = serde_json::Map::new();
+                    let mut clear_vec: Vec<&str> = Vec::new();
+                    match bold {
+                        Some(true) => {
+                            set_map.insert("bold".to_owned(), json!(true));
+                        }
+                        Some(false) => clear_vec.push("bold"),
+                        None => {}
                     }
-                    Some(false) => clear_vec.push("italic"),
-                    None => {}
-                }
-                match underline {
-                    Some(true) => {
-                        set_map.insert("underline".to_owned(), json!("single"));
+                    match italic {
+                        Some(true) => {
+                            set_map.insert("italic".to_owned(), json!(true));
+                        }
+                        Some(false) => clear_vec.push("italic"),
+                        None => {}
                     }
-                    Some(false) => clear_vec.push("underline"),
-                    None => {}
-                }
-                match strike {
-                    Some(true) => {
-                        set_map.insert("strike".to_owned(), json!(true));
+                    match underline {
+                        Some(true) => {
+                            set_map.insert("underline".to_owned(), json!("single"));
+                        }
+                        Some(false) => clear_vec.push("underline"),
+                        None => {}
                     }
-                    Some(false) => clear_vec.push("strike"),
-                    None => {}
+                    match strike {
+                        Some(true) => {
+                            set_map.insert("strike".to_owned(), json!(true));
+                        }
+                        Some(false) => clear_vec.push("strike"),
+                        None => {}
+                    }
+                    let mut step = json!({
+                        "op": "formatText",
+                        "target": {
+                            "kind": "paragraph",
+                            "story": "body",
+                            "paraId": para_id,
+                        },
+                        "onUnsupported": "skip",
+                    });
+                    if !set_map.is_empty() {
+                        step["set"] = serde_json::Value::Object(set_map);
+                    }
+                    if !clear_vec.is_empty() {
+                        step["clear"] = json!(clear_vec);
+                    }
+                    if self.run_docx_json_step(anchor.clone(), step).is_ok() {
+                        return Ok(());
+                    }
                 }
-                let mut step = json!({
-                    "op": "formatText",
-                    "target": {
-                        "kind": "paragraph",
-                        "story": "body",
-                        "paraId": para_id,
+                mutate_paragraph_in_model(
+                    &mut self.document.model_mut().body.content,
+                    anchor,
+                    |para| {
+                        apply_paragraph_format_in_model(
+                            para,
+                            *bold,
+                            *italic,
+                            *underline,
+                            *strike,
+                            alignment.as_deref(),
+                        );
                     },
-                    "onUnsupported": "skip",
-                });
-                if !set_map.is_empty() {
-                    step["set"] = serde_json::Value::Object(set_map);
-                }
-                if !clear_vec.is_empty() {
-                    step["clear"] = json!(clear_vec);
-                }
-                self.run_docx_json_step(anchor.clone(), step)
+                )
             }
             OfficeEditOperation::DocxDeleteParagraph { anchor } => {
-                let para_id = self.resolve_paragraph_id_for_anchor(anchor)?;
-                let step = json!({
-                    "op": "deleteParagraphs",
-                    "story": "body",
-                    "firstParaId": para_id,
-                    "lastParaId": para_id,
-                });
-                self.run_docx_json_step(anchor.clone(), step)
+                if let Ok(para_id) = self.resolve_paragraph_id_for_anchor(anchor) {
+                    let step = json!({
+                        "op": "deleteParagraphs",
+                        "story": "body",
+                        "firstParaId": para_id,
+                        "lastParaId": para_id,
+                    });
+                    if self.run_docx_json_step(anchor.clone(), step).is_ok() {
+                        return Ok(());
+                    }
+                }
+                delete_paragraph_in_model(&mut self.document.model_mut().body.content, anchor)
             }
+            OfficeEditOperation::DocxAddTableRow {
+                table_anchor,
+                after_row,
+            } => add_table_row_in_model(
+                &mut self.document.model_mut().body.content,
+                table_anchor,
+                *after_row,
+            ),
+            OfficeEditOperation::DocxDeleteTableRow {
+                table_anchor,
+                row_index,
+            } => delete_table_row_in_model(
+                &mut self.document.model_mut().body.content,
+                table_anchor,
+                *row_index,
+            ),
             _ => Err(Box::new((
                 String::new(),
                 VibexError::validation(
@@ -1089,4 +1093,667 @@ fn inspect_paragraph_run_marks(
     } else {
         (all_bold, all_italic, all_underline, all_strike)
     }
+}
+
+/// Traverses body blocks in the exact document order of `Document::paragraphs()`
+/// and `Document::tables()` so `p{idx}` and `table:{idx}` anchors remain 100%
+/// aligned across paragraphs, table cells, and block content controls even when
+/// `w14:paraId` is absent.
+fn collect_flow_blocks_aligned(
+    content: &[BlockContent],
+    max_blocks: usize,
+    global_para_idx: &mut usize,
+    global_table_idx: &mut usize,
+    out: &mut Vec<OfficeDocxFlowBlock>,
+) {
+    for block in content {
+        match block {
+            BlockContent::Paragraph(para) => {
+                let cur_idx = *global_para_idx;
+                *global_para_idx = global_para_idx.saturating_add(1);
+                if out.len() >= max_blocks {
+                    continue;
+                }
+                let text = get_paragraph_text(para);
+                let trimmed = text.trim();
+                let heading_level = detect_paragraph_heading_level(para);
+                if trimmed.is_empty() && heading_level.is_none() {
+                    continue;
+                }
+                let anchor = para
+                    .para_id
+                    .as_deref()
+                    .map(|id| format!("para:{id}"))
+                    .unwrap_or_else(|| format!("p{cur_idx}"));
+                let style_id = para.formatting.as_ref().and_then(|f| f.style_id.clone());
+                let alignment = para.formatting.as_ref().and_then(|f| f.alignment.clone());
+                let is_list_item = para.list_rendering.is_some();
+                let (bold, italic, underline, strike) = inspect_paragraph_run_marks(para);
+
+                out.push(OfficeDocxFlowBlock::Paragraph {
+                    anchor,
+                    para_id: para.para_id.clone(),
+                    text: trimmed.to_owned(),
+                    heading_level,
+                    style_id,
+                    alignment,
+                    is_list_item,
+                    bold,
+                    italic,
+                    underline,
+                    strike,
+                });
+            }
+            BlockContent::Table(table) => {
+                let cur_table = *global_table_idx;
+                *global_table_idx = global_table_idx.saturating_add(1);
+                let emit_table = out.len() < max_blocks;
+                let mut rows_out = if emit_table {
+                    Vec::with_capacity(table.rows.len().min(64))
+                } else {
+                    Vec::new()
+                };
+
+                for (r_idx, row) in table.rows.iter().enumerate() {
+                    let emit_row = emit_table && r_idx < 64;
+                    let mut cells_out = if emit_row {
+                        Vec::with_capacity(row.cells.len().min(20))
+                    } else {
+                        Vec::new()
+                    };
+
+                    for (c_idx, cell) in row.cells.iter().enumerate() {
+                        let emit_cell = emit_row && c_idx < 20;
+                        let mut cell_lines = Vec::new();
+                        let mut first_anchor: Option<String> = None;
+                        let mut any_bold = r_idx == 0;
+                        collect_cell_paragraphs_aligned(
+                            &cell.content,
+                            global_para_idx,
+                            global_table_idx,
+                            emit_cell,
+                            &mut first_anchor,
+                            &mut any_bold,
+                            &mut cell_lines,
+                        );
+                        if emit_cell {
+                            cells_out.push(OfficeDocxTableCell {
+                                para_anchor: first_anchor,
+                                text: cell_lines.join("\n"),
+                                bold: any_bold,
+                            });
+                        }
+                    }
+
+                    if emit_row {
+                        rows_out.push(cells_out);
+                    }
+                }
+
+                if emit_table {
+                    out.push(OfficeDocxFlowBlock::Table {
+                        anchor: format!("table:{cur_table}"),
+                        rows: rows_out,
+                    });
+                }
+            }
+            BlockContent::BlockSdt(sdt) => {
+                collect_flow_blocks_aligned(
+                    &sdt.content,
+                    max_blocks,
+                    global_para_idx,
+                    global_table_idx,
+                    out,
+                );
+            }
+            BlockContent::RawXml(_) => {}
+        }
+    }
+}
+
+fn collect_cell_paragraphs_aligned(
+    blocks: &[BlockContent],
+    global_para_idx: &mut usize,
+    global_table_idx: &mut usize,
+    emit_cell: bool,
+    first_anchor: &mut Option<String>,
+    any_bold: &mut bool,
+    cell_lines: &mut Vec<String>,
+) {
+    for cb in blocks {
+        match cb {
+            BlockContent::Paragraph(cp) => {
+                let cp_idx = *global_para_idx;
+                *global_para_idx = global_para_idx.saturating_add(1);
+                if emit_cell {
+                    if first_anchor.is_none() {
+                        *first_anchor = Some(
+                            cp.para_id
+                                .as_deref()
+                                .map(|id| format!("para:{id}"))
+                                .unwrap_or_else(|| format!("p{cp_idx}")),
+                        );
+                    }
+                    let (b, _, _, _) = inspect_paragraph_run_marks(cp);
+                    if b {
+                        *any_bold = true;
+                    }
+                    let t = get_paragraph_text(cp);
+                    let tt = t.trim();
+                    if !tt.is_empty() {
+                        cell_lines.push(tt.to_owned());
+                    }
+                }
+            }
+            BlockContent::Table(nested_table) => {
+                *global_table_idx = global_table_idx.saturating_add(1);
+                for row in &nested_table.rows {
+                    for cell in &row.cells {
+                        collect_cell_paragraphs_aligned(
+                            &cell.content,
+                            global_para_idx,
+                            global_table_idx,
+                            false,
+                            first_anchor,
+                            any_bold,
+                            cell_lines,
+                        );
+                    }
+                }
+            }
+            BlockContent::BlockSdt(sdt) => {
+                collect_cell_paragraphs_aligned(
+                    &sdt.content,
+                    global_para_idx,
+                    global_table_idx,
+                    emit_cell,
+                    first_anchor,
+                    any_bold,
+                    cell_lines,
+                );
+            }
+            BlockContent::RawXml(_) => {}
+        }
+    }
+}
+
+enum AnchorTarget<'a> {
+    ParaId(&'a str),
+    Index(usize),
+}
+
+fn parse_docx_anchor_target(anchor: &str) -> Result<AnchorTarget<'_>, Box<(String, VibexError)>> {
+    let trimmed = anchor.trim();
+    if let Some(pid) = trimmed.strip_prefix("para:") {
+        return Ok(AnchorTarget::ParaId(pid));
+    }
+    if let Some(idx_s) = trimmed.strip_prefix('p')
+        && let Ok(idx) = idx_s.parse::<usize>()
+    {
+        return Ok(AnchorTarget::Index(idx));
+    }
+    Err(Box::new((
+        trimmed.to_owned(),
+        VibexError::validation(
+            office_codes::TARGET_OUT_OF_BOUNDS,
+            "Unrecognized DOCX paragraph anchor",
+        ),
+    )))
+}
+
+fn mutate_paragraph_in_model<F>(
+    blocks: &mut [BlockContent],
+    anchor: &str,
+    mut f: F,
+) -> Result<(), Box<(String, VibexError)>>
+where
+    F: FnMut(&mut Paragraph),
+{
+    let target = parse_docx_anchor_target(anchor)?;
+    let mut cur_idx = 0usize;
+    if mutate_paragraph_walk(blocks, &target, &mut cur_idx, &mut f) {
+        Ok(())
+    } else {
+        Err(Box::new((
+            anchor.trim().to_owned(),
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Target DOCX paragraph was not found",
+            ),
+        )))
+    }
+}
+
+fn mutate_paragraph_walk<F>(
+    blocks: &mut [BlockContent],
+    target: &AnchorTarget<'_>,
+    cur_idx: &mut usize,
+    f: &mut F,
+) -> bool
+where
+    F: FnMut(&mut Paragraph),
+{
+    for block in blocks {
+        match block {
+            BlockContent::Paragraph(para) => {
+                let idx = *cur_idx;
+                *cur_idx = cur_idx.saturating_add(1);
+                let matched = match target {
+                    AnchorTarget::ParaId(pid) => para.para_id.as_deref() == Some(*pid),
+                    AnchorTarget::Index(want) => idx == *want,
+                };
+                if matched {
+                    f(Arc::make_mut(para));
+                    return true;
+                }
+            }
+            BlockContent::Table(table) => {
+                for row in &mut Arc::make_mut(table).rows {
+                    for cell in &mut row.cells {
+                        if mutate_paragraph_walk(&mut cell.content, target, cur_idx, f) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            BlockContent::BlockSdt(sdt) => {
+                if mutate_paragraph_walk(&mut Arc::make_mut(sdt).content, target, cur_idx, f) {
+                    return true;
+                }
+            }
+            BlockContent::RawXml(_) => {}
+        }
+    }
+    false
+}
+
+fn set_paragraph_plain_text(para: &mut Paragraph, text: &str) {
+    let template_run_fmt = para.content.iter().find_map(|node| match node {
+        ParagraphContent::Inline(InlineNode::Run(r)) => r.formatting.clone(),
+        _ => None,
+    });
+    let mut run_content = Vec::new();
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if line_idx > 0 {
+            run_content.push(RunContent::Break {
+                break_type: None,
+                clear: None,
+            });
+        }
+        if !line.is_empty() || text.is_empty() {
+            let preserve = (line.starts_with(' ') || line.ends_with(' ') || line.contains("  "))
+                .then_some(true);
+            run_content.push(RunContent::Text {
+                text: line.to_owned(),
+                preserve_space: preserve,
+            });
+        }
+    }
+    let run: betteroffice_docx::Run =
+        serde_json::from_value(json!({ "type": "run", "content": [] }))
+            .expect("construct empty Run");
+    let mut run = run;
+    run.formatting = template_run_fmt;
+    run.content = run_content;
+    para.content = vec![ParagraphContent::Inline(InlineNode::Run(run))];
+}
+
+fn apply_paragraph_style_in_model(para: &mut Paragraph, style_id: &str) {
+    let fmt = para.formatting.get_or_insert_with(Default::default);
+    fmt.style_id = Some(style_id.to_owned());
+    let lower = style_id.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("heading")
+        && let Ok(lvl) = rest.trim().parse::<u8>()
+        && (1..=6).contains(&lvl)
+    {
+        fmt.outline_level = Some(f64::from(lvl - 1));
+    } else if lower == "normal" {
+        fmt.outline_level = None;
+    }
+}
+
+fn apply_paragraph_format_in_model(
+    para: &mut Paragraph,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    strike: Option<bool>,
+    alignment: Option<&str>,
+) {
+    if let Some(align) = alignment {
+        let fmt = para.formatting.get_or_insert_with(Default::default);
+        if align.trim().is_empty() || align.eq_ignore_ascii_case("none") {
+            fmt.alignment = None;
+        } else {
+            fmt.alignment = Some(align.to_owned());
+        }
+    }
+    if bold.is_none() && italic.is_none() && underline.is_none() && strike.is_none() {
+        return;
+    }
+    for node in &mut para.content {
+        if let ParagraphContent::Inline(InlineNode::Run(run)) = node {
+            let rfmt = run.formatting.get_or_insert_with(Default::default);
+            if let Some(b) = bold {
+                rfmt.bold = b.then_some(true);
+            }
+            if let Some(i) = italic {
+                rfmt.italic = i.then_some(true);
+            }
+            if let Some(u) = underline {
+                rfmt.underline = if u {
+                    serde_json::from_value(json!("single")).ok()
+                } else {
+                    None
+                };
+            }
+            if let Some(s) = strike {
+                rfmt.strike = s.then_some(true);
+                if !s {
+                    rfmt.double_strike = None;
+                }
+            }
+        }
+    }
+}
+
+fn insert_paragraph_after_in_model(
+    blocks: &mut Vec<BlockContent>,
+    after_anchor: &str,
+    text: &str,
+    style_id: Option<&str>,
+) -> Result<(), Box<(String, VibexError)>> {
+    let target = parse_docx_anchor_target(after_anchor)?;
+    let mut cur_idx = 0usize;
+    if insert_paragraph_walk(blocks, &target, &mut cur_idx, text, style_id) {
+        Ok(())
+    } else {
+        Err(Box::new((
+            after_anchor.trim().to_owned(),
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Target DOCX paragraph for insertion was not found",
+            ),
+        )))
+    }
+}
+
+fn insert_paragraph_walk(
+    blocks: &mut Vec<BlockContent>,
+    target: &AnchorTarget<'_>,
+    cur_idx: &mut usize,
+    text: &str,
+    style_id: Option<&str>,
+) -> bool {
+    let mut insert_at: Option<(usize, Paragraph)> = None;
+    for (pos, block) in blocks.iter_mut().enumerate() {
+        match block {
+            BlockContent::Paragraph(para) => {
+                let idx = *cur_idx;
+                *cur_idx = cur_idx.saturating_add(1);
+                let matched = match target {
+                    AnchorTarget::ParaId(pid) => para.para_id.as_deref() == Some(*pid),
+                    AnchorTarget::Index(want) => idx == *want,
+                };
+                if matched {
+                    let mut cloned = (**para).clone();
+                    cloned.para_id = None;
+                    cloned.source_ordinal = None;
+                    set_paragraph_plain_text(&mut cloned, text);
+                    if let Some(sid) = style_id.filter(|s| !s.trim().is_empty()) {
+                        apply_paragraph_style_in_model(&mut cloned, sid);
+                    }
+                    insert_at = Some((pos + 1, cloned));
+                    break;
+                }
+            }
+            BlockContent::Table(table) => {
+                for row in &mut Arc::make_mut(table).rows {
+                    for cell in &mut row.cells {
+                        if insert_paragraph_walk(&mut cell.content, target, cur_idx, text, style_id)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            BlockContent::BlockSdt(sdt) => {
+                if insert_paragraph_walk(
+                    &mut Arc::make_mut(sdt).content,
+                    target,
+                    cur_idx,
+                    text,
+                    style_id,
+                ) {
+                    return true;
+                }
+            }
+            BlockContent::RawXml(_) => {}
+        }
+    }
+    if let Some((pos, new_para)) = insert_at {
+        blocks.insert(pos, BlockContent::Paragraph(Arc::new(new_para)));
+        return true;
+    }
+    false
+}
+
+fn delete_paragraph_in_model(
+    blocks: &mut Vec<BlockContent>,
+    anchor: &str,
+) -> Result<(), Box<(String, VibexError)>> {
+    let target = parse_docx_anchor_target(anchor)?;
+    let mut cur_idx = 0usize;
+    if delete_paragraph_walk(blocks, &target, &mut cur_idx) {
+        Ok(())
+    } else {
+        Err(Box::new((
+            anchor.trim().to_owned(),
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Target DOCX paragraph for deletion was not found",
+            ),
+        )))
+    }
+}
+
+fn delete_paragraph_walk(
+    blocks: &mut Vec<BlockContent>,
+    target: &AnchorTarget<'_>,
+    cur_idx: &mut usize,
+) -> bool {
+    let mut remove_pos: Option<usize> = None;
+    for (pos, block) in blocks.iter_mut().enumerate() {
+        match block {
+            BlockContent::Paragraph(para) => {
+                let idx = *cur_idx;
+                *cur_idx = cur_idx.saturating_add(1);
+                let matched = match target {
+                    AnchorTarget::ParaId(pid) => para.para_id.as_deref() == Some(*pid),
+                    AnchorTarget::Index(want) => idx == *want,
+                };
+                if matched {
+                    remove_pos = Some(pos);
+                    break;
+                }
+            }
+            BlockContent::Table(table) => {
+                for row in &mut Arc::make_mut(table).rows {
+                    for cell in &mut row.cells {
+                        if delete_paragraph_walk(&mut cell.content, target, cur_idx) {
+                            // Keep at least one empty paragraph inside a table cell per OOXML schema!
+                            if cell.content.is_empty() {
+                                let blank: Paragraph = serde_json::from_value(json!({
+                                    "type": "paragraph",
+                                    "content": []
+                                }))
+                                .expect("construct blank Paragraph");
+                                cell.content.push(BlockContent::Paragraph(Arc::new(blank)));
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+            BlockContent::BlockSdt(sdt) => {
+                if delete_paragraph_walk(&mut Arc::make_mut(sdt).content, target, cur_idx) {
+                    return true;
+                }
+            }
+            BlockContent::RawXml(_) => {}
+        }
+    }
+    if let Some(pos) = remove_pos {
+        if blocks.len() <= 1 {
+            if let BlockContent::Paragraph(p) = &mut blocks[pos] {
+                set_paragraph_plain_text(Arc::make_mut(p), "");
+            }
+        } else {
+            blocks.remove(pos);
+        }
+        return true;
+    }
+    false
+}
+
+fn parse_table_index(table_anchor: &str) -> Result<usize, Box<(String, VibexError)>> {
+    let trimmed = table_anchor.trim();
+    trimmed
+        .strip_prefix("table:")
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| {
+            Box::new((
+                trimmed.to_owned(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid DOCX table anchor (expected table:<index>)",
+                ),
+            ))
+        })
+}
+
+fn find_table_mut_walk<'a>(
+    blocks: &'a mut [BlockContent],
+    want_idx: usize,
+    cur_idx: &mut usize,
+) -> Option<&'a mut betteroffice_docx::Table> {
+    for block in blocks {
+        match block {
+            BlockContent::Table(table) => {
+                let idx = *cur_idx;
+                *cur_idx = cur_idx.saturating_add(1);
+                if idx == want_idx {
+                    return Some(Arc::make_mut(table));
+                }
+                for row in &mut Arc::make_mut(table).rows {
+                    for cell in &mut row.cells {
+                        if let Some(found) =
+                            find_table_mut_walk(&mut cell.content, want_idx, cur_idx)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            BlockContent::BlockSdt(sdt) => {
+                if let Some(found) =
+                    find_table_mut_walk(&mut Arc::make_mut(sdt).content, want_idx, cur_idx)
+                {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn add_table_row_in_model(
+    blocks: &mut [BlockContent],
+    table_anchor: &str,
+    after_row: Option<usize>,
+) -> Result<(), Box<(String, VibexError)>> {
+    let want = parse_table_index(table_anchor)?;
+    let mut cur = 0usize;
+    let table = find_table_mut_walk(blocks, want, &mut cur).ok_or_else(|| {
+        Box::new((
+            table_anchor.to_owned(),
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Target DOCX table was not found",
+            ),
+        ))
+    })?;
+    let template_idx = after_row
+        .unwrap_or_else(|| table.rows.len().saturating_sub(1))
+        .min(table.rows.len().saturating_sub(1));
+    let Some(template_row) = table.rows.get(template_idx) else {
+        return Err(Box::new((
+            table_anchor.to_owned(),
+            VibexError::validation(office_codes::EDIT_REFUSED, "DOCX table has no template row"),
+        )));
+    };
+    let mut new_row = template_row.clone();
+    new_row.leading_bookmarks = None;
+    for cell in &mut new_row.cells {
+        cell.leading_bookmarks = None;
+        let mut blank_para = cell
+            .content
+            .iter()
+            .find_map(|b| match b {
+                BlockContent::Paragraph(p) => Some((**p).clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                serde_json::from_value(json!({ "type": "paragraph", "content": [] }))
+                    .expect("construct blank Paragraph")
+            });
+        blank_para.para_id = None;
+        blank_para.source_ordinal = None;
+        set_paragraph_plain_text(&mut blank_para, "");
+        cell.content = vec![BlockContent::Paragraph(Arc::new(blank_para))];
+    }
+    let insert_pos = after_row
+        .map(|r| (r + 1).min(table.rows.len()))
+        .unwrap_or(table.rows.len());
+    table.rows.insert(insert_pos, new_row);
+    Ok(())
+}
+
+fn delete_table_row_in_model(
+    blocks: &mut [BlockContent],
+    table_anchor: &str,
+    row_index: usize,
+) -> Result<(), Box<(String, VibexError)>> {
+    let want = parse_table_index(table_anchor)?;
+    let mut cur = 0usize;
+    let table = find_table_mut_walk(blocks, want, &mut cur).ok_or_else(|| {
+        Box::new((
+            table_anchor.to_owned(),
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Target DOCX table was not found",
+            ),
+        ))
+    })?;
+    if table.rows.len() <= 1 {
+        return Err(Box::new((
+            table_anchor.to_owned(),
+            VibexError::validation(
+                office_codes::EDIT_REFUSED,
+                "Cannot delete the final remaining row of a DOCX table",
+            ),
+        )));
+    }
+    if row_index >= table.rows.len() {
+        return Err(Box::new((
+            table_anchor.to_owned(),
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "DOCX table row index is out of bounds",
+            ),
+        )));
+    }
+    table.rows.remove(row_index);
+    Ok(())
 }
