@@ -31,6 +31,7 @@ pub enum OfficeDockPopover {
     XlsxFillColor,
     XlsxNumberFormat,
     XlsxDataOps,
+    XlsxFreezePanes,
     PptxInsertShape,
 }
 
@@ -1367,8 +1368,36 @@ fn render_edit_mode_pod(
                 .as_ref()
                 .map(|v| v.frozen_cols)
                 .unwrap_or(0);
-            let b_freeze = Arc::clone(&bridge);
-            let next_frozen = if frozen_rows > 0 { 0 } else { 1 };
+            let freeze_active = frozen_rows > 0
+                || frozen_cols > 0
+                || dock_popover.get() == OfficeDockPopover::XlsxFreezePanes;
+            let freeze_label = match (frozen_rows, frozen_cols) {
+                (0, 0) => locale.tr("Freeze ▾", "冻结窗格 ▾", "凍結窗格 ▾").to_owned(),
+                (1, 0) => locale
+                    .tr("Frozen row 1 ▾", "已冻结首行 ▾", "已凍結首列 ▾")
+                    .to_owned(),
+                (0, 1) => locale
+                    .tr("Frozen col A ▾", "已冻结首列 ▾", "已凍結首欄 ▾")
+                    .to_owned(),
+                (r, 0) => locale.tr_fmt(
+                    "Frozen {r} rows ▾",
+                    "已冻结前 {r} 行 ▾",
+                    "已凍結前 {r} 列 ▾",
+                    &[("r", r.to_string())],
+                ),
+                (0, c) => locale.tr_fmt(
+                    "Frozen {c} cols ▾",
+                    "已冻结前 {c} 列 ▾",
+                    "已凍結前 {c} 欄 ▾",
+                    &[("c", c.to_string())],
+                ),
+                (r, c) => locale.tr_fmt(
+                    "Frozen {r}R·{c}C ▾",
+                    "已冻结 {r}行·{c}列 ▾",
+                    "已凍結 {r}列·{c}欄 ▾",
+                    &[("r", r.to_string()), ("c", c.to_string())],
+                ),
+            };
 
             let data_well = sub_well(theme)
                 .child(pod_text_btn(
@@ -1387,19 +1416,18 @@ fn render_edit_mode_pod(
                     },
                 ))
                 .child(pod_text_btn(
-                    locale.tr("Freeze", "冻结首行", "凍結首列"),
+                    freeze_label,
                     None,
-                    frozen_rows > 0,
+                    freeze_active,
                     snap.busy,
                     theme,
                     move || {
-                        b_freeze.send(OfficeUiCommand::ApplyEdits(vec![
-                            OfficeEditOperation::XlsxSetFreezePanes {
-                                sheet_index: sheet_idx,
-                                frozen_rows: next_frozen,
-                                frozen_cols,
-                            },
-                        ]));
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::XlsxFreezePanes,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
                     },
                 ));
 
@@ -1718,6 +1746,8 @@ pub fn render_dock_popover_overlay(
             let r_col = range_a1.clone();
             let b_del_col = Arc::clone(&bridge);
             let r_del_col = range_a1.clone();
+            let b_autofit = Arc::clone(&bridge);
+            let r_autofit = range_a1.clone();
             let b_clr = bridge;
             let r_clr = range_a1;
 
@@ -1853,7 +1883,155 @@ pub fn render_dock_popover_overlay(
                         ]));
                     },
                 ))
+                .child(popover_item_btn(
+                    locale.tr(
+                        "AutoFit selected column width",
+                        "自动适配列宽 (AutoFit)",
+                        "自動調整欄寬 (AutoFit)",
+                    ),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_autofit.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxAutoFitColumns {
+                                sheet_index: sheet_idx,
+                                range_a1: r_autofit.clone(),
+                            },
+                        ]));
+                    },
+                ))
                 .into_element()
+        }
+        OfficeDockPopover::XlsxFreezePanes => {
+            let cur_frozen_rows = snap
+                .xlsx_viewport
+                .as_ref()
+                .map(|v| v.frozen_rows)
+                .unwrap_or(0);
+            let cur_frozen_cols = snap
+                .xlsx_viewport
+                .as_ref()
+                .map(|v| v.frozen_cols)
+                .unwrap_or(0);
+            let sel_anchor = snap.selection.as_ref().map(|s| s.anchor.as_str());
+            let (sel_r, sel_c) = active_xlsx_row_col_zero_based(snap);
+            let (target_r, target_c, cell_label) =
+                crate::xlsx_grid::plan_xlsx_freeze_panes_for_selection(sel_anchor);
+
+            let cell_freeze_label = if sel_r == 0 && sel_c == 0 {
+                let base_lbl = locale.tr(
+                    "Freeze row 1 & col A (at B2)",
+                    "冻结首行与首列 (B2：1行·1列)",
+                    "凍結首列與首欄 (B2：1列·1欄)",
+                );
+                if (cur_frozen_rows, cur_frozen_cols) == (1, 1) {
+                    format!("✓ {base_lbl}")
+                } else {
+                    base_lbl.to_owned()
+                }
+            } else {
+                let base_lbl = match (target_r, target_c) {
+                    (r, c) if r > 0 && c > 0 => locale.tr_fmt(
+                        "Freeze at {cell} ({r} rows, {c} cols)",
+                        "按当前格冻结 ({cell}：前{r}行·前{c}列)",
+                        "按目前格凍結 ({cell}：前{r}列·前{c}欄)",
+                        &[
+                            ("cell", cell_label),
+                            ("r", r.to_string()),
+                            ("c", c.to_string()),
+                        ],
+                    ),
+                    (r, 0) => locale.tr_fmt(
+                        "Freeze above {cell} ({r} rows)",
+                        "按当前格冻结 ({cell}：前 {r} 行)",
+                        "按目前格凍結 ({cell}：前 {r} 列)",
+                        &[("cell", cell_label), ("r", r.to_string())],
+                    ),
+                    (_, c) => locale.tr_fmt(
+                        "Freeze left of {cell} ({c} cols)",
+                        "按当前格冻结 ({cell}：前 {c} 列)",
+                        "按目前格凍結 ({cell}：前 {c} 欄)",
+                        &[("cell", cell_label), ("c", c.to_string())],
+                    ),
+                };
+                if (cur_frozen_rows, cur_frozen_cols) == (target_r, target_c) {
+                    format!("✓ {base_lbl}")
+                } else {
+                    base_lbl
+                }
+            };
+
+            let top_row_lbl = {
+                let raw = locale.tr("Freeze top row", "冻结首行", "凍結首列");
+                if (cur_frozen_rows, cur_frozen_cols) == (1, 0) {
+                    format!("✓ {raw}")
+                } else {
+                    raw.to_owned()
+                }
+            };
+            let first_col_lbl = {
+                let raw = locale.tr("Freeze first column", "冻结首列", "凍結首欄");
+                if (cur_frozen_rows, cur_frozen_cols) == (0, 1) {
+                    format!("✓ {raw}")
+                } else {
+                    raw.to_owned()
+                }
+            };
+
+            let b_sel_freeze = Arc::clone(&bridge);
+            let b_top_row = Arc::clone(&bridge);
+            let b_first_col = Arc::clone(&bridge);
+
+            let mut menu = popover_card_shell(252.0, theme)
+                .child(popover_item_btn(&cell_freeze_label, theme, move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b_sel_freeze.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxSetFreezePanes {
+                            sheet_index: sheet_idx,
+                            frozen_rows: target_r,
+                            frozen_cols: target_c,
+                        },
+                    ]));
+                }))
+                .child(popover_item_btn(&top_row_lbl, theme, move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b_top_row.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxSetFreezePanes {
+                            sheet_index: sheet_idx,
+                            frozen_rows: 1,
+                            frozen_cols: 0,
+                        },
+                    ]));
+                }))
+                .child(popover_item_btn(&first_col_lbl, theme, move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b_first_col.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxSetFreezePanes {
+                            sheet_index: sheet_idx,
+                            frozen_rows: 0,
+                            frozen_cols: 1,
+                        },
+                    ]));
+                }));
+
+            if cur_frozen_rows > 0 || cur_frozen_cols > 0 {
+                let b_unfreeze = bridge;
+                menu = menu.child(popover_item_btn(
+                    locale.tr("Unfreeze panes", "取消冻结窗格", "取消凍結窗格"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_unfreeze.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetFreezePanes {
+                                sheet_index: sheet_idx,
+                                frozen_rows: 0,
+                                frozen_cols: 0,
+                            },
+                        ]));
+                    },
+                ));
+            }
+            menu.into_element()
         }
         OfficeDockPopover::PptxInsertShape => {
             let slide_idx = snap.active_page_or_slide;

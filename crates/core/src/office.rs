@@ -741,6 +741,16 @@ pub enum OfficeEditOperation {
         sheet_index: usize,
         range_a1: String,
     },
+    XlsxSetColumnWidth {
+        sheet_index: usize,
+        range_a1: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_pt: Option<u16>,
+    },
+    XlsxAutoFitColumns {
+        sheet_index: usize,
+        range_a1: String,
+    },
     PptxSetSlideNotes {
         slide_index: usize,
         text: String,

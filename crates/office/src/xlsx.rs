@@ -238,138 +238,151 @@ impl XlsxEngineSession {
         if row_count > 0 && col_count > 0 {
             let end_row = row_start.saturating_add(row_count - 1);
             let end_col = col_start.saturating_add(col_count - 1);
-            let window_range = CellRange::new(
-                CellRef::new(row_start, col_start),
-                CellRef::new(end_row, end_col),
-            );
-            let merges = self
-                .workbook
-                .merged_ranges(sheet_id, window_range)
-                .unwrap_or_default();
-            let formatted_grid = self
-                .workbook
-                .sheet_ids()
-                .get(sheet_index)
-                .cloned()
-                .and_then(|sid| {
-                    self.workbook
-                        .read_cells(&ReadRequest {
-                            ranges: vec![RangeTarget {
-                                sheet_id: sid,
-                                range: RangeAddress::RowCol {
-                                    start: CellPosition {
-                                        row: row_start,
-                                        col: col_start,
-                                    },
-                                    end: CellPosition {
-                                        row: end_row,
-                                        col: end_col,
-                                    },
-                                },
-                            }],
-                            include: Vec::new(),
-                        })
-                        .ok()
-                        .and_then(|res| res.ok())
-                        .and_then(|mut read| read.ranges.pop().map(|r| r.cells))
-                });
+            let pinned_prefix_end = if info.frozen_rows > 0 && row_start > 0 {
+                Some(info.frozen_rows.min(row_start).min(20) - 1)
+            } else {
+                None
+            };
+            let mut row_bands = Vec::with_capacity(2);
+            if let Some(p_end) = pinned_prefix_end {
+                row_bands.push((0_u32, p_end));
+            }
+            row_bands.push((row_start, end_row));
 
-            for r in row_start..=end_row {
-                for c in col_start..=end_col {
-                    let cell_ref = CellRef::new(r, c);
-                    let model_cell = sheet.cell(cell_ref);
-                    let shown = self.workbook.cell(sheet_id, cell_ref).ok();
-                    let formatted_text = formatted_grid
-                        .as_ref()
-                        .and_then(|rows| rows.get((r - row_start) as usize))
-                        .and_then(|cols| cols.get((c - col_start) as usize))
-                        .map(|cr| cr.display_text.as_str())
-                        .filter(|s| !s.is_empty());
+            for (band_r1, band_r2) in row_bands {
+                let window_range = CellRange::new(
+                    CellRef::new(band_r1, col_start),
+                    CellRef::new(band_r2, end_col),
+                );
+                let merges = self
+                    .workbook
+                    .merged_ranges(sheet_id, window_range)
+                    .unwrap_or_default();
+                let formatted_grid = self
+                    .workbook
+                    .sheet_ids()
+                    .get(sheet_index)
+                    .cloned()
+                    .and_then(|sid| {
+                        self.workbook
+                            .read_cells(&ReadRequest {
+                                ranges: vec![RangeTarget {
+                                    sheet_id: sid,
+                                    range: RangeAddress::RowCol {
+                                        start: CellPosition {
+                                            row: band_r1,
+                                            col: col_start,
+                                        },
+                                        end: CellPosition {
+                                            row: band_r2,
+                                            col: end_col,
+                                        },
+                                    },
+                                }],
+                                include: Vec::new(),
+                            })
+                            .ok()
+                            .and_then(|res| res.ok())
+                            .and_then(|mut read| read.ranges.pop().map(|r| r.cells))
+                    });
 
-                    let (value_kind, display_value) = match model_cell.map(|mc| &mc.value) {
-                        None | Some(CellValue::Empty) => {
-                            if shown.as_ref().is_none_or(|s| s.input.is_empty()) {
-                                continue;
+                for r in band_r1..=band_r2 {
+                    for c in col_start..=end_col {
+                        let cell_ref = CellRef::new(r, c);
+                        let model_cell = sheet.cell(cell_ref);
+                        let shown = self.workbook.cell(sheet_id, cell_ref).ok();
+                        let formatted_text = formatted_grid
+                            .as_ref()
+                            .and_then(|rows| rows.get((r - band_r1) as usize))
+                            .and_then(|cols| cols.get((c - col_start) as usize))
+                            .map(|cr| cr.display_text.as_str())
+                            .filter(|s| !s.is_empty());
+
+                        let (value_kind, display_value) = match model_cell.map(|mc| &mc.value) {
+                            None | Some(CellValue::Empty) => {
+                                if shown.as_ref().is_none_or(|s| s.input.is_empty()) {
+                                    continue;
+                                }
+                                (OfficeCellValueKind::Empty, String::new())
                             }
-                            (OfficeCellValueKind::Empty, String::new())
-                        }
-                        Some(CellValue::Text { value }) => {
-                            (OfficeCellValueKind::Text, value.clone())
-                        }
-                        Some(CellValue::Number { value }) => (
-                            OfficeCellValueKind::Number,
-                            formatted_text.map_or_else(|| format_number(*value), str::to_owned),
-                        ),
-                        Some(CellValue::Bool { value }) => (
-                            OfficeCellValueKind::Boolean,
-                            if *value { "TRUE" } else { "FALSE" }.to_owned(),
-                        ),
-                        Some(CellValue::Error { value }) => {
-                            (OfficeCellValueKind::Error, format!("{value:?}"))
-                        }
-                    };
+                            Some(CellValue::Text { value }) => {
+                                (OfficeCellValueKind::Text, value.clone())
+                            }
+                            Some(CellValue::Number { value }) => (
+                                OfficeCellValueKind::Number,
+                                formatted_text.map_or_else(|| format_number(*value), str::to_owned),
+                            ),
+                            Some(CellValue::Bool { value }) => (
+                                OfficeCellValueKind::Boolean,
+                                if *value { "TRUE" } else { "FALSE" }.to_owned(),
+                            ),
+                            Some(CellValue::Error { value }) => {
+                                (OfficeCellValueKind::Error, format!("{value:?}"))
+                            }
+                        };
 
-                    let (mut raw_input, formula) = match shown {
-                        Some(edit) if edit.is_formula => (edit.input.clone(), Some(edit.input)),
-                        Some(edit) => (edit.input, None),
-                        None => (display_value.clone(), None),
-                    };
+                        let (mut raw_input, formula) = match shown {
+                            Some(edit) if edit.is_formula => (edit.input.clone(), Some(edit.input)),
+                            Some(edit) => (edit.input, None),
+                            None => (display_value.clone(), None),
+                        };
 
-                    let single_range = CellRange::new(cell_ref, cell_ref);
-                    let fmt = self
-                        .workbook
-                        .selection_formatting(sheet_id, single_range)
-                        .ok();
-                    if formula.is_none()
-                        && !display_value.is_empty()
-                        && fmt.as_ref().and_then(|f| f.number_format)
-                            == Some(NumberFormatKind::Date)
-                    {
-                        raw_input = display_value.clone();
+                        let single_range = CellRange::new(cell_ref, cell_ref);
+                        let fmt = self
+                            .workbook
+                            .selection_formatting(sheet_id, single_range)
+                            .ok();
+                        if formula.is_none()
+                            && !display_value.is_empty()
+                            && fmt.as_ref().and_then(|f| f.number_format)
+                                == Some(NumberFormatKind::Date)
+                        {
+                            raw_input = display_value.clone();
+                        }
+                        let bold = fmt.as_ref().and_then(|f| f.bold).unwrap_or(false);
+                        let italic = fmt.as_ref().and_then(|f| f.italic).unwrap_or(false);
+                        let text_color = fmt.as_ref().and_then(|f| f.text_color.clone());
+                        let fill_color = fmt.as_ref().and_then(|f| f.fill_color.clone());
+                        let horizontal_align = fmt
+                            .as_ref()
+                            .and_then(|f| f.horizontal_alignment)
+                            .map(|align| format!("{align:?}").to_ascii_lowercase());
+                        let wrap_text = fmt
+                            .as_ref()
+                            .and_then(|f| f.text_wrapping)
+                            .is_some_and(|w| matches!(w, betteroffice_xlsx::TextWrapping::Wrap));
+                        let has_border = fmt
+                            .as_ref()
+                            .and_then(|f| f.border_preset)
+                            .is_some_and(|b| !matches!(b, betteroffice_xlsx::BorderPreset::None));
+
+                        let merge_span = merges.iter().find_map(|m| {
+                            (m.start == cell_ref).then(|| {
+                                (
+                                    m.end.row.saturating_sub(m.start.row) + 1,
+                                    m.end.col.saturating_sub(m.start.col) + 1,
+                                )
+                            })
+                        });
+
+                        cells.push(OfficeViewportCell {
+                            row: r,
+                            col: c,
+                            a1: format_a1(r, c),
+                            display_value,
+                            raw_input,
+                            formula,
+                            value_kind,
+                            bold,
+                            italic,
+                            text_color,
+                            fill_color,
+                            horizontal_align,
+                            merge_span,
+                            wrap_text,
+                            has_border,
+                        });
                     }
-                    let bold = fmt.as_ref().and_then(|f| f.bold).unwrap_or(false);
-                    let italic = fmt.as_ref().and_then(|f| f.italic).unwrap_or(false);
-                    let text_color = fmt.as_ref().and_then(|f| f.text_color.clone());
-                    let fill_color = fmt.as_ref().and_then(|f| f.fill_color.clone());
-                    let horizontal_align = fmt
-                        .as_ref()
-                        .and_then(|f| f.horizontal_alignment)
-                        .map(|align| format!("{align:?}").to_ascii_lowercase());
-                    let wrap_text = fmt
-                        .as_ref()
-                        .and_then(|f| f.text_wrapping)
-                        .is_some_and(|w| matches!(w, betteroffice_xlsx::TextWrapping::Wrap));
-                    let has_border = fmt
-                        .as_ref()
-                        .and_then(|f| f.border_preset)
-                        .is_some_and(|b| !matches!(b, betteroffice_xlsx::BorderPreset::None));
-
-                    let merge_span = merges.iter().find_map(|m| {
-                        (m.start == cell_ref).then(|| {
-                            (
-                                m.end.row.saturating_sub(m.start.row) + 1,
-                                m.end.col.saturating_sub(m.start.col) + 1,
-                            )
-                        })
-                    });
-
-                    cells.push(OfficeViewportCell {
-                        row: r,
-                        col: c,
-                        a1: format_a1(r, c),
-                        display_value,
-                        raw_input,
-                        formula,
-                        value_kind,
-                        bold,
-                        italic,
-                        text_color,
-                        fill_color,
-                        horizontal_align,
-                        merge_span,
-                        wrap_text,
-                        has_border,
-                    });
                 }
             }
         }
@@ -948,6 +961,50 @@ impl XlsxEngineSession {
                         Err(e) => Err(e),
                     }
                 }
+                OfficeEditOperation::XlsxSetColumnWidth {
+                    sheet_index,
+                    range_a1,
+                    width_pt,
+                } => {
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+                    if CellRange::parse_a1(clean_range).is_err() {
+                        Err(Box::new((
+                            anchor,
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Invalid A1 cell range for column width",
+                            ),
+                        )))
+                    } else {
+                        match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                            Ok(sheet_id_str) => {
+                                let excel_w = width_pt.map(|pt| {
+                                    pt_to_excel_col_width(
+                                        f32::from(pt),
+                                        &self.workbook.model().styles,
+                                    )
+                                });
+                                self.run_xlsx_batch_step(
+                                    anchor,
+                                    json!({
+                                        "op": "setColumnWidth",
+                                        "target": {
+                                            "sheetId": sheet_id_str,
+                                            "range": { "kind": "a1", "a1": clean_range },
+                                        },
+                                        "width": excel_w,
+                                    }),
+                                )
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                OfficeEditOperation::XlsxAutoFitColumns {
+                    sheet_index,
+                    range_a1,
+                } => self.auto_fit_xlsx_columns(*sheet_index, range_a1),
                 OfficeEditOperation::XlsxSortRange {
                     sheet_index,
                     range_a1,
@@ -1578,6 +1635,151 @@ impl XlsxEngineSession {
             .map_err(|e| Box::new((addr, map_xlsx_error(&e))))
     }
 
+    fn auto_fit_xlsx_columns(
+        &mut self,
+        sheet_index: usize,
+        range_a1: &str,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean_range = strip_sheet_prefix(range_a1);
+        let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+        let parsed = CellRange::parse_a1(clean_range).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 range for column auto-fit",
+                ),
+            ))
+        })?;
+        let c1 = parsed.start.col.min(parsed.end.col);
+        let c2 = parsed.start.col.max(parsed.end.col);
+        if (c2 - c1 + 1) as usize > OFFICE_MAX_EDIT_BATCH_STEPS {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::EDIT_BATCH_TOO_LARGE,
+                    "Column auto-fit range exceeds maximum batch step limit",
+                ),
+            )));
+        }
+        let sheet_id_str = self.resolve_sheet_batch_id(sheet_index, &anchor)?;
+        let sheet_id = SheetId(sheet_index as u32);
+        let steps = {
+            let sheet = self
+                .workbook
+                .sheet(sheet_id)
+                .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+            let (total_rows, _) = compute_used_bounds(sheet);
+            let scan_rows = total_rows.min(10_000);
+            let auto_filter_band = sheet
+                .auto_filter
+                .as_ref()
+                .map(|af| (af.range.start.row, af.range.start.col, af.range.end.col));
+
+            let (merges, formatted_grid) = if scan_rows > 0 {
+                let merge_window = CellRange::new(
+                    CellRef::new(0, 0),
+                    CellRef::new(
+                        scan_rows - 1,
+                        betteroffice_xlsx::MAX_COLS.saturating_sub(1).min(c2 + 32),
+                    ),
+                );
+                let m = self
+                    .workbook
+                    .merged_ranges(sheet_id, merge_window)
+                    .unwrap_or_default();
+                let fg = self
+                    .workbook
+                    .read_cells(&ReadRequest {
+                        ranges: vec![RangeTarget {
+                            sheet_id: sheet_id_str.clone(),
+                            range: RangeAddress::RowCol {
+                                start: CellPosition { row: 0, col: c1 },
+                                end: CellPosition {
+                                    row: scan_rows - 1,
+                                    col: c2,
+                                },
+                            },
+                        }],
+                        include: Vec::new(),
+                    })
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .and_then(|mut read| read.ranges.pop().map(|r| r.cells));
+                (m, fg)
+            } else {
+                (Vec::new(), None)
+            };
+
+            let styles = &self.workbook.model().styles;
+            let mut batch_steps = Vec::with_capacity((c2 - c1 + 1) as usize);
+            for c in c1..=c2 {
+                let header_label = format_col_letters(c);
+                let mut max_pt =
+                    (estimate_display_text_width_pt(&header_label, 12.0, true) + 22.0).max(44.0);
+                for r in 0..scan_rows {
+                    let spanned_multi_col = merges.iter().any(|m| {
+                        m.end.col > m.start.col
+                            && r >= m.start.row
+                            && r <= m.end.row
+                            && c >= m.start.col
+                            && c <= m.end.col
+                    });
+                    if spanned_multi_col {
+                        continue;
+                    }
+                    let cell_text = formatted_grid
+                        .as_ref()
+                        .and_then(|rows| rows.get(r as usize))
+                        .and_then(|cols| cols.get((c - c1) as usize))
+                        .map(|cr| cr.display_text.as_str())
+                        .unwrap_or("");
+                    if cell_text.is_empty() {
+                        continue;
+                    }
+                    let cref = CellRef::new(r, c);
+                    let (font_pt, is_bold) = sheet
+                        .cell(cref)
+                        .and_then(|mc| mc.style)
+                        .or_else(|| sheet.inherited_style(cref))
+                        .and_then(|xf| styles.font_for(xf))
+                        .map_or((12.0_f32, false), |f| {
+                            (
+                                (f.size_pt.unwrap_or(11.0) as f32 * 12.0 / 11.0).clamp(10.5, 42.0),
+                                f.bold,
+                            )
+                        });
+                    let filter_pad = if auto_filter_band
+                        .is_some_and(|(fr, fc1, fc2)| r == fr && c >= fc1 && c <= fc2)
+                    {
+                        16.0
+                    } else {
+                        0.0
+                    };
+                    let needed_pt = estimate_display_text_width_pt(cell_text, font_pt, is_bold)
+                        + 22.0
+                        + filter_pad;
+                    if needed_pt > max_pt {
+                        max_pt = needed_pt;
+                    }
+                }
+                let fitted_pt = max_pt.clamp(44.0, 480.0);
+                let col_a1 = format_a1(0, c);
+                let excel_w = pt_to_excel_col_width(fitted_pt, styles);
+                batch_steps.push(json!({
+                    "op": "setColumnWidth",
+                    "target": {
+                        "sheetId": sheet_id_str,
+                        "range": { "kind": "a1", "a1": col_a1 },
+                    },
+                    "width": excel_w,
+                }));
+            }
+            batch_steps
+        };
+        self.run_xlsx_batch_steps(anchor, steps)
+    }
+
     fn sort_xlsx_range(
         &mut self,
         sheet_index: usize,
@@ -2197,4 +2399,120 @@ fn compute_smart_series_tail(seed: &[String], count: usize) -> Option<Vec<String
     }
 
     None
+}
+
+fn format_col_letters(mut col: u32) -> String {
+    let mut chars = Vec::new();
+    loop {
+        let rem = (col % 26) as u8;
+        chars.push((b'A' + rem) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn is_east_asian_wide_char(ch: char) -> bool {
+    let u = ch as u32;
+    matches!(
+        u,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33BF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+fn estimate_display_text_width_pt(text: &str, font_pt: f32, bold: bool) -> f32 {
+    let scale = (font_pt / 12.0).max(0.85) * if bold { 1.08 } else { 1.0 };
+    let mut widest_line = 0.0_f32;
+    for line in text.lines() {
+        let mut w = 0.0_f32;
+        for ch in line.chars() {
+            let base_adv = if is_east_asian_wide_char(ch) {
+                12.6
+            } else if matches!(
+                ch,
+                ' ' | '.'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '!'
+                    | '|'
+                    | '\''
+                    | 'i'
+                    | 'l'
+                    | 'I'
+                    | 'j'
+                    | 't'
+                    | 'f'
+                    | 'r'
+                    | '-'
+                    | '/'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+            ) {
+                4.8
+            } else if matches!(ch, 'W' | 'M' | '@' | '%' | '&' | '—' | '…') {
+                10.0
+            } else if ch.is_ascii_uppercase() {
+                8.2
+            } else {
+                7.3
+            };
+            w += base_adv;
+        }
+        if w > widest_line {
+            widest_line = w;
+        }
+    }
+    (widest_line * scale).ceil()
+}
+
+fn sheet_normal_digit_width_px(styles: &betteroffice_xlsx::Stylesheet) -> f64 {
+    const CALIBRI_DIGIT_EM: f64 = 1038.0 / 2048.0;
+    let font = styles.font_for(0).or_else(|| styles.fonts.first());
+    let size_pt = font
+        .and_then(|f| f.size_pt)
+        .filter(|pt| pt.is_finite() && *pt > 0.0)
+        .unwrap_or(11.0);
+    let em = match font
+        .and_then(|f| f.name.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("arial" | "helvetica" | "liberation sans" | "arimo") => 0.5562,
+        Some("times new roman" | "liberation serif" | "tinos") => 0.5,
+        Some("courier new" | "liberation mono" | "cousine") => 0.6001,
+        Some("cambria" | "caladea") => 0.554,
+        Some("aptos") => 0.534,
+        Some("verdana") => 0.6362,
+        Some("tahoma") => 0.5464,
+        Some("trebuchet ms") => 0.524,
+        Some("century gothic") => 0.554,
+        Some("arial narrow") => 0.456,
+        Some("consolas") => 0.5498,
+        _ => CALIBRI_DIGIT_EM,
+    };
+    (em * size_pt * (96.0 / 72.0)).round().max(1.0)
+}
+
+fn pt_to_excel_col_width(width_pt: f32, styles: &betteroffice_xlsx::Stylesheet) -> f64 {
+    let clamped_pt = width_pt.clamp(24.0, 900.0);
+    let target_px = (f64::from(clamped_pt) * 96.0 / 72.0).round().max(1.0);
+    let digit = sheet_normal_digit_width_px(styles);
+    (target_px / digit * 256.0).trunc() / 256.0
 }

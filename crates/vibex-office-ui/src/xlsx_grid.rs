@@ -11,7 +11,7 @@
 //! and `Delete`/`Backspace` clears range).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,13 +51,13 @@ use crate::{
 };
 
 const HEADER_HEIGHT_PX: f32 = 26.0;
-const HANDLE_HALF_HIT_PX: f32 = 5.0;
+const HANDLE_HALF_HIT_PX: f32 = 6.0;
 const MIN_COL_WIDTH_PX: f32 = 32.0;
 const MAX_COL_WIDTH_PX: f32 = 1200.0;
 const FIT_COL_PADDING_PX: f32 = 20.0;
 const LIVE_RESIZE_FRAME_MS: u64 = 16;
-const DOUBLE_TAP_MS: u64 = 400;
-const RESIZE_MOVE_SLOP_PX: f32 = 3.0;
+const DOUBLE_TAP_MS: u64 = 500;
+const RESIZE_MOVE_SLOP_PX: f32 = 4.5;
 
 fn part_style(build: impl FnOnce(StyleRefinement) -> StyleRefinement) -> PartStyle {
     PartStyle(Style::from(build(StyleRefinement::default())))
@@ -74,10 +74,23 @@ struct CellBadgeStyle {
     note_num: Option<usize>,
 }
 
+#[derive(Clone, PartialEq)]
+struct FrozenRowCellView {
+    display_value: SharedString,
+    raw_or_formula: Option<String>,
+    is_numeric: bool,
+    bold: bool,
+    italic: bool,
+    horizontal_align: Option<String>,
+    fill_color: Option<Hsla>,
+    text_color: Option<Hsla>,
+}
+
 type CellMetaMap = HashMap<(u32, u32), (String, Option<String>)>;
 
 #[derive(Clone)]
 struct PreparedViewportGrid {
+    doc_version: String,
     sheet_index: usize,
     sheet_name: String,
     row_start: u32,
@@ -86,6 +99,7 @@ struct PreparedViewportGrid {
     col_count: u32,
     total_rows: u32,
     total_cols: u32,
+    frozen_rows: u32,
     frozen_cols: u32,
     zoom_scale: f32,
     row_h: f32,
@@ -98,17 +112,21 @@ struct PreparedViewportGrid {
     rows: DataTableRows,
     cell_meta: Arc<CellMetaMap>,
     badge_map: Arc<HashMap<(u32, u32), CellBadgeStyle>>,
+    pinned_row_cells: Arc<HashMap<(u32, u32), FrozenRowCellView>>,
+    multi_col_merged: Arc<HashSet<(u32, u32)>>,
 }
 
 impl PartialEq for PreparedViewportGrid {
     fn eq(&self, other: &Self) -> bool {
-        self.sheet_index == other.sheet_index
+        self.doc_version == other.doc_version
+            && self.sheet_index == other.sheet_index
             && self.row_start == other.row_start
             && self.col_start == other.col_start
             && self.row_count_window == other.row_count_window
             && self.col_count == other.col_count
             && self.total_rows == other.total_rows
             && self.total_cols == other.total_cols
+            && self.frozen_rows == other.frozen_rows
             && self.frozen_cols == other.frozen_cols
             && (self.zoom_scale - other.zoom_scale).abs() < 0.001
             && (self.row_h - other.row_h).abs() < 0.01
@@ -119,6 +137,8 @@ impl PartialEq for PreparedViewportGrid {
             && self.cell_classes == other.cell_classes
             && Arc::ptr_eq(&self.cell_meta, &other.cell_meta)
             && Arc::ptr_eq(&self.badge_map, &other.badge_map)
+            && Arc::ptr_eq(&self.pinned_row_cells, &other.pinned_row_cells)
+            && Arc::ptr_eq(&self.multi_col_merged, &other.multi_col_merged)
     }
 }
 
@@ -141,8 +161,11 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
     let mut badge_cols = vec![false; col_count as usize];
     let mut meta_map: HashMap<(u32, u32), (String, Option<String>)> =
         HashMap::with_capacity(vp.cells.len());
+    let mut pinned_row_cells: HashMap<(u32, u32), FrozenRowCellView> = HashMap::new();
+    let mut multi_col_merged: HashSet<(u32, u32)> = HashSet::new();
     let mut numeric_votes = vec![0usize; col_count as usize];
     let mut non_empty_votes = vec![0usize; col_count as usize];
+    let pinned_cap = vp.frozen_rows.min(20);
 
     for cell in &vp.cells {
         let raw = cell
@@ -157,7 +180,44 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
             })
             .or_else(|| (!cell.raw_input.is_empty()).then(|| cell.raw_input.clone()))
             .or_else(|| (!cell.display_value.is_empty()).then(|| cell.display_value.clone()));
-        meta_map.insert((cell.row, cell.col), (cell.display_value.clone(), raw));
+        meta_map.insert(
+            (cell.row, cell.col),
+            (cell.display_value.clone(), raw.clone()),
+        );
+
+        if let Some((r_span, c_span)) = cell.merge_span
+            && c_span > 1
+        {
+            for mr in cell.row..cell.row.saturating_add(r_span) {
+                for mc in cell.col..cell.col.saturating_add(c_span) {
+                    multi_col_merged.insert((mr, mc));
+                }
+            }
+        }
+
+        if cell.row < pinned_cap {
+            let fill_hsla = cell
+                .fill_color
+                .as_deref()
+                .and_then(|hex| parse_hex_color(hex, base.dark, true));
+            let fg_hsla = cell
+                .text_color
+                .as_deref()
+                .and_then(|hex| parse_hex_color(hex, base.dark, false));
+            pinned_row_cells.insert(
+                (cell.row, cell.col),
+                FrozenRowCellView {
+                    display_value: SharedString::from(cell.display_value.clone()),
+                    raw_or_formula: raw,
+                    is_numeric: cell.value_kind == OfficeCellValueKind::Number,
+                    bold: cell.bold,
+                    italic: cell.italic,
+                    horizontal_align: cell.horizontal_align.clone(),
+                    fill_color: fill_hsla,
+                    text_color: fg_hsla,
+                },
+            );
+        }
 
         if cell.row >= vp.row_start && cell.col >= vp.col_start {
             let lr = cell.row - vp.row_start;
@@ -368,6 +428,7 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
     let font_pt = (12.0 * zoom_scale).clamp(10.5, 18.0);
 
     Some(PreparedViewportGrid {
+        doc_version: vp.doc_version.clone(),
         sheet_index: vp.sheet_index,
         sheet_name: vp.sheet_name.clone(),
         row_start: vp.row_start,
@@ -376,6 +437,7 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         col_count,
         total_rows,
         total_cols,
+        frozen_rows: vp.frozen_rows,
         frozen_cols: vp.frozen_cols,
         zoom_scale,
         row_h,
@@ -388,6 +450,8 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         rows: rows_builder,
         cell_meta: Arc::new(meta_map),
         badge_map: Arc::new(badge_map),
+        pinned_row_cells: Arc::new(pinned_row_cells),
+        multi_col_merged: Arc::new(multi_col_merged),
     })
 }
 
@@ -825,6 +889,63 @@ pub fn plan_xlsx_cut_move_target(
 /// Computes the body-clipped rectangle of a multi-cell worksheet range
 /// `(r1, c1, r2, c2)` (used to render the Excel-style dashed cut border across
 /// frozen and scrolling columns).
+/// Caps the visual sticky frozen-row band so large `frozen_rows` metadata never
+/// consumes more than `55%` of the available viewport body height.
+pub fn compute_effective_pinned_rows(frozen_rows: u32, row_h: f32, table_h: f32) -> u32 {
+    if frozen_rows == 0 || row_h <= 0.0 {
+        return 0;
+    }
+    let capped = frozen_rows.min(20);
+    if table_h <= 0.0 {
+        return capped;
+    }
+    let body_h = (table_h - HEADER_HEIGHT_PX).max(0.0);
+    let max_fit = ((body_h * 0.55) / row_h).floor().max(0.0) as u32;
+    capped.min(max_fit)
+}
+
+/// Plans Excel-style Freeze Panes `(frozen_rows, frozen_cols, reference_cell_a1)`
+/// from the current selection anchor:
+/// - Selecting `C4` (`r=3, c=2`) freezes 3 rows above (`1..3`) and 2 columns left (`A..B`).
+/// - Selecting row `4` (`A4:Z4`, `r=3, c=0`) freezes 3 rows above and 0 columns.
+/// - Selecting column `C` (`C1:C60`, `r=0, c=2`) freezes 0 rows and 2 columns left.
+/// - Selecting `A1` (`r=0, c=0`) offers `(1, 1, "B2")` (top row + first column).
+pub fn plan_xlsx_freeze_panes_for_selection(selection_anchor: Option<&str>) -> (u32, u32, String) {
+    let (r1, c1, _r2, _c2) = selection_anchor
+        .and_then(parse_a1_range_zero_based)
+        .unwrap_or((0, 0, 0, 0));
+    if r1 == 0 && c1 == 0 {
+        (1, 1, "B2".to_owned())
+    } else {
+        let cell_a1 = format!("{}{}", col_index_to_letters(c1), r1 + 1);
+        (r1, c1, cell_a1)
+    }
+}
+
+/// Plans Excel-style AutoFit column range `(start_col, end_col, range_a1)` when
+/// double-clicking column divider `target_abs_col`: if a multi-column selection
+/// covers `target_abs_col`, all selected columns AutoFit together; otherwise only
+/// `target_abs_col` AutoFits.
+pub fn plan_xlsx_autofit_columns(
+    target_abs_col: u32,
+    selection_anchor: Option<&str>,
+) -> (u32, u32, String) {
+    if let Some((_r1, c1, _r2, c2)) = selection_anchor.and_then(parse_a1_range_zero_based)
+        && c2 > c1
+        && (c1..=c2).contains(&target_abs_col)
+    {
+        let range_a1 = format!(
+            "{}1:{}1",
+            col_index_to_letters(c1),
+            col_index_to_letters(c2)
+        );
+        (c1, c2, range_a1)
+    } else {
+        let range_a1 = format!("{}1", col_index_to_letters(target_abs_col));
+        (target_abs_col, target_abs_col, range_a1)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_range_overlay_rect(
     bounds: (u32, u32, u32, u32),
@@ -832,6 +953,35 @@ pub fn compute_range_overlay_rect(
     row_h: f32,
     lead_width: f32,
     frozen_local_cols: usize,
+    widths: &[f32],
+    scroll_x: f32,
+    scroll_y: f32,
+    table_w: f32,
+    table_h: f32,
+) -> Option<CellEditorRect> {
+    compute_range_overlay_rect_with_frozen_rows(
+        bounds,
+        col_start,
+        row_h,
+        lead_width,
+        frozen_local_cols,
+        0,
+        widths,
+        scroll_x,
+        scroll_y,
+        table_w,
+        table_h,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_range_overlay_rect_with_frozen_rows(
+    bounds: (u32, u32, u32, u32),
+    col_start: u32,
+    row_h: f32,
+    lead_width: f32,
+    frozen_local_cols: usize,
+    pinned_rows: u32,
     widths: &[f32],
     scroll_x: f32,
     scroll_y: f32,
@@ -873,9 +1023,24 @@ pub fn compute_range_overlay_rect(
     } else {
         raw_x2
     };
-    let raw_y1 = (r1 as f32) * row_h - scroll_y;
-    let raw_y2 = ((r2 + 1) as f32) * row_h - scroll_y;
-    let y1 = raw_y1.max(0.0);
+    let pinned_active = pinned_rows > 0 && scroll_y > 0.5;
+    let min_scroll_y = if pinned_active {
+        (pinned_rows as f32) * row_h
+    } else {
+        0.0
+    };
+    let (y1, raw_y2) = if pinned_active && r2 < pinned_rows {
+        ((r1 as f32) * row_h, ((r2 + 1) as f32) * row_h)
+    } else if pinned_active && r1 < pinned_rows {
+        (
+            (r1 as f32) * row_h,
+            (((r2 + 1) as f32) * row_h - scroll_y).max(min_scroll_y),
+        )
+    } else {
+        let ry1 = ((r1 as f32) * row_h - scroll_y).max(min_scroll_y);
+        let ry2 = ((r2 + 1) as f32) * row_h - scroll_y;
+        (ry1, ry2)
+    };
     let y2 = if table_h > HEADER_HEIGHT_PX {
         raw_y2.min(table_h - HEADER_HEIGHT_PX)
     } else {
@@ -927,6 +1092,35 @@ pub fn compute_fill_handle_corner(
     table_w: f32,
     table_h: f32,
 ) -> Option<(f32, f32)> {
+    compute_fill_handle_corner_with_frozen_rows(
+        bounds,
+        col_start,
+        row_h,
+        lead_width,
+        frozen_local_cols,
+        0,
+        widths,
+        scroll_x,
+        scroll_y,
+        table_w,
+        table_h,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_fill_handle_corner_with_frozen_rows(
+    bounds: (u32, u32, u32, u32),
+    col_start: u32,
+    row_h: f32,
+    lead_width: f32,
+    frozen_local_cols: usize,
+    pinned_rows: u32,
+    widths: &[f32],
+    scroll_x: f32,
+    scroll_y: f32,
+    table_w: f32,
+    table_h: f32,
+) -> Option<(f32, f32)> {
     let (_r1, _c1, r2, c2) = bounds;
     if c2 < col_start {
         return None;
@@ -947,12 +1141,22 @@ pub fn compute_fill_handle_corner(
     } else {
         lead_width + fixed_w + widths[fixed_n..=lc].iter().copied().sum::<f32>() - scroll_x
     };
-    let bottom_y = ((r2 + 1) as f32) * row_h - scroll_y;
+    let pinned_active = pinned_rows > 0 && scroll_y > 0.5;
+    let (bottom_y, min_y) = if pinned_active && r2 < pinned_rows {
+        (((r2 + 1) as f32) * row_h, 0.0)
+    } else if pinned_active {
+        (
+            ((r2 + 1) as f32) * row_h - scroll_y,
+            (pinned_rows as f32) * row_h,
+        )
+    } else {
+        (((r2 + 1) as f32) * row_h - scroll_y, 0.0)
+    };
     let body_h = (table_h - HEADER_HEIGHT_PX).max(0.0);
     if right_x <= min_x + 4.0 || (table_w > 0.0 && right_x > table_w - 2.0) {
         return None;
     }
-    if bottom_y <= 4.0 || (table_h > HEADER_HEIGHT_PX && bottom_y > body_h - 2.0) {
+    if bottom_y <= min_y + 4.0 || (table_h > HEADER_HEIGHT_PX && bottom_y > body_h - 2.0) {
         return None;
     }
     Some((right_x, bottom_y))
@@ -1162,6 +1366,39 @@ pub fn compute_cell_editor_rect(
     table_h: f32,
     desired_text_w: f32,
 ) -> Option<CellEditorRect> {
+    compute_cell_editor_rect_with_frozen_rows(
+        row,
+        abs_col,
+        col_start,
+        row_h,
+        lead_width,
+        frozen_local_cols,
+        0,
+        widths,
+        scroll_x,
+        scroll_y,
+        table_w,
+        table_h,
+        desired_text_w,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cell_editor_rect_with_frozen_rows(
+    row: u32,
+    abs_col: u32,
+    col_start: u32,
+    row_h: f32,
+    lead_width: f32,
+    frozen_local_cols: usize,
+    pinned_rows: u32,
+    widths: &[f32],
+    scroll_x: f32,
+    scroll_y: f32,
+    table_w: f32,
+    table_h: f32,
+    desired_text_w: f32,
+) -> Option<CellEditorRect> {
     if abs_col < col_start {
         return None;
     }
@@ -1181,9 +1418,20 @@ pub fn compute_cell_editor_rect(
         )
     };
 
-    let body_top = (row as f32) * row_h - scroll_y;
+    let pinned_active = pinned_rows > 0 && scroll_y > 0.5;
+    let (body_top, min_visible_y) = if pinned_active && row < pinned_rows {
+        ((row as f32) * row_h, 0.0)
+    } else if pinned_active {
+        (
+            (row as f32) * row_h - scroll_y,
+            (pinned_rows as f32) * row_h,
+        )
+    } else {
+        ((row as f32) * row_h - scroll_y, 0.0)
+    };
     let body_h = (table_h - HEADER_HEIGHT_PX).max(0.0);
-    if body_top + row_h <= 0.0 || (table_h > HEADER_HEIGHT_PX && body_top >= body_h) {
+    if body_top + row_h <= min_visible_y + 2.0 || (table_h > HEADER_HEIGHT_PX && body_top >= body_h)
+    {
         return None;
     }
     if raw_x + cell_w <= min_visible_x + 2.0 || (table_w > 0.0 && raw_x >= table_w - 2.0) {
@@ -1195,6 +1443,11 @@ pub fn compute_cell_editor_rect(
     } else {
         raw_x
     };
+    let top = if pinned_active && row >= pinned_rows {
+        body_top.max(min_visible_y)
+    } else {
+        body_top
+    };
     let clipped_cell_w = (raw_x + cell_w - left).max(MIN_COL_WIDTH_PX.min(cell_w));
     let max_avail_w = if table_w > left + 4.0 {
         (table_w - left - 4.0).max(clipped_cell_w)
@@ -1205,9 +1458,9 @@ pub fn compute_cell_editor_rect(
 
     Some(CellEditorRect {
         left,
-        body_top,
+        body_top: top,
         width,
-        height: row_h,
+        height: (body_top + row_h - top).max(row_h * 0.5).min(row_h),
     })
 }
 
@@ -1929,6 +2182,33 @@ fn apply_live_column_width(
     });
 }
 
+fn measure_optimistic_autofit_width_px(
+    abs_col: u32,
+    font_pt: f32,
+    zoom_scale: f32,
+    cell_meta: &CellMetaMap,
+    multi_col_merged: &HashSet<(u32, u32)>,
+) -> f32 {
+    let css = format!("{font_pt}px system-ui");
+    let header_title = col_index_to_letters(abs_col);
+    let mut widest_px = (measure_text(&css, &header_title).0 * 1.1).max(22.0 * zoom_scale);
+    for (&(r, c), (disp, _)) in cell_meta {
+        if c != abs_col || disp.is_empty() || multi_col_merged.contains(&(r, c)) {
+            continue;
+        }
+        for line in disp.lines() {
+            let line_w = measure_text(&css, line).0 * 1.04;
+            if line_w > widest_px {
+                widest_px = line_w;
+            }
+        }
+    }
+    let pad = 22.0 * zoom_scale.max(0.7);
+    let min_w = (44.0 * zoom_scale).max(MIN_COL_WIDTH_PX);
+    let max_w = (480.0 * zoom_scale).min(MAX_COL_WIDTH_PX);
+    (widest_px + pad).ceil().clamp(min_w, max_w)
+}
+
 fn maybe_request_shifted_columns(
     range: DataTableRange,
     prepared: Memo<Option<PreparedViewportGrid>>,
@@ -1951,6 +2231,23 @@ fn maybe_request_shifted_columns(
         return;
     };
     if range.end + 3 >= col_count && col_start + col_count < total_cols {
+        // Expand `col_count` up to 64 first while keeping `col_start == 0` so frozen left
+        // columns stay anchored across wide tables (`A..BL`) without shifting out.
+        if col_start == 0 && col_count < 64 {
+            let expanded_cols = (col_count + 24).min(64).min(total_cols.max(26));
+            if expanded_cols > col_count {
+                let (clamped_rows, clamped_cols) =
+                    clamp_xlsx_viewport_dimensions(row_count_window, expanded_cols);
+                bridge.send(OfficeUiCommand::SheetViewportChanged {
+                    sheet_index,
+                    row_start,
+                    col_start: 0,
+                    row_count: clamped_rows,
+                    col_count: clamped_cols,
+                });
+                return;
+            }
+        }
         let next_col_start = (col_start + range.start).saturating_sub(4);
         if next_col_start != col_start {
             let (clamped_rows, clamped_cols) =
@@ -2054,7 +2351,7 @@ fn mount_persistent_data_table(
 ) -> impl IntoElement {
     let dt_ref = component_ref::<DataTable>();
     let last_h_scroll_serial = signal(0_u64);
-    let user_col_widths_pt = signal(HashMap::<(usize, u32), f32>::new());
+    let user_col_widths_pt = signal(HashMap::<(usize, u32), (String, f32)>::new());
     let live_col_widths = signal(Vec::<f32>::new());
     let scroll_x = signal(0.0_f32);
     let scroll_y = signal(0.0_f32);
@@ -2262,9 +2559,11 @@ fn mount_persistent_data_table(
                 .map(|(lc, col)| {
                     let mut c = col.clone();
                     let abs_col = p.col_start + lc as u32;
-                    if let Some(&base_pt) = overrides.get(&(p.sheet_index, abs_col)) {
+                    if let Some((ver, base_pt)) = overrides.get(&(p.sheet_index, abs_col))
+                        && (!p.can_edit || ver == &p.doc_version)
+                    {
                         c.width = Some(Points(
-                            (base_pt * p.zoom_scale).clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX),
+                            (*base_pt * p.zoom_scale).clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX),
                         ));
                     }
                     if p.badge_cols.get(lc).copied().unwrap_or(false) {
@@ -2306,6 +2605,15 @@ fn mount_persistent_data_table(
         })
     });
 
+    let pinned_rows_memo = computed(move || {
+        let th = table_total_h.get();
+        prepared.with(|g| {
+            g.as_ref().map_or(0_u32, |p| {
+                compute_effective_pinned_rows(p.frozen_rows, p.row_h, th)
+            })
+        })
+    });
+
     let handle_slots_memo = computed(move || {
         let count = prepared.with(|g| g.as_ref().map_or(0usize, |p| p.col_count as usize));
         (0..count).collect::<Vec<usize>>()
@@ -2315,6 +2623,7 @@ fn mount_persistent_data_table(
     let b_dbl = Arc::clone(&bridge);
     let b_cell_edit = Arc::clone(&bridge);
     let b_fill = Arc::clone(&bridge);
+    let b_frozen_rows = Arc::clone(&bridge);
     let b_rows = Arc::clone(&bridge);
     let b_cols = Arc::clone(&bridge);
     let b_cols_after_resize = bridge;
@@ -2841,32 +3150,79 @@ fn mount_persistent_data_table(
                                 && prev_col == sess.abs_col
                                 && now.duration_since(at) < Duration::from_millis(DOUBLE_TAP_MS)
                             {
-                                if let Some(api) = dt_release.api::<DataTableApi>()
-                                    && let Ok(fitted) = api.fit_column(format!("c{}", sess.abs_col))
-                                {
-                                    let w = fitted.0.clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX);
-                                    if (w - fitted.0).abs() > 0.5 {
-                                        api.set_column_width(
-                                            format!("c{}", sess.abs_col),
-                                            Points(w),
+                                let sel_anchor = effective_snap.with_untracked(|s| {
+                                    s.selection.as_ref().map(|sel| sel.anchor.clone())
+                                });
+                                let (fit_c1, fit_c2, fit_range_a1) =
+                                    plan_xlsx_autofit_columns(sess.abs_col, sel_anchor.as_deref());
+                                if let Some((
+                                    doc_version,
+                                    sheet_index,
+                                    col_start,
+                                    col_count,
+                                    font_pt,
+                                    zoom_scale,
+                                    can_edit,
+                                    cell_meta,
+                                    multi_col_merged,
+                                )) = prepared.with_untracked(|g| {
+                                    g.as_ref().map(|p| {
+                                        (
+                                            p.doc_version.clone(),
+                                            p.sheet_index,
+                                            p.col_start,
+                                            p.col_count,
+                                            p.font_pt,
+                                            p.zoom_scale,
+                                            p.can_edit,
+                                            Arc::clone(&p.cell_meta),
+                                            Arc::clone(&p.multi_col_merged),
+                                        )
+                                    })
+                                }) {
+                                    for fit_col in fit_c1..=fit_c2 {
+                                        let mut w = measure_optimistic_autofit_width_px(
+                                            fit_col,
+                                            font_pt,
+                                            zoom_scale,
+                                            &cell_meta,
+                                            &multi_col_merged,
                                         );
-                                    }
-                                    live_col_widths.update(|widths| {
-                                        if let Some(slot) = widths.get_mut(sess.lc) {
-                                            *slot = w;
+                                        let has_multi_merge =
+                                            multi_col_merged.iter().any(|&(_, mc)| mc == fit_col);
+                                        if !has_multi_merge
+                                            && let Some(api) = dt_release.api::<DataTableApi>()
+                                            && let Ok(dt_fitted) =
+                                                api.fit_column(format!("c{fit_col}"))
+                                        {
+                                            let max_fit =
+                                                (480.0 * zoom_scale).min(MAX_COL_WIDTH_PX);
+                                            w = w.max(dt_fitted.0).clamp(MIN_COL_WIDTH_PX, max_fit);
                                         }
-                                    });
-                                    if let Some((sheet_index, zoom_scale)) = prepared
-                                        .with_untracked(|g| {
-                                            g.as_ref().map(|p| (p.sheet_index, p.zoom_scale))
-                                        })
-                                    {
+                                        if fit_col >= col_start && fit_col < col_start + col_count {
+                                            let fit_lc = (fit_col - col_start) as usize;
+                                            apply_live_column_width(
+                                                &dt_release,
+                                                live_col_widths,
+                                                fit_lc,
+                                                fit_col,
+                                                w,
+                                            );
+                                        }
                                         user_col_widths_pt.update(|map| {
                                             map.insert(
-                                                (sheet_index, sess.abs_col),
-                                                w / zoom_scale.max(0.1),
+                                                (sheet_index, fit_col),
+                                                (doc_version.clone(), w / zoom_scale.max(0.1)),
                                             );
                                         });
+                                    }
+                                    if can_edit {
+                                        b_after.send(OfficeUiCommand::ApplyEdits(vec![
+                                            OfficeEditOperation::XlsxAutoFitColumns {
+                                                sheet_index,
+                                                range_a1: fit_range_a1,
+                                            },
+                                        ]));
                                     }
                                 }
                             } else {
@@ -2884,15 +3240,34 @@ fn mount_persistent_data_table(
                             sess.abs_col,
                             final_w,
                         );
-                        if let Some((sheet_index, zoom_scale)) = prepared
-                            .with_untracked(|g| g.as_ref().map(|p| (p.sheet_index, p.zoom_scale)))
+                        if let Some((doc_version, sheet_index, zoom_scale, can_edit)) = prepared
+                            .with_untracked(|g| {
+                                g.as_ref().map(|p| {
+                                    (
+                                        p.doc_version.clone(),
+                                        p.sheet_index,
+                                        p.zoom_scale,
+                                        p.can_edit,
+                                    )
+                                })
+                            })
                         {
+                            let base_pt = final_w / zoom_scale.max(0.1);
                             user_col_widths_pt.update(|map| {
-                                map.insert(
-                                    (sheet_index, sess.abs_col),
-                                    final_w / zoom_scale.max(0.1),
-                                );
+                                map.insert((sheet_index, sess.abs_col), (doc_version, base_pt));
                             });
+                            if can_edit {
+                                b_after.send(OfficeUiCommand::ApplyEdits(vec![
+                                    OfficeEditOperation::XlsxSetColumnWidth {
+                                        sheet_index,
+                                        range_a1: format!(
+                                            "{}1",
+                                            col_index_to_letters(sess.abs_col)
+                                        ),
+                                        width_pt: Some(base_pt.round().clamp(24.0, 900.0) as u16),
+                                    },
+                                ]));
+                            }
                         }
                         if let Some(api) = dt_release.api::<DataTableApi>() {
                             maybe_request_shifted_columns(
@@ -3058,6 +3433,7 @@ fn mount_persistent_data_table(
         });
         let lead = lead_width_memo.get();
         let frozen_local = frozen_local_memo.get();
+        let pinned_rows = pinned_rows_memo.get();
         let sx = scroll_x.get();
         let sy = scroll_y.get();
         let tw = table_total_w.get();
@@ -3070,13 +3446,14 @@ fn mount_persistent_data_table(
             measure_text(&text_css, &draft).0 + 22.0
         };
         live_col_widths.with(|widths| {
-            compute_cell_editor_rect(
+            compute_cell_editor_rect_with_frozen_rows(
                 edit.row,
                 edit.abs_col,
                 col_start,
                 row_h,
                 lead,
                 frozen_local,
+                pinned_rows,
                 widths,
                 sx,
                 sy,
@@ -3220,17 +3597,19 @@ fn mount_persistent_data_table(
         }
         let lead = lead_width_memo.get();
         let frozen_local = frozen_local_memo.get();
+        let pinned_rows = pinned_rows_memo.get();
         let sx = scroll_x.get();
         let sy = scroll_y.get();
         let tw = table_total_w.get();
         let th = table_total_h.get();
         live_col_widths.with(|widths| {
-            compute_range_overlay_rect(
+            compute_range_overlay_rect_with_frozen_rows(
                 cut.bounds,
                 col_start,
                 row_h,
                 lead,
                 frozen_local,
+                pinned_rows,
                 widths,
                 sx,
                 sy,
@@ -3308,17 +3687,19 @@ fn mount_persistent_data_table(
         })?;
         let lead = lead_width_memo.get();
         let frozen_local = frozen_local_memo.get();
+        let pinned_rows = pinned_rows_memo.get();
         let sx = scroll_x.get();
         let sy = scroll_y.get();
         let tw = table_total_w.get();
         let th = table_total_h.get();
         live_col_widths.with(|widths| {
-            compute_fill_handle_corner(
+            compute_fill_handle_corner_with_frozen_rows(
                 bounds,
                 col_start,
                 row_h,
                 lead,
                 frozen_local,
+                pinned_rows,
                 widths,
                 sx,
                 sy,
@@ -3339,17 +3720,19 @@ fn mount_persistent_data_table(
         })?;
         let lead = lead_width_memo.get();
         let frozen_local = frozen_local_memo.get();
+        let pinned_rows = pinned_rows_memo.get();
         let sx = scroll_x.get();
         let sy = scroll_y.get();
         let tw = table_total_w.get();
         let th = table_total_h.get();
         live_col_widths.with(|widths| {
-            compute_range_overlay_rect(
+            compute_range_overlay_rect_with_frozen_rows(
                 drag.target_bounds,
                 col_start,
                 row_h,
                 lead,
                 frozen_local,
+                pinned_rows,
                 widths,
                 sx,
                 sy,
@@ -3604,6 +3987,369 @@ fn mount_persistent_data_table(
             },
         ));
 
+    // Sticky frozen top rows (`0..pinned_rows`) mounted directly below the column
+    // header bar whenever the worksheet is scrolled vertically (`scroll_y > 0.5`),
+    // plus crisp `2 px` structural freeze-pane divider lines for both frozen rows
+    // and frozen columns.
+    let last_frozen_cell_tap: Rc<Cell<Option<(u32, u32, nsh_core::time::Instant)>>> =
+        Rc::new(Cell::new(None));
+    let frozen_tap_tracker = Rc::clone(&last_frozen_cell_tap);
+
+    let frozen_rows_overlay = when(
+        move || pinned_rows_memo.get() > 0 && scroll_y.get() > 0.5,
+        move || {
+            let b_fr = Arc::clone(&b_frozen_rows);
+            let tap_rc = Rc::clone(&frozen_tap_tracker);
+            view()
+                .absolute()
+                .top(px(HEADER_HEIGHT_PX))
+                .left_0()
+                .right_0()
+                .overflow_hidden()
+                .child(dynamic(move || {
+                    let pinned_rows = pinned_rows_memo.get();
+                    if pinned_rows == 0 {
+                        return view().into_element();
+                    }
+                    let snap = effective_snap.get();
+                    let theme = OfficeTheme::from_snapshot(&snap);
+                    let base = theme.base;
+                    let active_cell_tint =
+                        vibex_nsh_ui::with_alpha(base.primary, if base.dark { 0.14 } else { 0.08 });
+                    let sel_bounds = snap
+                        .selection
+                        .as_ref()
+                        .and_then(|s| parse_a1_range_zero_based(&s.anchor))
+                        .unwrap_or((0, 0, 0, 0));
+
+                    let Some((
+                        sheet_index,
+                        sheet_name,
+                        col_start,
+                        col_count,
+                        row_h,
+                        font_pt,
+                        editable_doc,
+                        can_edit,
+                        pinned_map,
+                    )) = prepared.with(|g| {
+                        g.as_ref().map(|p| {
+                            (
+                                p.sheet_index,
+                                p.sheet_name.clone(),
+                                p.col_start,
+                                p.col_count,
+                                p.row_h,
+                                p.font_pt,
+                                p.editable_doc,
+                                p.can_edit,
+                                Arc::clone(&p.pinned_row_cells),
+                            )
+                        })
+                    })
+                    else {
+                        return view().into_element();
+                    };
+
+                    let lead = lead_width_memo.get();
+                    let frozen_local = frozen_local_memo.get();
+                    let sx = scroll_x.get();
+                    let widths = live_col_widths.get();
+                    let fixed_n = frozen_local.min(widths.len());
+                    let fixed_w: f32 = widths[..fixed_n].iter().copied().sum();
+                    let last_col = col_start + col_count.saturating_sub(1);
+
+                    let build_frozen_cell = |r: u32, lc: usize, w: f32| -> AnyElement {
+                        let abs_col = col_start + lc as u32;
+                        let cell_opt = pinned_map.get(&(r, abs_col));
+                        let in_sel = r >= sel_bounds.0
+                            && r <= sel_bounds.2
+                            && abs_col >= sel_bounds.1
+                            && abs_col <= sel_bounds.3;
+                        let is_primary = r == sel_bounds.0 && abs_col == sel_bounds.1;
+                        let bg_col = if is_primary {
+                            active_cell_tint
+                        } else if in_sel {
+                            theme.selection_wash
+                        } else {
+                            cell_opt
+                                .and_then(|c| c.fill_color)
+                                .unwrap_or(base.canvas_bg)
+                        };
+                        let disp = cell_opt
+                            .map(|c| c.display_value.clone())
+                            .unwrap_or_default();
+                        let raw_seed = cell_opt.and_then(|c| c.raw_or_formula.clone());
+                        let is_num = cell_opt.is_some_and(|c| c.is_numeric);
+                        let is_bold = cell_opt.is_some_and(|c| c.bold);
+                        let is_italic = cell_opt.is_some_and(|c| c.italic);
+                        let align_opt = cell_opt.and_then(|c| c.horizontal_align.clone());
+                        let fg_col = cell_opt.and_then(|c| c.text_color).unwrap_or(base.fg);
+
+                        let b_press = Arc::clone(&b_fr);
+                        let s_name = sheet_name.clone();
+                        let tap_cell = Rc::clone(&tap_rc);
+                        let disp_str = disp.to_string();
+
+                        let mut txt = text(disp)
+                            .w_full()
+                            .number_of_lines(1)
+                            .text_size(px(font_pt))
+                            .text_color(fg_col)
+                            .truncate();
+                        if is_bold {
+                            txt = txt.font_weight(FontWeight::SEMIBOLD);
+                        }
+                        if is_italic {
+                            txt = txt.italic();
+                        }
+                        if is_num {
+                            txt = txt.tabular_nums();
+                        }
+                        match align_opt.as_deref() {
+                            Some("center") => txt = txt.text_center(),
+                            Some("right") => txt = txt.text_right(),
+                            Some("left") => {}
+                            _ if is_num => txt = txt.text_right(),
+                            _ => {}
+                        }
+
+                        let mut cell_btn = button()
+                            .on_press(move || {
+                                let pending_commit =
+                                    active_cell_edit.get_untracked().and_then(|ed| {
+                                        let draft = formula_draft.get_untracked();
+                                        (draft != ed.initial_value).then_some((
+                                            ed.sheet_index,
+                                            ed.cell_a1,
+                                            draft,
+                                        ))
+                                    });
+                                active_cell_edit.set(None);
+                                formula_editing.set(false);
+                                optimistic_primary_cell.set(Some((sheet_index, r, abs_col)));
+                                let a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
+                                let anchor = format!("{s_name}!{a1}");
+                                let label = if disp_str.is_empty() {
+                                    a1.clone()
+                                } else {
+                                    format!("{a1} = {disp_str}")
+                                };
+                                b_press.send(OfficeUiCommand::SelectAnchor {
+                                    anchor,
+                                    label,
+                                    formula_or_raw: raw_seed.clone(),
+                                    editable: editable_doc,
+                                });
+                                if let Some((cs, ca1, cval)) = pending_commit {
+                                    pending_xlsx_cut.set(None);
+                                    b_press.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::XlsxSetCellInput {
+                                            sheet_index: cs,
+                                            cell_a1: ca1,
+                                            input: cval,
+                                        },
+                                    ]));
+                                }
+
+                                let now = nsh_core::time::now();
+                                let prev = tap_cell.take();
+                                if can_edit
+                                    && let Some((prev_r, prev_c, at)) = prev
+                                    && (prev_r, prev_c) == (r, abs_col)
+                                    && now.duration_since(at) < Duration::from_millis(DOUBLE_TAP_MS)
+                                {
+                                    let seed = raw_seed.clone().unwrap_or_else(|| disp_str.clone());
+                                    let caret = seed.encode_utf16().count() as u32;
+                                    formula_draft.set(seed.clone());
+                                    active_cell_edit.set(Some(ActiveCellEdit {
+                                        edit_serial: next_edit_serial(edit_serial_counter),
+                                        sheet_index,
+                                        sheet_name: s_name.clone(),
+                                        row: r,
+                                        abs_col,
+                                        cell_a1: a1,
+                                        initial_value: seed,
+                                        seed_caret_utf16: caret,
+                                        origin: XlsxEditFocusOrigin::InCell,
+                                    }));
+                                    formula_editing.set(true);
+                                } else {
+                                    tap_cell.set(Some((r, abs_col, now)));
+                                }
+                            })
+                            .w(px(w))
+                            .h(px(row_h))
+                            .px(px(8.0))
+                            .flex_shrink_0()
+                            .bg(bg_col)
+                            .flex_row()
+                            .items_center();
+
+                        if is_primary {
+                            cell_btn = cell_btn.border_2().border_color(base.primary);
+                        } else {
+                            cell_btn = cell_btn
+                                .border_r_1()
+                                .border_b_1()
+                                .border_color(base.divider_border);
+                        }
+
+                        cell_btn.child(txt).into_element()
+                    };
+
+                    let mut stack = view()
+                        .w_full()
+                        .h(px((pinned_rows as f32) * row_h))
+                        .bg(base.canvas_bg)
+                        .flex_col();
+
+                    for r in 0..pinned_rows {
+                        let row_highlighted = r >= sel_bounds.0 && r <= sel_bounds.2;
+                        let b_rh = Arc::clone(&b_fr);
+                        let s_name_rh = sheet_name.clone();
+                        let row_hdr = button()
+                            .on_press(move || {
+                                optimistic_primary_cell.set(Some((sheet_index, r, 0)));
+                                let range_str = format!(
+                                    "A{}:{}{}",
+                                    r + 1,
+                                    col_index_to_letters(last_col),
+                                    r + 1
+                                );
+                                b_rh.send(OfficeUiCommand::SelectAnchor {
+                                    anchor: format!("{s_name_rh}!{range_str}"),
+                                    label: range_str,
+                                    formula_or_raw: None,
+                                    editable: editable_doc,
+                                });
+                            })
+                            .w(px(lead))
+                            .h(px(row_h))
+                            .flex_shrink_0()
+                            .bg(if row_highlighted {
+                                theme.selection_wash
+                            } else {
+                                theme.sub_well_bg
+                            })
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(base.divider_border)
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(format!("{}", r + 1))
+                                    .text_size(px((font_pt - 0.5).max(10.0)))
+                                    .tabular_nums()
+                                    .font_weight(if row_highlighted {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if row_highlighted {
+                                        base.primary
+                                    } else {
+                                        base.fg_muted
+                                    }),
+                            );
+
+                        let mut fixed_band = view()
+                            .w(px(fixed_w))
+                            .h(px(row_h))
+                            .flex_shrink_0()
+                            .flex_row();
+                        for (lc, &w) in widths.iter().enumerate().take(fixed_n) {
+                            fixed_band = fixed_band.child(build_frozen_cell(r, lc, w));
+                        }
+
+                        let mut scroll_inner =
+                            view().relative().left(px(-sx)).h(px(row_h)).flex_row();
+                        for (lc, &w) in widths.iter().enumerate().skip(fixed_n) {
+                            scroll_inner = scroll_inner.child(build_frozen_cell(r, lc, w));
+                        }
+
+                        let scroll_clip = view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h(px(row_h))
+                            .overflow_hidden()
+                            .child(scroll_inner);
+
+                        stack = stack.child(
+                            view()
+                                .w_full()
+                                .h(px(row_h))
+                                .flex_row()
+                                .child(row_hdr)
+                                .child(fixed_band)
+                                .child(scroll_clip),
+                        );
+                    }
+                    stack.into_element()
+                }))
+        },
+    );
+
+    let freeze_pane_dividers_overlay = when(
+        move || pinned_rows_memo.get() > 0 || frozen_local_memo.get() > 0,
+        move || {
+            view()
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .pointer_events(PointerEvents::None)
+                .child(when(
+                    move || pinned_rows_memo.get() > 0,
+                    move || {
+                        view()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.0))
+                            .top(move || {
+                                let pr = pinned_rows_memo.get() as f32;
+                                let rh = prepared.with(|g| g.as_ref().map_or(27.0, |p| p.row_h));
+                                Length::from(px(HEADER_HEIGHT_PX + pr * rh - 1.0))
+                            })
+                            .bg(move || {
+                                let base = OfficeTheme::from_snapshot(&effective_snap.get()).base;
+                                vibex_nsh_ui::with_alpha(
+                                    base.primary,
+                                    if base.dark { 0.55 } else { 0.42 },
+                                )
+                            })
+                    },
+                ))
+                .child(when(
+                    move || frozen_local_memo.get() > 0,
+                    move || {
+                        view()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.0))
+                            .left(move || {
+                                let lead = lead_width_memo.get();
+                                let fn_cols = frozen_local_memo.get();
+                                let fw: f32 = live_col_widths.with(|widths| {
+                                    let n = fn_cols.min(widths.len());
+                                    widths[..n].iter().copied().sum()
+                                });
+                                Length::from(px(lead + fw - 1.0))
+                            })
+                            .bg(move || {
+                                let base = OfficeTheme::from_snapshot(&effective_snap.get()).base;
+                                vibex_nsh_ui::with_alpha(
+                                    base.primary,
+                                    if base.dark { 0.55 } else { 0.42 },
+                                )
+                            })
+                    },
+                ))
+        },
+    );
+
     view()
         .relative()
         .w_full()
@@ -3630,7 +4376,11 @@ fn mount_persistent_data_table(
                     return;
                 };
                 if let Some(api) = table_handle.api::<DataTableApi>() {
-                    api.scroll_to_row(next_edit.row, Some(false));
+                    let pinned_r = pinned_rows_memo.get_untracked();
+                    if !(pinned_r > 0 && scroll_y.get_untracked() > 0.5 && next_edit.row < pinned_r)
+                    {
+                        api.scroll_to_row(next_edit.row, Some(false));
+                    }
                     api.scroll_to_column(format!("c{}", next_edit.abs_col), Some(false));
                 }
                 formula_draft.set(initial_draft);
@@ -3650,6 +4400,8 @@ fn mount_persistent_data_table(
             }
         })
         .child(table_el)
+        .child(frozen_rows_overlay)
+        .child(freeze_pane_dividers_overlay)
         .child(cut_range_overlay)
         .child(fill_handle_overlay)
         .child(in_cell_editor_overlay)
@@ -4273,6 +5025,95 @@ mod tests {
         assert_eq!(
             plan_xlsx_autosum(Some("Sheet1!C2:C6"), |_, _| true),
             Some(("C7".to_owned(), "=SUM(C2:C6)".to_owned()))
+        );
+    }
+
+    #[test]
+    fn freeze_panes_planner_autofit_columns_and_sticky_frozen_row_geometry_work() {
+        // 1. Freeze Panes selection planner matches Excel's arbitrary cell, row, column, and A1 rules.
+        assert_eq!(
+            plan_xlsx_freeze_panes_for_selection(Some("Sheet1!C4")),
+            (3, 2, "C4".to_owned())
+        );
+        assert_eq!(
+            plan_xlsx_freeze_panes_for_selection(Some("Sheet1!A4:Z4")),
+            (3, 0, "A4".to_owned())
+        );
+        assert_eq!(
+            plan_xlsx_freeze_panes_for_selection(Some("Sheet1!D1:D60")),
+            (0, 3, "D1".to_owned())
+        );
+        assert_eq!(
+            plan_xlsx_freeze_panes_for_selection(Some("Sheet1!A1")),
+            (1, 1, "B2".to_owned())
+        );
+
+        // 2. Double-clicking a column divider AutoFits all selected columns when inside a multi-column selection.
+        assert_eq!(
+            plan_xlsx_autofit_columns(2, Some("Orders!B1:E20")),
+            (1, 4, "B1:E1".to_owned())
+        );
+        assert_eq!(
+            plan_xlsx_autofit_columns(5, Some("Orders!B1:E20")),
+            (5, 5, "F1".to_owned())
+        );
+        assert_eq!(
+            plan_xlsx_autofit_columns(0, Some("Orders!A3")),
+            (0, 0, "A1".to_owned())
+        );
+
+        // 3. Sticky frozen rows cap cleanly to 55% of viewport body height.
+        assert_eq!(compute_effective_pinned_rows(3, 27.0, 500.0), 3);
+        assert_eq!(compute_effective_pinned_rows(15, 27.0, 226.0), 4);
+
+        // 4. Pinned row cells stay locked at `row * row_h` while scrolling cells clip cleanly below the freeze line.
+        let widths = [100.0_f32, 90.0, 110.0];
+        let pinned_editor = compute_cell_editor_rect_with_frozen_rows(
+            1, 2, 0, 27.0, 40.0, 1, 3, &widths, 30.0, 240.0, 800.0, 500.0, 60.0,
+        )
+        .expect("editor on pinned row 2 while scrolled down");
+        assert_eq!(pinned_editor.body_top, 27.0);
+        assert_eq!(pinned_editor.left, 200.0);
+
+        // Row 4 (`row = 3`, just below 3 frozen rows) scrolled up by 120 px (`81 - 120 = -39`) hides behind frozen rows.
+        assert_eq!(
+            compute_cell_editor_rect_with_frozen_rows(
+                3, 2, 0, 27.0, 40.0, 1, 3, &widths, 0.0, 120.0, 800.0, 500.0, 60.0,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_fill_handle_corner_with_frozen_rows(
+                (3, 2, 3, 2),
+                0,
+                27.0,
+                40.0,
+                1,
+                3,
+                &widths,
+                0.0,
+                40.0,
+                800.0,
+                500.0,
+            ),
+            None
+        );
+        // Fill Handle on a pinned frozen cell (`row = 1 < 3`) stays pinned at `2 * 27 = 54.0` regardless of `scroll_y`.
+        assert_eq!(
+            compute_fill_handle_corner_with_frozen_rows(
+                (1, 0, 1, 0),
+                0,
+                27.0,
+                40.0,
+                1,
+                3,
+                &widths,
+                80.0,
+                240.0,
+                800.0,
+                500.0,
+            ),
+            Some((140.0, 54.0))
         );
     }
 }

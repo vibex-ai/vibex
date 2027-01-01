@@ -1500,3 +1500,151 @@ fn xlsx_smart_fill_pptx_shape_slide_ops_docx_table_list_and_cross_suite_replace_
     assert_eq!(hits.hits.len(), 2);
     assert!(hits.hits.iter().all(|h| h.anchor.starts_with("slide-2/")));
 }
+
+#[test]
+fn xlsx_arbitrary_freeze_panes_pinned_viewport_rows_and_column_autofit_round_trip() {
+    let mut wb =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Xlsx, None, None).unwrap();
+    let v0 = wb.snapshot().unwrap().doc_version;
+
+    // Seed frozen header rows (`1..3`), a multi-column merged banner `B1:E1` that should NOT
+    // blow out column B's AutoFit width, and a wide CJK label down on off-screen row 86 (`A86`).
+    let seeded = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v0,
+            operations: vec![
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "A1".to_owned(),
+                    input: "订单分类".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "A3".to_owned(),
+                    input: "子维度表头".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "A86".to_owned(),
+                    input: "华东大区企业客户年度续费订单明细（2026Q4）".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "B1".to_owned(),
+                    input: "跨四列合并的年度战略总标题不应撑大单列自动列宽".to_owned(),
+                },
+                OfficeEditOperation::XlsxMergeCells {
+                    sheet_index: 0,
+                    range_a1: "B1:E1".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "B4".to_owned(),
+                    input: "OK".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetFreezePanes {
+                    sheet_index: 0,
+                    frozen_rows: 3,
+                    frozen_cols: 2,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(seeded.applied);
+
+    // 1. Even when scrolled deep down to `row_start = 50`, `read_xlsx_viewport` retains the
+    // frozen top rows `0..3` so sticky frozen row headers render seamlessly.
+    let scrolled_vp = wb.read_xlsx_viewport(0, 50, 0, 40, 6, None).unwrap();
+    assert_eq!(scrolled_vp.frozen_rows, 3);
+    assert_eq!(scrolled_vp.frozen_cols, 2);
+    assert_eq!(
+        scrolled_vp
+            .cells
+            .iter()
+            .find(|c| c.a1 == "A1")
+            .map(|c| c.display_value.as_str()),
+        Some("订单分类")
+    );
+    assert_eq!(
+        scrolled_vp
+            .cells
+            .iter()
+            .find(|c| c.a1 == "A3")
+            .map(|c| c.display_value.as_str()),
+        Some("子维度表头")
+    );
+    assert_eq!(
+        scrolled_vp
+            .cells
+            .iter()
+            .find(|c| c.a1 == "A86")
+            .map(|c| c.display_value.as_str()),
+        Some("华东大区企业客户年度续费订单明细（2026Q4）")
+    );
+
+    // 2. AutoFit `A1:B1` scans off-screen row 86 (`A86` CJK text -> wide column A) while
+    // skipping multi-column merged banner `B1:E1` (`B4 = "OK"` -> compact column B), and
+    // explicit `XlsxSetColumnWidth` sets column C to ~150 pt with full Undo & Save support.
+    let default_w_a = scrolled_vp.column_widths_pt[0];
+    let sized = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: seeded.doc_version,
+            operations: vec![
+                OfficeEditOperation::XlsxAutoFitColumns {
+                    sheet_index: 0,
+                    range_a1: "A1:B1".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetColumnWidth {
+                    sheet_index: 0,
+                    range_a1: "C1".to_owned(),
+                    width_pt: Some(150),
+                },
+            ],
+        })
+        .unwrap();
+    assert!(sized.applied);
+
+    let vp_after = wb.read_xlsx_viewport(0, 0, 0, 20, 6, None).unwrap();
+    assert!(
+        vp_after.column_widths_pt[0] > 220.0,
+        "expected col A AutoFit > 220pt for wide CJK off-screen row, got {}",
+        vp_after.column_widths_pt[0]
+    );
+    assert!(
+        vp_after.column_widths_pt[1] < 90.0,
+        "expected col B AutoFit < 90pt (ignoring merged B1:E1 banner), got {}",
+        vp_after.column_widths_pt[1]
+    );
+    assert!(
+        (vp_after.column_widths_pt[2] - 150.0).abs() <= 1.5,
+        "expected col C explicit width ~150pt, got {}",
+        vp_after.column_widths_pt[2]
+    );
+
+    // Undo on `wb` reverts `XlsxSetColumnWidth` and `XlsxAutoFitColumns` cleanly, then Redo
+    // restores them before save & reopen verification!
+    let _ = wb.step_history(false).unwrap();
+    let _ = wb.step_history(false).unwrap();
+    let vp_undone = wb.read_xlsx_viewport(0, 0, 0, 10, 6, None).unwrap();
+    assert!((vp_undone.column_widths_pt[0] - default_w_a).abs() <= 1.0);
+    let _ = wb.step_history(true).unwrap();
+    let _ = wb.step_history(true).unwrap();
+
+    // Save & reopen round-trip preserves both arbitrary freeze panes `(3, 2)` and fitted widths!
+    let (saved_bytes, verify_report) = wb.save_in_place_bytes().unwrap();
+    assert!(verify_report.passed);
+    let reopened = OfficeDocumentSession::open_bytes(
+        None,
+        Some("freeze_autofit.xlsx".to_owned()),
+        None,
+        saved_bytes,
+        false,
+        None,
+    )
+    .unwrap();
+    let reopened_vp = reopened.read_xlsx_viewport(0, 0, 0, 10, 6, None).unwrap();
+    assert_eq!(reopened_vp.frozen_rows, 3);
+    assert_eq!(reopened_vp.frozen_cols, 2);
+    assert!((reopened_vp.column_widths_pt[0] - vp_after.column_widths_pt[0]).abs() <= 1.0);
+    assert!((reopened_vp.column_widths_pt[2] - 150.0).abs() <= 1.5);
+}

@@ -2480,6 +2480,18 @@ impl OfficeSurface {
             .map(|v| (v.row_start, v.col_start, v.row_count, v.col_count))
             .unwrap_or((0, 0, INITIAL_XLSX_ROW_WINDOW, INITIAL_XLSX_COL_WINDOW));
         let sel_anchor = self.selection.as_ref().map(|s| s.anchor.clone());
+        let freeze_has_cols = operations.iter().any(|op| {
+            matches!(
+                op,
+                OfficeEditOperation::XlsxSetFreezePanes { frozen_cols, .. } if *frozen_cols > 0
+            )
+        });
+        let effective_vp_col_start = if freeze_has_cols && vp_col_start > 0 {
+            vp_col_count = (vp_col_start + vp_col_count).min(64);
+            0
+        } else {
+            vp_col_start
+        };
         let expand_for_range_op = operations.iter().any(|op| {
             matches!(
                 op,
@@ -2495,10 +2507,11 @@ impl OfficeSurface {
             if r2 >= vp_row_start {
                 vp_row_count = vp_row_count.max((r2 - vp_row_start + 8).min(160));
             }
-            if c2 >= vp_col_start {
-                vp_col_count = vp_col_count.max((c2 - vp_col_start + 4).min(64));
+            if c2 >= effective_vp_col_start {
+                vp_col_count = vp_col_count.max((c2 - effective_vp_col_start + 4).min(64));
             }
         }
+        let vp_col_start = effective_vp_col_start;
         let driver = self.driver.clone();
 
         struct IncrementalEditPatch {
