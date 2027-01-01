@@ -860,9 +860,11 @@ impl VibexWorkbench {
 
     pub(in crate::app) fn render_composer_terminal_tab(
         &mut self,
+        pane_id: String,
         terminal: TerminalSession,
         terminal_ids: Vec<TerminalId>,
         selected_id: Option<&TerminalId>,
+        can_split: bool,
         cx: &mut Context<Self>,
     ) -> Tab {
         let terminal_id = terminal.id.clone();
@@ -876,7 +878,10 @@ impl VibexWorkbench {
             .collect::<Vec<_>>();
         let mutation_pending = self.agent_action_pending;
         let drop_target = self.composer_terminal_drop_target.clone();
+        let drag_entity = cx.weak_entity();
+        let drag_target_pane_id = pane_id.clone();
         let drag_target_id = terminal_id_string.clone();
+        let drag_drop_pane_id = pane_id.clone();
         let drag_drop_id = terminal_id_string.clone();
         let drag_payload = ComposerTerminalDrag {
             terminal_id: terminal_id_string.clone(),
@@ -893,6 +898,9 @@ impl VibexWorkbench {
         let context_other_ids = other_ids.clone();
         let context_all_ids = terminal_ids.clone();
         let context_rename_id = terminal_id.clone();
+        let context_split_id = terminal_id_string.clone();
+        let context_split_pane_id = pane_id.clone();
+        let indicator_pane_id = pane_id.clone();
 
         // A folder `Tab` supplies the plate, the separator and the hover fill;
         // the tab keeps only what is specific to a Composer terminal: its drag
@@ -928,35 +936,66 @@ impl VibexWorkbench {
                     cx.stop_propagation();
                 }),
             )
-            .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            .on_drag(drag_payload, move |drag, _, _, cx| {
+                let _ = drag_entity.update(cx, |this, cx| {
+                    this.composer_terminal_dragging = true;
+                    this.composer_terminal_drop_target = None;
+                    this.composer_terminal_pane_drop_target = None;
+                    cx.notify();
+                });
+                cx.new(|_| drag.clone())
+            })
             .on_drag_move(cx.listener(
                 move |this, event: &DragMoveEvent<ComposerTerminalDrag>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
+                    }
                     let drag = event.drag(cx);
                     let next = (drag.terminal_id != drag_target_id).then_some(
                         ComposerTerminalDropTarget {
+                            pane_id: drag_target_pane_id.clone(),
                             terminal_id: drag_target_id.clone(),
                             after: event.event.position.x >= event.bounds.center().x,
                         },
                     );
-                    if this.composer_terminal_drop_target != next {
+                    let next_pane = Some(ComposerTerminalPaneDropTarget {
+                        pane_id: drag_target_pane_id.clone(),
+                        region: ComposerTerminalPaneDropRegion::TabGroup,
+                    });
+                    if this.composer_terminal_drop_target != next
+                        || this.composer_terminal_pane_drop_target != next_pane
+                    {
                         this.composer_terminal_drop_target = next;
+                        this.composer_terminal_pane_drop_target = next_pane;
                         cx.notify();
                     }
                 },
             ))
             .on_drop(
-                cx.listener(move |this, drag: &ComposerTerminalDrag, _, cx| {
+                cx.listener(move |this, drag: &ComposerTerminalDrag, window, cx| {
+                    cx.stop_propagation();
                     let target = this.composer_terminal_drop_target.take();
                     if let Some(target) = target
+                        && target.pane_id == drag_drop_pane_id
                         && target.terminal_id == drag_drop_id
                     {
-                        this.move_composer_terminal_relative(
+                        this.move_composer_terminal_relative_in_pane(
                             &drag.terminal_id,
+                            &drag_drop_pane_id,
                             &target.terminal_id,
                             target.after,
+                            window,
+                            cx,
+                        );
+                    } else if drag.terminal_id != drag_drop_id {
+                        this.move_composer_terminal_to_pane(
+                            &drag.terminal_id,
+                            &drag_drop_pane_id,
+                            window,
                             cx,
                         );
                     } else {
+                        this.clear_composer_terminal_drag_state();
                         cx.notify();
                     }
                 }),
@@ -1015,6 +1054,12 @@ impl VibexWorkbench {
                         let other_ids = context_other_ids.clone();
                         let all_entity = context_entity.clone();
                         let all_ids = context_all_ids.clone();
+                        let split_right_entity = context_entity.clone();
+                        let split_right_id = context_split_id.clone();
+                        let split_right_pane_id = context_split_pane_id.clone();
+                        let split_down_entity = context_entity.clone();
+                        let split_down_id = context_split_id.clone();
+                        let split_down_pane_id = context_split_pane_id.clone();
                         let rename_entity = context_entity.clone();
                         let rename_id = context_rename_id.clone();
                         menu.item(
@@ -1059,6 +1104,39 @@ impl VibexWorkbench {
                         )
                         .separator()
                         .item(
+                            PopupMenuItem::new(locale::text("Split right", "向右分屏", "向右分割"))
+                                .icon(Icon::default().path("icons/vibex/chevrons-right.svg"))
+                                .disabled(!can_split)
+                                .on_click(move |_, window, cx| {
+                                    let _ = split_right_entity.update(cx, |this, cx| {
+                                        this.split_composer_terminal_pane(
+                                            &split_right_id,
+                                            &split_right_pane_id,
+                                            PreviewSplitPosition::Right,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(locale::text("Split down", "向下分屏", "向下分割"))
+                                .icon(Icon::default().path("icons/vibex/chevrons-down-up.svg"))
+                                .disabled(!can_split)
+                                .on_click(move |_, window, cx| {
+                                    let _ = split_down_entity.update(cx, |this, cx| {
+                                        this.split_composer_terminal_pane(
+                                            &split_down_id,
+                                            &split_down_pane_id,
+                                            PreviewSplitPosition::Bottom,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                        .separator()
+                        .item(
                             PopupMenuItem::new(locale::text(
                                 "Rename terminal",
                                 "重命名终端",
@@ -1080,7 +1158,10 @@ impl VibexWorkbench {
                 (cx.has_active_drag())
                     .then_some(drop_target)
                     .flatten()
-                    .filter(|target| target.terminal_id == terminal_id_string)
+                    .filter(|target| {
+                        target.pane_id == indicator_pane_id
+                            && target.terminal_id == terminal_id_string
+                    })
                     .map(|target| target.after),
                 |tab, after| {
                     tab.child(
@@ -1101,6 +1182,7 @@ impl VibexWorkbench {
     /// the terminal card until the reader goes back to the conversation.
     pub(in crate::app) fn render_composer_terminal(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (min_terminal_height, max_terminal_height) = self.composer_terminal_height_limits();
@@ -1114,7 +1196,7 @@ impl VibexWorkbench {
         } else {
             Some(self.render_composer_terminal_resize_handle(cx))
         };
-        let card = self.render_composer_terminal_card(ComposerTerminalChrome::Composer, cx);
+        let card = self.render_composer_terminal_card(ComposerTerminalChrome::Composer, window, cx);
 
         v_flex()
             .id("agent-composer-terminal")
@@ -1157,6 +1239,7 @@ impl VibexWorkbench {
     /// own terminal button already answers.
     pub(in crate::app) fn render_composer_terminal_panel(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.composer_terminal_panel_mounted || self.composer_terminals.is_empty() {
@@ -1189,7 +1272,7 @@ impl VibexWorkbench {
         } else {
             Some(self.render_composer_terminal_resize_handle(cx))
         };
-        let card = self.render_composer_terminal_card(ComposerTerminalChrome::Panel, cx);
+        let card = self.render_composer_terminal_card(ComposerTerminalChrome::Panel, window, cx);
         let panel = v_flex()
             .id("agent-composer-terminal-panel")
             .relative()
@@ -1246,26 +1329,54 @@ impl VibexWorkbench {
     pub(in crate::app) fn render_composer_terminal_card(
         &mut self,
         chrome: ComposerTerminalChrome,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if !cx.has_active_drag()
+            && (self.composer_terminal_dragging
+                || self.composer_terminal_drop_target.is_some()
+                || self.composer_terminal_pane_drop_target.is_some())
+        {
+            self.clear_composer_terminal_drag_state();
+        }
         let terminals = order_terminal_sessions(
             self.composer_terminals.clone(),
             &self.ui_state.terminal.tab_order,
         );
+        let ordered_ids = terminals
+            .iter()
+            .map(|terminal| terminal.id.as_str().to_string())
+            .collect::<Vec<_>>();
+        let preferred_active = self
+            .selected_composer_terminal_id
+            .as_ref()
+            .map(|id| id.as_str().to_string());
+        self.composer_terminal_split
+            .sync_terminals(&ordered_ids, preferred_active.as_deref());
+        self.ensure_visible_composer_terminal_surfaces(window, cx);
         let terminal_ids = terminals
             .iter()
             .map(|terminal| terminal.id.clone())
             .collect::<Vec<_>>();
-        let selected_id = self.selected_composer_terminal_id.clone();
+        let terminal_map: BTreeMap<String, TerminalSession> = terminals
+            .iter()
+            .cloned()
+            .map(|terminal| (terminal.id.as_str().to_string(), terminal))
+            .collect();
+        let selected_id = self
+            .composer_terminal_split
+            .focused_active_terminal_id()
+            .and_then(|active_id| {
+                terminals
+                    .iter()
+                    .find(|terminal| terminal.id.as_str() == active_id)
+                    .map(|terminal| terminal.id.clone())
+            })
+            .or_else(|| self.selected_composer_terminal_id.clone());
         let selected_terminal = selected_id.as_ref().and_then(|selected| {
             terminals
                 .iter()
                 .find(|terminal| &terminal.id == selected)
-                .cloned()
-        });
-        let selected_surface = selected_id.as_ref().and_then(|selected| {
-            self.composer_terminal_surfaces
-                .get(selected.as_str())
                 .cloned()
         });
         let selected_shell = selected_terminal
@@ -1339,25 +1450,93 @@ impl VibexWorkbench {
                 }
                 menu
             });
-        let tabs = terminals
-            .iter()
-            .cloned()
-            .map(|terminal| {
-                self.render_composer_terminal_tab(
-                    terminal,
-                    terminal_ids.clone(),
-                    selected_id.as_ref(),
-                    cx,
+        let toolbar = h_flex()
+            .h(px(34.0))
+            .flex_none()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .px_2()
+            .child(shell_menu)
+            .child(div().flex_1())
+            .when(chrome == ComposerTerminalChrome::Composer, |this| {
+                this.child(
+                    Button::new("back-to-conversation")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::ArrowLeft)
+                        .label(locale::text(
+                            "Back to conversation",
+                            "返回对话框",
+                            "返回對話框",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.composer_terminal_mode = false;
+                            this.sync_composer_terminal_surface_activity(cx);
+                            cx.notify();
+                        })),
                 )
             })
-            .collect::<Vec<_>>();
+            .when(chrome == ComposerTerminalChrome::Panel, |this| {
+                this.child(
+                    Button::new("collapse-composer-terminal-panel")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::ArrowDown)
+                        .label(locale::text(
+                            "Collapse panel",
+                            "收起终端面板",
+                            "收合終端機面板",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_composer_terminal_panel_open(false, cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("toggle-composer-terminal-expanded")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .icon(if self.composer_terminal_expanded {
+                        IconName::Minimize
+                    } else {
+                        IconName::Maximize
+                    })
+                    .tooltip(if self.composer_terminal_expanded {
+                        match chrome {
+                            ComposerTerminalChrome::Composer => {
+                                locale::text("Collapse terminal", "收起终端", "收合終端機")
+                            }
+                            ComposerTerminalChrome::Panel => {
+                                locale::text("Restore panel", "还原面板", "還原面板")
+                            }
+                        }
+                    } else {
+                        match chrome {
+                            ComposerTerminalChrome::Composer => {
+                                locale::text("Expand terminal", "展开终端", "展開終端機")
+                            }
+                            ComposerTerminalChrome::Panel => {
+                                locale::text("Maximize panel", "最大化面板", "最大化面板")
+                            }
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.composer_terminal_expanded = !this.composer_terminal_expanded;
+                        cx.notify();
+                    })),
+            );
         let card_border = cx.theme().border;
+        let is_split = self.composer_terminal_split.is_split();
         // The card takes the height its host grants it. Both hosts size the
         // card's container — a fixed terminal height, or the expanded page —
         // and the live surface only lays its grid out against a definite box,
         // so a card left at its content height would draw the chrome and no
         // terminal at all.
-        let card = v_flex()
+        let mut card = v_flex()
             .w_full()
             .flex_1()
             .min_h_0()
@@ -1374,45 +1553,341 @@ impl VibexWorkbench {
                 chrome == ComposerTerminalChrome::Panel && !self.is_floating_sheets_style(),
                 |this| this.border_t_1().border_color(card_border),
             )
+            .bg(card_color);
+
+        if is_split {
+            let root = self.composer_terminal_split.root.clone();
+            let split_body =
+                self.render_composer_terminal_split_node(root, &terminal_map, &terminal_ids, cx);
+            card = card.child(toolbar).child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(split_body),
+            );
+        } else {
+            let main_pane_id = self.composer_terminal_split.first_pane_id();
+            let can_split = self
+                .composer_terminal_split
+                .can_split_from_pane(&main_pane_id, &main_pane_id);
+            let tabs = terminals
+                .iter()
+                .cloned()
+                .map(|terminal| {
+                    self.render_composer_terminal_tab(
+                        main_pane_id.clone(),
+                        terminal,
+                        terminal_ids.clone(),
+                        selected_id.as_ref(),
+                        can_split,
+                        cx,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let selected_surface = selected_id.as_ref().and_then(|selected| {
+                self.composer_terminal_surfaces
+                    .get(selected.as_str())
+                    .cloned()
+            });
+            let drop_shield = self.render_composer_terminal_drop_shield(&main_pane_id, cx);
+            card = card
+                .child(
+                    h_flex()
+                        // The folder tabs are 32px tall over a 4px top padding, so
+                        // the header is exactly the strip they were drawn for.
+                        .h(px(36.0))
+                        .flex_none()
+                        .min_w_0()
+                        .bg(theme::tab_strip_plate(cx.theme()))
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            // The folder bar scrolls itself, wheel included, and
+                            // keeps a clicked tab in view; the card only supplies
+                            // the strip's height and the button beside it.
+                            // Content width, shrinking only when the tabs outgrow
+                            // the card, so "new terminal" follows the last tab while
+                            // they fit and returns to the card's edge once they
+                            // scroll.
+                            TabBar::new("composer-terminal-tabs")
+                                .folder()
+                                .h_full()
+                                .min_w_0()
+                                .max_width(px(220.0))
+                                .bg(cx.theme().transparent)
+                                .when_some(
+                                    terminals.iter().position(|terminal| {
+                                        selected_id.as_ref() == Some(&terminal.id)
+                                    }),
+                                    |bar, index| bar.selected_index(index),
+                                )
+                                .children(tabs),
+                        )
+                        .child(
+                            // Matches the editor strip's "new tab" button: the same
+                            // ghost, compact presentation and leading gap, and no
+                            // divider or fixed width — the button is a tab-strip
+                            // action, not a separate cell of the header.
+                            Button::new("new-composer-terminal")
+                                .small()
+                                .ghost()
+                                .compact()
+                                .ml_1()
+                                .flex_none()
+                                .icon(IconName::Plus)
+                                .text_color(cx.theme().muted_foreground)
+                                .tooltip(locale::text("New terminal", "新建终端", "新增終端機"))
+                                .disabled(
+                                    self.agent_action_pending || self.view_session_id.is_none(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.create_composer_terminal(window.window_handle(), cx)
+                                })),
+                        ),
+                )
+                .child(toolbar)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .when_some(selected_surface, |surface, terminal| {
+                            surface.child(terminal.cached(StyleRefinement::default().size_full()))
+                        })
+                        .when(selected_terminal.is_none(), |surface| {
+                            surface.child(
+                                EmptyState::new()
+                                    .size_full()
+                                    .gap_2()
+                                    .header(EmptyHeader::new().description(
+                                        EmptyDescription::new().child(locale::text(
+                                            "No Composer terminal",
+                                            "暂无编辑器终端",
+                                            "暫無編輯器終端機",
+                                        )),
+                                    ))
+                                    .content(
+                                        EmptyContent::new().child(
+                                            Button::new("create-first-composer-terminal")
+                                                .small()
+                                                .primary()
+                                                .icon(IconName::Plus)
+                                                .label(locale::text(
+                                                    "New terminal",
+                                                    "新建终端",
+                                                    "新增終端機",
+                                                ))
+                                                .disabled(
+                                                    self.agent_action_pending
+                                                        || self.view_session_id.is_none(),
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.create_composer_terminal(
+                                                        window.window_handle(),
+                                                        cx,
+                                                    )
+                                                })),
+                                        ),
+                                    ),
+                            )
+                        })
+                        .when_some(drop_shield, |surface, shield| surface.child(shield)),
+                );
+        }
+        card.into_any_element()
+    }
+
+    fn render_composer_terminal_split_node(
+        &mut self,
+        node: ComposerTerminalSplitNode,
+        terminal_map: &BTreeMap<String, TerminalSession>,
+        all_terminal_ids: &[TerminalId],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            ComposerTerminalSplitNode::Pane { pane } => {
+                self.render_composer_terminal_pane(pane, terminal_map, all_terminal_ids, cx)
+            }
+            ComposerTerminalSplitNode::Split {
+                id,
+                direction,
+                children,
+                sizes,
+            } => {
+                let weak = cx.weak_entity();
+                let resize_id = id.clone();
+                let mut group = match direction {
+                    SplitDirection::Horizontal => h_resizable(id),
+                    SplitDirection::Vertical => v_resizable(id),
+                }
+                .on_resize(move |state, _, cx| {
+                    let values = state
+                        .read(cx)
+                        .sizes()
+                        .iter()
+                        .map(|size| size.as_f32())
+                        .collect::<Vec<_>>();
+                    let total = values.iter().sum::<f32>();
+                    if total > 0.0 {
+                        let normalized = values.into_iter().map(|value| value / total).collect();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.resize_composer_terminal_split(&resize_id, normalized, cx);
+                        });
+                    }
+                });
+                for (index, child) in children.into_iter().enumerate() {
+                    let ratio = sizes.get(index).copied().unwrap_or(0.5).clamp(0.05, 0.95);
+                    group = group.child(
+                        resizable_panel()
+                            .size(px(600.0 * ratio))
+                            .size_range(px(120.0)..gpui::Pixels::MAX)
+                            .child(self.render_composer_terminal_split_node(
+                                child,
+                                terminal_map,
+                                all_terminal_ids,
+                                cx,
+                            )),
+                    );
+                }
+                group.into_any_element()
+            }
+        }
+    }
+
+    fn render_composer_terminal_pane(
+        &mut self,
+        pane: ComposerTerminalPane,
+        terminal_map: &BTreeMap<String, TerminalSession>,
+        all_terminal_ids: &[TerminalId],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pane_id = pane.id.clone();
+        let pane_terminals = pane
+            .terminal_ids
+            .iter()
+            .filter_map(|id| terminal_map.get(id).cloned())
+            .collect::<Vec<_>>();
+        let active_terminal = pane
+            .active_terminal_id
+            .as_deref()
+            .and_then(|id| terminal_map.get(id))
+            .or_else(|| pane_terminals.first())
+            .cloned();
+        let active_id = active_terminal.as_ref().map(|terminal| terminal.id.clone());
+        let active_surface = active_id.as_ref().and_then(|selected| {
+            self.composer_terminal_surfaces
+                .get(selected.as_str())
+                .cloned()
+        });
+        let can_split = self
+            .composer_terminal_split
+            .can_split_from_pane(&pane_id, &pane_id);
+        let tabs = pane_terminals
+            .iter()
+            .cloned()
+            .map(|terminal| {
+                self.render_composer_terminal_tab(
+                    pane_id.clone(),
+                    terminal,
+                    all_terminal_ids.to_vec(),
+                    active_id.as_ref(),
+                    can_split,
+                    cx,
+                )
+            })
+            .collect::<Vec<_>>();
+        let tab_group_drop_active = cx.has_active_drag()
+            && self
+                .composer_terminal_pane_drop_target
+                .as_ref()
+                .is_some_and(|target| {
+                    target.pane_id == pane_id
+                        && target.region == ComposerTerminalPaneDropRegion::TabGroup
+                });
+        let strip_bg = if tab_group_drop_active {
+            cx.theme().primary.opacity(0.10)
+        } else {
+            theme::tab_strip_plate(cx.theme())
+        };
+        let card_color = theme::semantic_color("card", cx.theme().is_dark());
+        let focus_pane_id = pane_id.clone();
+        let strip_drag_pane_id = pane_id.clone();
+        let strip_drop_pane_id = pane_id.clone();
+        let new_tab_pane_id = pane_id.clone();
+        let drop_shield = self.render_composer_terminal_drop_shield(&pane_id, cx);
+
+        v_flex()
+            .id(format!("composer-terminal-pane:{pane_id}"))
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .bg(card_color)
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                if this.composer_terminal_split.focused_pane_id != focus_pane_id {
+                    this.focus_composer_terminal_pane(&focus_pane_id, cx);
+                }
+            }))
             .child(
                 h_flex()
-                    // The folder tabs are 32px tall over a 4px top padding, so
-                    // the header is exactly the strip they were drawn for.
+                    .id(format!("composer-terminal-tab-strip:{pane_id}"))
+                    .relative()
                     .h(px(36.0))
                     .flex_none()
                     .min_w_0()
-                    .bg(theme::tab_strip_plate(cx.theme()))
+                    .bg(strip_bg)
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<ComposerTerminalDrag>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            let next = Some(ComposerTerminalPaneDropTarget {
+                                pane_id: strip_drag_pane_id.clone(),
+                                region: ComposerTerminalPaneDropRegion::TabGroup,
+                            });
+                            if this.composer_terminal_pane_drop_target != next
+                                || this.composer_terminal_drop_target.is_some()
+                            {
+                                this.composer_terminal_pane_drop_target = next;
+                                this.composer_terminal_drop_target = None;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop(
+                        cx.listener(move |this, drag: &ComposerTerminalDrag, window, cx| {
+                            cx.stop_propagation();
+                            this.move_composer_terminal_to_pane(
+                                &drag.terminal_id,
+                                &strip_drop_pane_id,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
-                        // The folder bar scrolls itself, wheel included, and
-                        // keeps a clicked tab in view; the card only supplies
-                        // the strip's height and the button beside it.
-                        // Content width, shrinking only when the tabs outgrow
-                        // the card, so "new terminal" follows the last tab while
-                        // they fit and returns to the card's edge once they
-                        // scroll.
-                        TabBar::new("composer-terminal-tabs")
+                        TabBar::new(format!("composer-terminal-tabs:{pane_id}"))
                             .folder()
                             .h_full()
                             .min_w_0()
                             .max_width(px(220.0))
                             .bg(cx.theme().transparent)
                             .when_some(
-                                terminals.iter().position(|terminal| {
-                                    selected_id.as_ref() == Some(&terminal.id)
-                                }),
+                                pane_terminals
+                                    .iter()
+                                    .position(|terminal| active_id.as_ref() == Some(&terminal.id)),
                                 |bar, index| bar.selected_index(index),
                             )
                             .children(tabs),
                     )
                     .child(
-                        // Matches the editor strip's "new tab" button: the same
-                        // ghost, compact presentation and leading gap, and no
-                        // divider or fixed width — the button is a tab-strip
-                        // action, not a separate cell of the header.
-                        Button::new("new-composer-terminal")
+                        Button::new(format!("new-composer-terminal:{pane_id}"))
                             .small()
                             .ghost()
                             .compact()
@@ -1422,139 +1897,247 @@ impl VibexWorkbench {
                             .text_color(cx.theme().muted_foreground)
                             .tooltip(locale::text("New terminal", "新建终端", "新增終端機"))
                             .disabled(self.agent_action_pending || self.view_session_id.is_none())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.create_composer_terminal(window.window_handle(), cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.create_composer_terminal_in_pane(
+                                    Some(new_tab_pane_id.clone()),
+                                    window.window_handle(),
+                                    cx,
+                                );
                             })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .h(px(34.0))
-                    .flex_none()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .px_2()
-                    .child(shell_menu)
+                    )
                     .child(div().flex_1())
-                    .when(chrome == ComposerTerminalChrome::Composer, |this| {
-                        this.child(
-                            Button::new("back-to-conversation")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::ArrowLeft)
-                                .label(locale::text(
-                                    "Back to conversation",
-                                    "返回对话框",
-                                    "返回對話框",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.composer_terminal_mode = false;
-                                    this.sync_composer_terminal_surface_activity(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(chrome == ComposerTerminalChrome::Panel, |this| {
-                        this.child(
-                            Button::new("collapse-composer-terminal-panel")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::ArrowDown)
-                                .label(locale::text(
-                                    "Collapse panel",
-                                    "收起终端面板",
-                                    "收合終端機面板",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_composer_terminal_panel_open(false, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("toggle-composer-terminal-expanded")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .icon(if self.composer_terminal_expanded {
-                                IconName::Minimize
-                            } else {
-                                IconName::Maximize
-                            })
-                            .tooltip(if self.composer_terminal_expanded {
-                                match chrome {
-                                    ComposerTerminalChrome::Composer => {
-                                        locale::text("Collapse terminal", "收起终端", "收合終端機")
-                                    }
-                                    ComposerTerminalChrome::Panel => {
-                                        locale::text("Restore panel", "还原面板", "還原面板")
-                                    }
-                                }
-                            } else {
-                                match chrome {
-                                    ComposerTerminalChrome::Composer => {
-                                        locale::text("Expand terminal", "展开终端", "展開終端機")
-                                    }
-                                    ComposerTerminalChrome::Panel => {
-                                        locale::text("Maximize panel", "最大化面板", "最大化面板")
-                                    }
-                                }
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.composer_terminal_expanded = !this.composer_terminal_expanded;
-                                cx.notify();
-                            })),
-                    ),
+                    .when(tab_group_drop_active, |this| {
+                        this.child(tab_strip_drop_cue(cx.theme().primary.opacity(0.60)))
+                    }),
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .when_some(selected_surface, |surface, terminal| {
+                    .overflow_hidden()
+                    .when_some(active_surface, |surface, terminal| {
                         surface.child(terminal.cached(StyleRefinement::default().size_full()))
                     })
-                    .when(selected_terminal.is_none(), |surface| {
-                        surface.child(
-                            EmptyState::new()
-                                .size_full()
-                                .gap_2()
-                                .header(EmptyHeader::new().description(
-                                    EmptyDescription::new().child(locale::text(
-                                        "No Composer terminal",
-                                        "暂无编辑器终端",
-                                        "暫無編輯器終端機",
-                                    )),
-                                ))
-                                .content(
-                                    EmptyContent::new().child(
-                                        Button::new("create-first-composer-terminal")
-                                            .small()
-                                            .primary()
-                                            .icon(IconName::Plus)
-                                            .label(locale::text(
-                                                "New terminal",
-                                                "新建终端",
-                                                "新增終端機",
-                                            ))
-                                            .disabled(
-                                                self.agent_action_pending
-                                                    || self.view_session_id.is_none(),
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.create_composer_terminal(
-                                                    window.window_handle(),
-                                                    cx,
-                                                )
-                                            })),
-                                    ),
-                                ),
+                    .when_some(drop_shield, |surface, shield| surface.child(shield)),
+            )
+            .into_any_element()
+    }
+
+    fn render_composer_terminal_drop_shield(
+        &self,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let drop_region = cx
+            .has_active_drag()
+            .then_some(self.composer_terminal_pane_drop_target.as_ref())
+            .flatten()
+            .filter(|target| {
+                target.pane_id == pane_id
+                    && target.region != ComposerTerminalPaneDropRegion::TabGroup
+            })
+            .map(|target| target.region);
+        let show_shield = cx.has_active_drag() && self.composer_terminal_dragging;
+        if !show_shield && drop_region.is_none() {
+            return None;
+        }
+        let drag_pane_id = pane_id.to_string();
+        let drop_pane_id = pane_id.to_string();
+        let border_color = cx.theme().primary.opacity(0.45);
+        let fill_color = cx.theme().primary.opacity(0.15);
+        Some(
+            div()
+                .id(format!("composer-terminal-drop-shield:{pane_id}"))
+                .absolute()
+                .inset_0()
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<ComposerTerminalDrag>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        let drag = event.drag(cx);
+                        let source_pane_id = this
+                            .composer_terminal_split
+                            .pane_containing_terminal(&drag.terminal_id);
+                        let same_pane = source_pane_id.as_deref() == Some(drag_pane_id.as_str());
+                        let same_pane_tab_count = this
+                            .composer_terminal_split
+                            .find_pane(&drag_pane_id)
+                            .map(|pane| pane.terminal_ids.len())
+                            .unwrap_or(0);
+                        let can_split_more = source_pane_id.as_deref().is_some_and(|src| {
+                            this.composer_terminal_split
+                                .can_split_from_pane(src, &drag_pane_id)
+                        });
+                        let next = composer_terminal_pane_drop_region(
+                            event.bounds,
+                            event.event.position,
+                            same_pane,
+                            same_pane_tab_count,
+                            can_split_more,
                         )
+                        .map(|region| ComposerTerminalPaneDropTarget {
+                            pane_id: drag_pane_id.clone(),
+                            region,
+                        });
+                        if this.composer_terminal_pane_drop_target != next
+                            || this.composer_terminal_drop_target.is_some()
+                        {
+                            this.composer_terminal_pane_drop_target = next;
+                            this.composer_terminal_drop_target = None;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop(
+                    cx.listener(move |this, drag: &ComposerTerminalDrag, window, cx| {
+                        cx.stop_propagation();
+                        let region = this
+                            .composer_terminal_pane_drop_target
+                            .take()
+                            .filter(|target| target.pane_id == drop_pane_id)
+                            .map(|target| target.region);
+                        match region {
+                            Some(ComposerTerminalPaneDropRegion::Left) => {
+                                this.split_composer_terminal_pane(
+                                    &drag.terminal_id,
+                                    &drop_pane_id,
+                                    PreviewSplitPosition::Left,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Some(ComposerTerminalPaneDropRegion::Right) => {
+                                this.split_composer_terminal_pane(
+                                    &drag.terminal_id,
+                                    &drop_pane_id,
+                                    PreviewSplitPosition::Right,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Some(ComposerTerminalPaneDropRegion::Top) => {
+                                this.split_composer_terminal_pane(
+                                    &drag.terminal_id,
+                                    &drop_pane_id,
+                                    PreviewSplitPosition::Top,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Some(ComposerTerminalPaneDropRegion::Bottom) => {
+                                this.split_composer_terminal_pane(
+                                    &drag.terminal_id,
+                                    &drop_pane_id,
+                                    PreviewSplitPosition::Bottom,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            Some(
+                                ComposerTerminalPaneDropRegion::Content
+                                | ComposerTerminalPaneDropRegion::TabGroup,
+                            ) => {
+                                this.move_composer_terminal_to_pane(
+                                    &drag.terminal_id,
+                                    &drop_pane_id,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            None => {
+                                this.clear_composer_terminal_drag_state();
+                                cx.notify();
+                            }
+                        }
                     }),
-            );
-        card.into_any_element()
+                )
+                .when(
+                    drop_region == Some(ComposerTerminalPaneDropRegion::Left),
+                    |overlay| {
+                        overlay.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_2()
+                                .bottom_2()
+                                .right(relative(0.5))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(border_color)
+                                .bg(fill_color),
+                        )
+                    },
+                )
+                .when(
+                    drop_region == Some(ComposerTerminalPaneDropRegion::Right),
+                    |overlay| {
+                        overlay.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .right_2()
+                                .bottom_2()
+                                .left(relative(0.5))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(border_color)
+                                .bg(fill_color),
+                        )
+                    },
+                )
+                .when(
+                    drop_region == Some(ComposerTerminalPaneDropRegion::Top),
+                    |overlay| {
+                        overlay.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_2()
+                                .right_2()
+                                .bottom(relative(0.5))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(border_color)
+                                .bg(fill_color),
+                        )
+                    },
+                )
+                .when(
+                    drop_region == Some(ComposerTerminalPaneDropRegion::Bottom),
+                    |overlay| {
+                        overlay.child(
+                            div()
+                                .absolute()
+                                .top(relative(0.5))
+                                .left_2()
+                                .right_2()
+                                .bottom_2()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(border_color)
+                                .bg(fill_color),
+                        )
+                    },
+                )
+                .when(
+                    drop_region == Some(ComposerTerminalPaneDropRegion::Content),
+                    |overlay| {
+                        overlay.child(
+                            div()
+                                .absolute()
+                                .inset_2()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(border_color)
+                                .bg(fill_color),
+                        )
+                    },
+                )
+                .into_any_element(),
+        )
     }
 
     pub(in crate::app) fn render_composer_terminal_resize_handle(

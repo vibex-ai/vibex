@@ -2872,6 +2872,20 @@ impl VibexWorkbench {
         }
         let composer_changed = self.view.composer_terminals != composer_terminals;
         self.view.composer_terminals = composer_terminals;
+        let ordered_composer_ids = self
+            .view
+            .composer_terminals
+            .iter()
+            .map(|terminal| terminal.id.as_str().to_string())
+            .collect::<Vec<_>>();
+        let preferred_active_id = self
+            .view
+            .selected_composer_terminal_id
+            .as_ref()
+            .map(|id| id.as_str().to_string());
+        self.view
+            .composer_terminal_split
+            .sync_terminals(&ordered_composer_ids, preferred_active_id.as_deref());
         let live_terminals = &self.view.composer_terminals;
         self.view
             .composer_terminal_surfaces
@@ -2897,33 +2911,188 @@ impl VibexWorkbench {
             || workbench_changed
     }
 
-    pub(in crate::app) fn move_composer_terminal_relative(
-        &mut self,
-        moving_id: &str,
-        target_id: &str,
-        after: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let terminal_ids = self
-            .composer_terminals
-            .iter()
-            .map(|terminal| terminal.id.as_str().to_string())
-            .collect::<Vec<_>>();
-        complete_string_order(&mut self.ui_state.terminal.tab_order, terminal_ids);
-        if move_string_relative(
-            &mut self.ui_state.terminal.tab_order,
-            moving_id,
-            target_id,
-            after,
-        ) {
-            self.composer_terminals = order_terminal_sessions(
-                std::mem::take(&mut self.composer_terminals),
-                &self.ui_state.terminal.tab_order,
-            );
+    pub(in crate::app) fn sync_composer_terminal_order_from_split(&mut self) {
+        let ordered_ids = self.composer_terminal_split.ordered_terminal_ids();
+        if ordered_ids.is_empty() {
+            return;
+        }
+        let previous = self.ui_state.terminal.tab_order.clone();
+        self.ui_state.terminal.tab_order = ordered_ids;
+        self.composer_terminals = order_terminal_sessions(
+            std::mem::take(&mut self.composer_terminals),
+            &self.ui_state.terminal.tab_order,
+        );
+        if self.ui_state.terminal.tab_order != previous {
             self.queue_ui_state();
         }
+    }
+
+    pub(in crate::app) fn clear_composer_terminal_drag_state(&mut self) {
+        self.composer_terminal_dragging = false;
         self.composer_terminal_drop_target = None;
+        self.composer_terminal_pane_drop_target = None;
+    }
+
+    pub(in crate::app) fn focus_composer_terminal_pane(
+        &mut self,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let active_id = self.composer_terminal_split.focus_pane(pane_id);
+        let mut changed = false;
+        if let Some(active_id) = active_id
+            && let Some(terminal_id) = self
+                .composer_terminals
+                .iter()
+                .find(|terminal| terminal.id.as_str() == active_id)
+                .map(|terminal| terminal.id.clone())
+            && self.selected_composer_terminal_id.as_ref() != Some(&terminal_id)
+        {
+            self.selected_composer_terminal_id = Some(terminal_id);
+            changed = true;
+        }
+        self.sync_composer_terminal_surface_activity(cx);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::app) fn ensure_visible_composer_terminal_surfaces(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let visible_ids = self.composer_terminal_split.visible_active_terminal_ids();
+        let terminals = self
+            .composer_terminals
+            .iter()
+            .filter(|terminal| visible_ids.contains(terminal.id.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        for terminal in terminals {
+            if !self
+                .composer_terminal_surfaces
+                .contains_key(terminal.id.as_str())
+            {
+                let _ = self.ensure_composer_terminal_surface(terminal, window, cx);
+            }
+        }
+    }
+
+    pub(in crate::app) fn move_composer_terminal_relative_in_pane(
+        &mut self,
+        moving_id: &str,
+        target_pane_id: &str,
+        target_terminal_id: &str,
+        after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_composer_terminal_drag_state();
+        if self.composer_terminal_split.move_terminal_relative_in_pane(
+            moving_id,
+            target_pane_id,
+            target_terminal_id,
+            after,
+        ) {
+            if let Some(terminal_id) = self
+                .composer_terminals
+                .iter()
+                .find(|terminal| terminal.id.as_str() == moving_id)
+                .map(|terminal| terminal.id.clone())
+            {
+                self.selected_composer_terminal_id = Some(terminal_id);
+            }
+            self.sync_composer_terminal_order_from_split();
+            self.ensure_visible_composer_terminal_surfaces(window, cx);
+            if let Some(surface) = self.composer_terminal_surfaces.get(moving_id).cloned() {
+                surface.update(cx, |surface, cx| surface.focus_input(window, cx));
+            }
+            self.sync_composer_terminal_surface_activity(cx);
+        }
         cx.notify();
+    }
+
+    pub(in crate::app) fn move_composer_terminal_to_pane(
+        &mut self,
+        terminal_id: &str,
+        target_pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_composer_terminal_drag_state();
+        if self
+            .composer_terminal_split
+            .move_terminal_to_pane(terminal_id, target_pane_id)
+        {
+            if let Some(id) = self
+                .composer_terminals
+                .iter()
+                .find(|terminal| terminal.id.as_str() == terminal_id)
+                .map(|terminal| terminal.id.clone())
+            {
+                self.selected_composer_terminal_id = Some(id);
+            }
+            self.sync_composer_terminal_order_from_split();
+            self.ensure_visible_composer_terminal_surfaces(window, cx);
+            if let Some(surface) = self.composer_terminal_surfaces.get(terminal_id).cloned() {
+                surface.update(cx, |surface, cx| surface.focus_input(window, cx));
+            }
+            self.sync_composer_terminal_surface_activity(cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::app) fn split_composer_terminal_pane(
+        &mut self,
+        terminal_id: &str,
+        target_pane_id: &str,
+        position: PreviewSplitPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_composer_terminal_drag_state();
+        if self
+            .composer_terminal_split
+            .split_terminal(terminal_id, target_pane_id, position)
+        {
+            if let Some(id) = self
+                .composer_terminals
+                .iter()
+                .find(|terminal| terminal.id.as_str() == terminal_id)
+                .map(|terminal| terminal.id.clone())
+            {
+                self.selected_composer_terminal_id = Some(id);
+            }
+            self.sync_composer_terminal_order_from_split();
+            self.ensure_visible_composer_terminal_surfaces(window, cx);
+            if let Some(surface) = self.composer_terminal_surfaces.get(terminal_id).cloned() {
+                surface.update(cx, |surface, cx| surface.focus_input(window, cx));
+            }
+            self.sync_composer_terminal_surface_activity(cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::app) fn resize_composer_terminal_split(
+        &mut self,
+        split_id: &str,
+        sizes: Vec<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_terminal_split.resize_split(split_id, sizes) {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::app) fn create_composer_terminal_in_pane(
+        &mut self,
+        pane_id: Option<String>,
+        window_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_composer_terminal_pane_id = pane_id;
+        self.create_composer_terminal(window_handle, cx);
     }
 
     /// Terminal transport for the current authority, owned by the workbench so
@@ -2979,28 +3148,46 @@ impl VibexWorkbench {
         &mut self,
         cx: &mut Context<Self>,
     ) {
-        let desired = (self.ui_state.workbench.active_tab == "agent"
+        let visible = self.ui_state.workbench.active_tab == "agent"
             && !self.new_session_open
-            && self.composer_terminal_surface_visible())
-        .then_some(self.selected_composer_terminal_id.as_ref())
-        .flatten()
-        .map(|terminal_id| terminal_id.as_str().to_string())
-        .filter(|terminal_id| self.composer_terminal_surfaces.contains_key(terminal_id));
-        if desired == self.active_composer_terminal_surface_id {
+            && self.composer_terminal_surface_visible();
+        let mut desired = BTreeSet::new();
+        if visible {
+            let split_active = self.composer_terminal_split.visible_active_terminal_ids();
+            if split_active.is_empty() {
+                if let Some(selected) = self.selected_composer_terminal_id.as_ref()
+                    && self
+                        .composer_terminal_surfaces
+                        .contains_key(selected.as_str())
+                {
+                    desired.insert(selected.as_str().to_string());
+                }
+            } else {
+                for terminal_id in split_active {
+                    if self.composer_terminal_surfaces.contains_key(&terminal_id) {
+                        desired.insert(terminal_id);
+                    }
+                }
+            }
+        }
+        if desired == self.active_composer_terminal_surface_ids {
             return;
         }
 
-        if let Some(active_id) = self.active_composer_terminal_surface_id.take()
-            && let Some(surface) = self.composer_terminal_surfaces.get(&active_id)
+        for active_id in self
+            .active_composer_terminal_surface_ids
+            .difference(&desired)
         {
-            surface.update(cx, |surface, cx| surface.set_active(false, cx));
+            if let Some(surface) = self.composer_terminal_surfaces.get(active_id) {
+                surface.update(cx, |surface, cx| surface.set_active(false, cx));
+            }
         }
-        if let Some(desired_id) = desired {
-            if let Some(surface) = self.composer_terminal_surfaces.get(&desired_id) {
+        for desired_id in desired.difference(&self.active_composer_terminal_surface_ids) {
+            if let Some(surface) = self.composer_terminal_surfaces.get(desired_id) {
                 surface.update(cx, |surface, cx| surface.set_active(true, cx));
             }
-            self.active_composer_terminal_surface_id = Some(desired_id);
         }
+        self.active_composer_terminal_surface_ids = desired;
     }
 
     pub(in crate::app) fn set_code_preview_visible(
@@ -3324,6 +3511,8 @@ impl VibexWorkbench {
             .find(|terminal| terminal.id == terminal_id)
             .cloned();
         self.selected_composer_terminal_id = Some(terminal_id.clone());
+        self.composer_terminal_split
+            .focus_terminal(terminal_id.as_str());
         self.show_composer_terminal(cx);
         self.clear_suggestions();
         if let Some(terminal) = terminal
@@ -4041,6 +4230,9 @@ impl VibexWorkbench {
                                 .retain(|item| item.id != terminal_id);
                             this.composer_terminals.push(terminal.clone());
                             let terminal_id = terminal_id.as_str().to_string();
+                            let target_pane = this.pending_composer_terminal_pane_id.take();
+                            this.composer_terminal_split
+                                .add_terminal_to_pane(&terminal_id, target_pane.as_deref());
                             let mut terminal_state_changed = false;
                             if !this.ui_state.composer.terminal_ids.contains(&terminal_id) {
                                 this.ui_state
@@ -4329,15 +4521,32 @@ impl VibexWorkbench {
                         for terminal_id in &closed_ids {
                             this.composer_terminal_surfaces.remove(terminal_id);
                         }
+                        let ordered_ids = this
+                            .composer_terminals
+                            .iter()
+                            .map(|terminal| terminal.id.as_str().to_string())
+                            .collect::<Vec<_>>();
+                        this.composer_terminal_split
+                            .sync_terminals(&ordered_ids, None);
                         if this
                             .selected_composer_terminal_id
                             .as_ref()
                             .is_some_and(|selected| closed_ids.contains(selected.as_str()))
                         {
                             this.selected_composer_terminal_id = this
-                                .composer_terminals
-                                .first()
-                                .map(|terminal| terminal.id.clone());
+                                .composer_terminal_split
+                                .focused_active_terminal_id()
+                                .and_then(|active_id| {
+                                    this.composer_terminals
+                                        .iter()
+                                        .find(|terminal| terminal.id.as_str() == active_id)
+                                        .map(|terminal| terminal.id.clone())
+                                })
+                                .or_else(|| {
+                                    this.composer_terminals
+                                        .first()
+                                        .map(|terminal| terminal.id.clone())
+                                });
                         }
                         if this.selected_composer_terminal_id.is_none() {
                             this.composer_terminal_mode = false;

@@ -1980,8 +1980,733 @@ impl Render for ComposerTerminalDrag {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::app) struct ComposerTerminalDropTarget {
+    pub(in crate::app) pane_id: String,
     pub(in crate::app) terminal_id: String,
     pub(in crate::app) after: bool,
+}
+
+pub(in crate::app) const COMPOSER_TERMINAL_MAIN_PANE_ID: &str = "composer-terminal-pane-main";
+pub(in crate::app) const COMPOSER_TERMINAL_PANE_LIMIT: usize = 6;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app) struct ComposerTerminalPane {
+    pub(in crate::app) id: String,
+    pub(in crate::app) terminal_ids: Vec<String>,
+    pub(in crate::app) active_terminal_id: Option<String>,
+}
+
+impl ComposerTerminalPane {
+    pub(in crate::app) fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            terminal_ids: Vec::new(),
+            active_terminal_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::app) enum ComposerTerminalSplitNode {
+    Pane {
+        pane: ComposerTerminalPane,
+    },
+    Split {
+        id: String,
+        direction: SplitDirection,
+        children: Vec<ComposerTerminalSplitNode>,
+        sizes: Vec<f32>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum ComposerTerminalPaneDropRegion {
+    TabGroup,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Content,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app) struct ComposerTerminalPaneDropTarget {
+    pub(in crate::app) pane_id: String,
+    pub(in crate::app) region: ComposerTerminalPaneDropRegion,
+}
+
+/// Resolves which split or merge region a dragged terminal tab targets inside a
+/// pane's content bounds, or `None` when the pointer is outside or the drop
+/// would be a no-op (such as splitting a single-tab pane with itself).
+pub(in crate::app) fn composer_terminal_pane_drop_region(
+    content_bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+    same_pane: bool,
+    same_pane_tab_count: usize,
+    can_split_more: bool,
+) -> Option<ComposerTerminalPaneDropRegion> {
+    if !content_bounds.contains(&position) {
+        return None;
+    }
+    let w = content_bounds.size.width.max(px(1.0));
+    let h = content_bounds.size.height.max(px(1.0));
+    let rel_x = (position.x - content_bounds.origin.x) / w;
+    let rel_y = (position.y - content_bounds.origin.y) / h;
+
+    if same_pane {
+        if same_pane_tab_count <= 1 || !can_split_more {
+            return None;
+        }
+        return Some(if rel_y <= 0.25 {
+            ComposerTerminalPaneDropRegion::Top
+        } else if rel_y >= 0.75 {
+            ComposerTerminalPaneDropRegion::Bottom
+        } else if rel_x < 0.50 {
+            ComposerTerminalPaneDropRegion::Left
+        } else {
+            ComposerTerminalPaneDropRegion::Right
+        });
+    }
+
+    if can_split_more {
+        if rel_y <= 0.25 {
+            return Some(ComposerTerminalPaneDropRegion::Top);
+        }
+        if rel_y >= 0.75 {
+            return Some(ComposerTerminalPaneDropRegion::Bottom);
+        }
+        if rel_x <= 0.28 {
+            return Some(ComposerTerminalPaneDropRegion::Left);
+        }
+        if rel_x >= 0.72 {
+            return Some(ComposerTerminalPaneDropRegion::Right);
+        }
+    }
+    Some(ComposerTerminalPaneDropRegion::Content)
+}
+
+/// Manages split panes for the bottom / composer terminal bar.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::app) struct ComposerTerminalSplitState {
+    pub(in crate::app) root: ComposerTerminalSplitNode,
+    pub(in crate::app) focused_pane_id: String,
+    next_id: u64,
+}
+
+impl Default for ComposerTerminalSplitState {
+    fn default() -> Self {
+        Self {
+            root: ComposerTerminalSplitNode::Pane {
+                pane: ComposerTerminalPane::new(COMPOSER_TERMINAL_MAIN_PANE_ID),
+            },
+            focused_pane_id: COMPOSER_TERMINAL_MAIN_PANE_ID.to_string(),
+            next_id: 1,
+        }
+    }
+}
+
+impl ComposerTerminalSplitState {
+    pub(in crate::app) fn clear(&mut self) {
+        self.root = ComposerTerminalSplitNode::Pane {
+            pane: ComposerTerminalPane::new(COMPOSER_TERMINAL_MAIN_PANE_ID),
+        };
+        self.focused_pane_id = COMPOSER_TERMINAL_MAIN_PANE_ID.to_string();
+    }
+
+    pub(in crate::app) fn pane_count(&self) -> usize {
+        fn count(node: &ComposerTerminalSplitNode) -> usize {
+            match node {
+                ComposerTerminalSplitNode::Pane { .. } => 1,
+                ComposerTerminalSplitNode::Split { children, .. } => {
+                    children.iter().map(count).sum()
+                }
+            }
+        }
+        count(&self.root)
+    }
+
+    pub(in crate::app) fn is_split(&self) -> bool {
+        self.pane_count() > 1
+    }
+
+    pub(in crate::app) fn find_pane(&self, pane_id: &str) -> Option<&ComposerTerminalPane> {
+        fn find<'a>(
+            node: &'a ComposerTerminalSplitNode,
+            pane_id: &str,
+        ) -> Option<&'a ComposerTerminalPane> {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } => (pane.id == pane_id).then_some(pane),
+                ComposerTerminalSplitNode::Split { children, .. } => {
+                    children.iter().find_map(|child| find(child, pane_id))
+                }
+            }
+        }
+        find(&self.root, pane_id)
+    }
+
+    fn find_pane_mut(&mut self, pane_id: &str) -> Option<&mut ComposerTerminalPane> {
+        fn find_mut<'a>(
+            node: &'a mut ComposerTerminalSplitNode,
+            pane_id: &str,
+        ) -> Option<&'a mut ComposerTerminalPane> {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } => (pane.id == pane_id).then_some(pane),
+                ComposerTerminalSplitNode::Split { children, .. } => children
+                    .iter_mut()
+                    .find_map(|child| find_mut(child, pane_id)),
+            }
+        }
+        find_mut(&mut self.root, pane_id)
+    }
+
+    pub(in crate::app) fn first_pane_id(&self) -> String {
+        fn first(node: &ComposerTerminalSplitNode) -> Option<&str> {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } => Some(pane.id.as_str()),
+                ComposerTerminalSplitNode::Split { children, .. } => {
+                    children.iter().find_map(first)
+                }
+            }
+        }
+        first(&self.root)
+            .unwrap_or(COMPOSER_TERMINAL_MAIN_PANE_ID)
+            .to_string()
+    }
+
+    pub(in crate::app) fn pane_containing_terminal(&self, terminal_id: &str) -> Option<String> {
+        fn find(node: &ComposerTerminalSplitNode, terminal_id: &str) -> Option<String> {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } => pane
+                    .terminal_ids
+                    .iter()
+                    .any(|id| id == terminal_id)
+                    .then(|| pane.id.clone()),
+                ComposerTerminalSplitNode::Split { children, .. } => {
+                    children.iter().find_map(|child| find(child, terminal_id))
+                }
+            }
+        }
+        find(&self.root, terminal_id)
+    }
+
+    pub(in crate::app) fn focused_active_terminal_id(&self) -> Option<String> {
+        self.find_pane(&self.focused_pane_id)
+            .and_then(|pane| pane.active_terminal_id.clone())
+            .or_else(|| {
+                let first_id = self.first_pane_id();
+                self.find_pane(&first_id)
+                    .and_then(|pane| pane.active_terminal_id.clone())
+            })
+    }
+
+    pub(in crate::app) fn visible_active_terminal_ids(&self) -> BTreeSet<String> {
+        fn collect(node: &ComposerTerminalSplitNode, out: &mut BTreeSet<String>) {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } => {
+                    if let Some(active) = pane.active_terminal_id.as_ref() {
+                        out.insert(active.clone());
+                    }
+                }
+                ComposerTerminalSplitNode::Split { children, .. } => {
+                    for child in children {
+                        collect(child, out);
+                    }
+                }
+            }
+        }
+        let mut active = BTreeSet::new();
+        collect(&self.root, &mut active);
+        active
+    }
+
+    pub(in crate::app) fn ordered_terminal_ids(&self) -> Vec<String> {
+        fn collect(node: &ComposerTerminalSplitNode, out: &mut Vec<String>) {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } => {
+                    out.extend(pane.terminal_ids.iter().cloned());
+                }
+                ComposerTerminalSplitNode::Split { children, .. } => {
+                    for child in children {
+                        collect(child, out);
+                    }
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        collect(&self.root, &mut ids);
+        ids
+    }
+
+    pub(in crate::app) fn can_split_from_pane(
+        &self,
+        source_pane_id: &str,
+        target_pane_id: &str,
+    ) -> bool {
+        let Some(source) = self.find_pane(source_pane_id) else {
+            return false;
+        };
+        if source_pane_id == target_pane_id {
+            source.terminal_ids.len() > 1 && self.pane_count() < COMPOSER_TERMINAL_PANE_LIMIT
+        } else {
+            source.terminal_ids.len() <= 1 || self.pane_count() < COMPOSER_TERMINAL_PANE_LIMIT
+        }
+    }
+
+    /// Reconciles the split tree against the live ordered list of composer
+    /// terminal ids, pruning dead terminals and empty panes while keeping
+    /// existing splits intact.
+    pub(in crate::app) fn sync_terminals(
+        &mut self,
+        ordered_terminal_ids: &[String],
+        preferred_active_id: Option<&str>,
+    ) {
+        let live: BTreeSet<&str> = ordered_terminal_ids.iter().map(String::as_str).collect();
+        if live.is_empty() {
+            self.clear();
+            return;
+        }
+
+        // Single-pane layout mirrors `ordered_terminal_ids` directly so tab
+        // order changes stay exact without split drift.
+        if !self.is_split() {
+            let pane_id = self.first_pane_id();
+            if let Some(pane) = self.find_pane_mut(&pane_id) {
+                pane.terminal_ids = ordered_terminal_ids.to_vec();
+                if let Some(preferred) = preferred_active_id.filter(|id| live.contains(*id)) {
+                    pane.active_terminal_id = Some(preferred.to_string());
+                } else if !pane
+                    .active_terminal_id
+                    .as_deref()
+                    .is_some_and(|id| live.contains(id))
+                {
+                    pane.active_terminal_id = pane.terminal_ids.first().cloned();
+                }
+            }
+            self.focused_pane_id = pane_id;
+            return;
+        }
+
+        let mut placed = BTreeSet::new();
+        fn filter_node(
+            node: &mut ComposerTerminalSplitNode,
+            live: &BTreeSet<&str>,
+            placed: &mut BTreeSet<String>,
+        ) {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } => {
+                    pane.terminal_ids
+                        .retain(|id| live.contains(id.as_str()) && placed.insert(id.clone()));
+                    if !pane
+                        .active_terminal_id
+                        .as_deref()
+                        .is_some_and(|id| pane.terminal_ids.iter().any(|item| item == id))
+                    {
+                        pane.active_terminal_id = pane.terminal_ids.first().cloned();
+                    }
+                }
+                ComposerTerminalSplitNode::Split { children, .. } => {
+                    for child in children {
+                        filter_node(child, live, placed);
+                    }
+                }
+            }
+        }
+        filter_node(&mut self.root, &live, &mut placed);
+        self.prune_empty_panes();
+
+        let target_pane = if self.find_pane(&self.focused_pane_id).is_some() {
+            self.focused_pane_id.clone()
+        } else {
+            self.first_pane_id()
+        };
+        if let Some(pane) = self.find_pane_mut(&target_pane) {
+            for id in ordered_terminal_ids {
+                if placed.insert(id.clone()) {
+                    pane.terminal_ids.push(id.clone());
+                }
+            }
+            if pane.active_terminal_id.is_none() {
+                pane.active_terminal_id = pane.terminal_ids.first().cloned();
+            }
+        }
+        if self.find_pane(&self.focused_pane_id).is_none() {
+            self.focused_pane_id = self.first_pane_id();
+        }
+        if let Some(preferred) = preferred_active_id
+            && self.focused_active_terminal_id().as_deref() != Some(preferred)
+        {
+            self.focus_terminal(preferred);
+        }
+    }
+
+    pub(in crate::app) fn add_terminal_to_pane(
+        &mut self,
+        terminal_id: &str,
+        target_pane_id: Option<&str>,
+    ) {
+        self.remove_terminal_from_other_panes(terminal_id, None);
+        let pane_id = target_pane_id
+            .filter(|id| self.find_pane(id).is_some())
+            .map(str::to_string)
+            .or_else(|| {
+                self.find_pane(&self.focused_pane_id)
+                    .map(|pane| pane.id.clone())
+            })
+            .unwrap_or_else(|| self.first_pane_id());
+        if let Some(pane) = self.find_pane_mut(&pane_id) {
+            if !pane.terminal_ids.iter().any(|id| id == terminal_id) {
+                pane.terminal_ids.push(terminal_id.to_string());
+            }
+            pane.active_terminal_id = Some(terminal_id.to_string());
+        }
+        self.focused_pane_id = pane_id;
+        self.prune_empty_panes();
+    }
+
+    pub(in crate::app) fn focus_terminal(&mut self, terminal_id: &str) -> bool {
+        let Some(pane_id) = self.pane_containing_terminal(terminal_id) else {
+            return false;
+        };
+        if let Some(pane) = self.find_pane_mut(&pane_id) {
+            pane.active_terminal_id = Some(terminal_id.to_string());
+        }
+        self.focused_pane_id = pane_id;
+        true
+    }
+
+    pub(in crate::app) fn focus_pane(&mut self, pane_id: &str) -> Option<String> {
+        let active = self.find_pane(pane_id)?.active_terminal_id.clone();
+        self.focused_pane_id = pane_id.to_string();
+        active
+    }
+
+    pub(in crate::app) fn move_terminal_to_pane(
+        &mut self,
+        terminal_id: &str,
+        target_pane_id: &str,
+    ) -> bool {
+        if self.pane_containing_terminal(terminal_id).is_none()
+            || self.find_pane(target_pane_id).is_none()
+        {
+            return false;
+        }
+        self.remove_terminal_from_other_panes(terminal_id, Some(target_pane_id));
+        if let Some(pane) = self.find_pane_mut(target_pane_id) {
+            if !pane.terminal_ids.iter().any(|id| id == terminal_id) {
+                pane.terminal_ids.push(terminal_id.to_string());
+            }
+            pane.active_terminal_id = Some(terminal_id.to_string());
+        }
+        self.focused_pane_id = target_pane_id.to_string();
+        self.prune_empty_panes();
+        true
+    }
+
+    pub(in crate::app) fn move_terminal_relative_in_pane(
+        &mut self,
+        moving_id: &str,
+        target_pane_id: &str,
+        target_terminal_id: &str,
+        after: bool,
+    ) -> bool {
+        if moving_id == target_terminal_id
+            || self.pane_containing_terminal(moving_id).is_none()
+            || self.find_pane(target_pane_id).is_none()
+        {
+            return false;
+        }
+        self.remove_terminal_from_other_panes(moving_id, Some(target_pane_id));
+        let moved = if let Some(pane) = self.find_pane_mut(target_pane_id) {
+            pane.terminal_ids.retain(|id| id != moving_id);
+            if let Some(index) = pane
+                .terminal_ids
+                .iter()
+                .position(|id| id == target_terminal_id)
+            {
+                let insert_at = (index + usize::from(after)).min(pane.terminal_ids.len());
+                pane.terminal_ids.insert(insert_at, moving_id.to_string());
+            } else {
+                pane.terminal_ids.push(moving_id.to_string());
+            }
+            pane.active_terminal_id = Some(moving_id.to_string());
+            true
+        } else {
+            false
+        };
+        if moved {
+            self.focused_pane_id = target_pane_id.to_string();
+            self.prune_empty_panes();
+        }
+        moved
+    }
+
+    pub(in crate::app) fn split_terminal(
+        &mut self,
+        terminal_id: &str,
+        target_pane_id: &str,
+        position: PreviewSplitPosition,
+    ) -> bool {
+        let Some(source_pane_id) = self.pane_containing_terminal(terminal_id) else {
+            return false;
+        };
+        if self.find_pane(target_pane_id).is_none()
+            || !self.can_split_from_pane(&source_pane_id, target_pane_id)
+        {
+            return false;
+        }
+        self.remove_terminal_from_other_panes(terminal_id, None);
+        let id_num = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let new_pane_id = format!("composer-terminal-pane-{id_num}");
+        let new_split_id = format!("composer-terminal-split-{id_num}");
+        let new_pane = ComposerTerminalPane {
+            id: new_pane_id.clone(),
+            terminal_ids: vec![terminal_id.to_string()],
+            active_terminal_id: Some(terminal_id.to_string()),
+        };
+        let direction = match position {
+            PreviewSplitPosition::Left | PreviewSplitPosition::Right => SplitDirection::Horizontal,
+            PreviewSplitPosition::Top | PreviewSplitPosition::Bottom => SplitDirection::Vertical,
+        };
+        let before = matches!(
+            position,
+            PreviewSplitPosition::Left | PreviewSplitPosition::Top
+        );
+
+        fn insert_split(
+            node: &mut ComposerTerminalSplitNode,
+            target_pane_id: &str,
+            direction: SplitDirection,
+            before: bool,
+            new_pane: ComposerTerminalPane,
+            new_split_id: &str,
+        ) -> bool {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } if pane.id == target_pane_id => {
+                    let existing = std::mem::replace(
+                        pane,
+                        ComposerTerminalPane::new(COMPOSER_TERMINAL_MAIN_PANE_ID),
+                    );
+                    let existing_node = ComposerTerminalSplitNode::Pane { pane: existing };
+                    let new_node = ComposerTerminalSplitNode::Pane { pane: new_pane };
+                    let children = if before {
+                        vec![new_node, existing_node]
+                    } else {
+                        vec![existing_node, new_node]
+                    };
+                    *node = ComposerTerminalSplitNode::Split {
+                        id: new_split_id.to_string(),
+                        direction,
+                        children,
+                        sizes: vec![0.5, 0.5],
+                    };
+                    true
+                }
+                ComposerTerminalSplitNode::Pane { .. } => false,
+                ComposerTerminalSplitNode::Split {
+                    direction: split_dir,
+                    children,
+                    sizes,
+                    ..
+                } => {
+                    if *split_dir == direction
+                        && let Some(index) = children.iter().position(|child| {
+                            matches!(
+                                child,
+                                ComposerTerminalSplitNode::Pane { pane }
+                                    if pane.id == target_pane_id
+                            )
+                        })
+                    {
+                        let current = sizes.get(index).copied().unwrap_or(0.5);
+                        let half = (current * 0.5).max(0.05);
+                        if let Some(slot) = sizes.get_mut(index) {
+                            *slot = half;
+                        }
+                        let insert_at = if before { index } else { index + 1 };
+                        children.insert(
+                            insert_at,
+                            ComposerTerminalSplitNode::Pane { pane: new_pane },
+                        );
+                        sizes.insert(insert_at.min(sizes.len()), half);
+                        normalize_split_ratios(sizes, children.len());
+                        return true;
+                    }
+                    let mut pending = Some(new_pane);
+                    for child in children.iter_mut() {
+                        let Some(candidate) = pending.take() else {
+                            break;
+                        };
+                        if insert_split(
+                            child,
+                            target_pane_id,
+                            direction,
+                            before,
+                            candidate.clone(),
+                            new_split_id,
+                        ) {
+                            return true;
+                        }
+                        pending = Some(candidate);
+                    }
+                    false
+                }
+            }
+        }
+
+        let created = insert_split(
+            &mut self.root,
+            target_pane_id,
+            direction,
+            before,
+            new_pane,
+            &new_split_id,
+        );
+        if created {
+            self.prune_empty_panes();
+            self.focused_pane_id = if self.find_pane(&new_pane_id).is_some() {
+                new_pane_id
+            } else {
+                self.first_pane_id()
+            };
+        }
+        created
+    }
+
+    pub(in crate::app) fn resize_split(&mut self, split_id: &str, requested: Vec<f32>) -> bool {
+        fn resize(node: &mut ComposerTerminalSplitNode, split_id: &str, requested: &[f32]) -> bool {
+            match node {
+                ComposerTerminalSplitNode::Pane { .. } => false,
+                ComposerTerminalSplitNode::Split {
+                    id,
+                    children,
+                    sizes,
+                    ..
+                } => {
+                    if id == split_id && requested.len() == children.len() {
+                        let mut next = requested.to_vec();
+                        normalize_split_ratios(&mut next, children.len());
+                        if *sizes != next {
+                            *sizes = next;
+                            return true;
+                        }
+                        return false;
+                    }
+                    children
+                        .iter_mut()
+                        .any(|child| resize(child, split_id, requested))
+                }
+            }
+        }
+        resize(&mut self.root, split_id, &requested)
+    }
+
+    fn remove_terminal_from_other_panes(&mut self, terminal_id: &str, keep_pane_id: Option<&str>) {
+        fn remove(
+            node: &mut ComposerTerminalSplitNode,
+            terminal_id: &str,
+            keep_pane_id: Option<&str>,
+        ) {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } => {
+                    if keep_pane_id == Some(pane.id.as_str()) {
+                        return;
+                    }
+                    if let Some(index) = pane.terminal_ids.iter().position(|id| id == terminal_id) {
+                        pane.terminal_ids.remove(index);
+                        if pane.active_terminal_id.as_deref() == Some(terminal_id) {
+                            pane.active_terminal_id = pane
+                                .terminal_ids
+                                .get(index.saturating_sub(1))
+                                .or_else(|| pane.terminal_ids.first())
+                                .cloned();
+                        }
+                    }
+                }
+                ComposerTerminalSplitNode::Split { children, .. } => {
+                    for child in children {
+                        remove(child, terminal_id, keep_pane_id);
+                    }
+                }
+            }
+        }
+        remove(&mut self.root, terminal_id, keep_pane_id);
+    }
+
+    fn prune_empty_panes(&mut self) {
+        fn prune(node: ComposerTerminalSplitNode) -> Option<ComposerTerminalSplitNode> {
+            match node {
+                ComposerTerminalSplitNode::Pane { pane } => (!pane.terminal_ids.is_empty())
+                    .then_some(ComposerTerminalSplitNode::Pane { pane }),
+                ComposerTerminalSplitNode::Split {
+                    id,
+                    direction,
+                    children,
+                    sizes,
+                } => {
+                    let mut next_children = Vec::with_capacity(children.len());
+                    let mut next_sizes = Vec::with_capacity(children.len());
+                    for (index, child) in children.into_iter().enumerate() {
+                        if let Some(pruned) = prune(child) {
+                            next_children.push(pruned);
+                            next_sizes.push(sizes.get(index).copied().unwrap_or(1.0));
+                        }
+                    }
+                    match next_children.len() {
+                        0 => None,
+                        1 => next_children.into_iter().next(),
+                        len => {
+                            normalize_split_ratios(&mut next_sizes, len);
+                            Some(ComposerTerminalSplitNode::Split {
+                                id,
+                                direction,
+                                children: next_children,
+                                sizes: next_sizes,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        let current = std::mem::replace(
+            &mut self.root,
+            ComposerTerminalSplitNode::Pane {
+                pane: ComposerTerminalPane::new(COMPOSER_TERMINAL_MAIN_PANE_ID),
+            },
+        );
+        self.root = prune(current).unwrap_or_else(|| ComposerTerminalSplitNode::Pane {
+            pane: ComposerTerminalPane::new(COMPOSER_TERMINAL_MAIN_PANE_ID),
+        });
+        if self.find_pane(&self.focused_pane_id).is_none() {
+            self.focused_pane_id = self.first_pane_id();
+        }
+    }
+}
+
+fn normalize_split_ratios(sizes: &mut Vec<f32>, len: usize) {
+    if len == 0 {
+        sizes.clear();
+        return;
+    }
+    sizes.resize(len, 1.0 / len as f32);
+    for value in sizes.iter_mut() {
+        if !value.is_finite() || *value <= 0.0 {
+            *value = 1.0 / len as f32;
+        } else {
+            *value = value.clamp(0.05, 0.95);
+        }
+    }
+    let total: f32 = sizes.iter().sum();
+    if total > 0.0 {
+        for value in sizes.iter_mut() {
+            *value /= total;
+        }
+    } else {
+        let share = 1.0 / len as f32;
+        for value in sizes.iter_mut() {
+            *value = share;
+        }
+    }
 }
 
 #[derive(Clone)]

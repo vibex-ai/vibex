@@ -8656,9 +8656,13 @@ impl VibexWorkbench {
         self.composer_terminal_panel_close_task = None;
         self.composer_terminal_expanded = false;
         self.composer_terminal_resize_drag = None;
+        self.composer_terminal_dragging = false;
         self.composer_terminal_drop_target = None;
+        self.composer_terminal_pane_drop_target = None;
+        self.composer_terminal_split.clear();
+        self.pending_composer_terminal_pane_id = None;
         self.composer_terminal_surfaces.clear();
-        self.active_composer_terminal_surface_id = None;
+        self.active_composer_terminal_surface_ids.clear();
         if had_loaded_view {
             self.agent_loading = false;
             self.refresh_borrowed_view_geometry();

@@ -8298,3 +8298,162 @@ fn session_switch_restores_the_anchored_timeline_position() {
     assert!(refresh.contains("TimelineWindowRead::contiguous().covering(cover_sequence)"));
     assert!(refresh.contains(".anchor_span"));
 }
+
+#[test]
+fn composer_terminal_split_state_supports_drag_splitting_moving_resizing_and_pruning() {
+    let mut split = ComposerTerminalSplitState::default();
+    split.sync_terminals(&["t1".into(), "t2".into(), "t3".into()], Some("t1"));
+    assert!(!split.is_split());
+    assert_eq!(split.pane_count(), 1);
+    assert_eq!(split.focused_active_terminal_id().as_deref(), Some("t1"));
+
+    let main_id = split.first_pane_id();
+    // Split t2 to the right of the main pane -> two horizontal panes, both active.
+    assert!(split.split_terminal("t2", &main_id, PreviewSplitPosition::Right));
+    assert!(split.is_split());
+    assert_eq!(split.pane_count(), 2);
+    let visible = split.visible_active_terminal_ids();
+    assert!(visible.contains("t1"));
+    assert!(visible.contains("t2"));
+    assert_eq!(split.focused_active_terminal_id().as_deref(), Some("t2"));
+
+    let right_pane_id = split
+        .pane_containing_terminal("t2")
+        .expect("t2 should belong to the new right pane");
+    // Cannot split a single-tab pane with its own sole tab.
+    assert!(!split.split_terminal("t2", &right_pane_id, PreviewSplitPosition::Bottom));
+    assert_eq!(split.pane_count(), 2);
+
+    // Split t3 below the right pane -> nested vertical split with 3 panes.
+    assert!(split.split_terminal("t3", &right_pane_id, PreviewSplitPosition::Bottom));
+    assert_eq!(split.pane_count(), 3);
+    let visible = split.visible_active_terminal_ids();
+    assert_eq!(visible.len(), 3);
+    assert!(visible.contains("t1"));
+    assert!(visible.contains("t2"));
+    assert!(visible.contains("t3"));
+
+    // Resize the root horizontal split and check ratios stay normalized.
+    if let ComposerTerminalSplitNode::Split { ref id, .. } = split.root {
+        let root_id = id.clone();
+        assert!(split.resize_split(&root_id, vec![0.3, 0.7]));
+    } else {
+        panic!("root should be a split node");
+    }
+
+    // Move t3 into the main pane before t1 -> t3's old pane is pruned cleanly.
+    assert!(split.move_terminal_relative_in_pane("t3", &main_id, "t1", false));
+    assert_eq!(split.pane_count(), 2);
+    assert_eq!(
+        split.find_pane(&main_id).unwrap().terminal_ids,
+        vec!["t3".to_string(), "t1".to_string()]
+    );
+
+    // Syncing after killing t2 prunes the right pane and collapses back to single pane.
+    split.sync_terminals(&["t3".into(), "t1".into()], None);
+    assert!(!split.is_split());
+    assert_eq!(split.pane_count(), 1);
+    assert_eq!(
+        split.ordered_terminal_ids(),
+        vec!["t3".to_string(), "t1".to_string()]
+    );
+}
+
+#[test]
+fn composer_terminal_pane_drop_region_resolves_split_and_merge_zones() {
+    let bounds = gpui::Bounds::new(
+        gpui::point(px(0.0), px(0.0)),
+        gpui::size(px(400.0), px(200.0)),
+    );
+
+    // Sole tab dragged onto its own pane yields no drop zone.
+    assert_eq!(
+        composer_terminal_pane_drop_region(
+            bounds,
+            gpui::point(px(300.0), px(100.0)),
+            true,
+            1,
+            true
+        ),
+        None
+    );
+
+    // Multi-tab pane dragged onto itself resolves all 4 directional split zones without a dead center.
+    assert_eq!(
+        composer_terminal_pane_drop_region(bounds, gpui::point(px(200.0), px(20.0)), true, 2, true),
+        Some(ComposerTerminalPaneDropRegion::Top)
+    );
+    assert_eq!(
+        composer_terminal_pane_drop_region(
+            bounds,
+            gpui::point(px(200.0), px(180.0)),
+            true,
+            2,
+            true
+        ),
+        Some(ComposerTerminalPaneDropRegion::Bottom)
+    );
+    assert_eq!(
+        composer_terminal_pane_drop_region(
+            bounds,
+            gpui::point(px(120.0), px(100.0)),
+            true,
+            2,
+            true
+        ),
+        Some(ComposerTerminalPaneDropRegion::Left)
+    );
+    assert_eq!(
+        composer_terminal_pane_drop_region(
+            bounds,
+            gpui::point(px(260.0), px(100.0)),
+            true,
+            2,
+            true
+        ),
+        Some(ComposerTerminalPaneDropRegion::Right)
+    );
+
+    // Dragging from another pane supports both outer split edges and center merge.
+    assert_eq!(
+        composer_terminal_pane_drop_region(
+            bounds,
+            gpui::point(px(200.0), px(100.0)),
+            false,
+            1,
+            true
+        ),
+        Some(ComposerTerminalPaneDropRegion::Content)
+    );
+    assert_eq!(
+        composer_terminal_pane_drop_region(
+            bounds,
+            gpui::point(px(40.0), px(100.0)),
+            false,
+            1,
+            true
+        ),
+        Some(ComposerTerminalPaneDropRegion::Left)
+    );
+    assert_eq!(
+        composer_terminal_pane_drop_region(
+            bounds,
+            gpui::point(px(360.0), px(100.0)),
+            false,
+            1,
+            true
+        ),
+        Some(ComposerTerminalPaneDropRegion::Right)
+    );
+    // Pointer outside bounds returns None.
+    assert_eq!(
+        composer_terminal_pane_drop_region(
+            bounds,
+            gpui::point(px(450.0), px(100.0)),
+            false,
+            1,
+            true
+        ),
+        None
+    );
+}

@@ -10795,7 +10795,7 @@ impl VibexWorkbench {
             }
         }
         if self.composer_terminal_mode {
-            return self.render_composer_terminal(cx);
+            return self.render_composer_terminal(window, cx);
         }
         // The pane's own bounds, measured by its last prepaint. A split paints
         // one composer per pane and every prepaint hook runs after the tree is

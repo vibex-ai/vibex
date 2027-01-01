@@ -3995,7 +3995,7 @@ impl VibexWorkbench {
             .bottom_terminal_span
             .is_conversation_only();
         let terminal_panel = (agent_open && !new_session_open)
-            .then(|| self.render_composer_terminal_panel(cx))
+            .then(|| self.render_composer_terminal_panel(window, cx))
             .flatten();
 
         // The columns the sidebar leaves. The terminal panel is composed as a
