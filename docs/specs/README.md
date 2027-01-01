@@ -47,6 +47,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 - [Forge & Repository Hub](runtime/forge.md) — proposal: `gh` CLI-first multi-forge backend, Repo Hub & Git Rail PR/CI surfaces, write ledger, Session/Bot/IM linkages
 - [Native Content](runtime/native-content.md) — native PDF, supervised PDFium worker, and content surface lifecycle adapters
 - [Office Document Engine & Built-In MCP](runtime/office.md) — `crates/office` over published `betteroffice-*` engines (`docx`/`xlsx`/`pptx`/templates/macro-sanitized read-only/`.emf`/`.wmf` SVG), externalized CJK font packs, supervised worker isolation, `OfficeBackend` Remote v2 seam, and 12-tool loopback `Office` MCP server for Project Agents and Bots
+- [Universal File Workbench Runtime](runtime/universal-file-workbench.md) — phased full file-type support: multi-encoding text (`GB18030`/`Big5`/`Shift-JIS`/`EUC-KR`/`Windows-1252`), zero-C-link modern image decoding (`.avif`/`.heic`/`.heif`), Remote v2 paged PDF backend, universal tabular engine (CSV/SQLite/Parquet/XLS), Route B native media playback + HTTP `206 Range` streaming, bounded archive/font/hex inspection, and large-file streaming
 - [Vibex Use](runtime/vibex-use.md) — phone virtual-screen control and cross-device action contracts
 - [Embedded Browser](runtime/embedded-browser.md) — CDP browser tool panel, tabs, refs, screencast frames, policy
 - [Computer Use](runtime/computer-use.md) — desktop automation engine, accessibility observations, approvals, emergency stop
@@ -83,6 +84,7 @@ Client presentation, state reconciliation, and surface-specific contracts:
 - [Desktop Styling & Themes](surfaces/desktop-styling-themes.md) — semantic token source, light/dark themes, density and spacing
 - [Desktop Surfaces](surfaces/desktop-surfaces.md) — workspace panels, sheets, modals, overlays
 - [Office Workbench Surface](surfaces/office.md) — `crates/vibex-office-ui` Native Shell (`nsh`) viewer, 2D virtualized XLSX `DataTable` & formula bar, coordinate-anchored inline CJK IME editing, `@file#anchor` selection-to-chat grounding, Agent/Bot Proposal review drawer (`Accept` / `Keep as tracked changes` / `Reject`), Project semantic Git diff, `Bot Live Stage` Office slot, and Mobile/TUI/IM parity
+- [Universal File Workbench Surface](surfaces/universal-file-workbench.md) — shared `vibex-nsh-ui::workbench` concentric floating-island spatial shell (Wave 0) and cross-surface UI contracts for encoding switcher, standalone Mermaid/PlantUML diagrams, AVIF/HEIC images, Mobile paged PDF, universal DataTable (CSV/SQLite/Parquet), Route B media workbench, Notebook/EPUB reader, Archive/Font/Hex inspector, and `BotStageModality::Document`
 - [Desktop Lifecycle](surfaces/desktop-lifecycle.md) — window boot, home-lock states, remote seat switching, shutdown
 - [Desktop State](surfaces/desktop-state.md) — workbench state ownership, entity updates, persistence boundaries
 - [Timeline State & Composer](surfaces/timeline-state-composer.md) — timeline reducers, optimistic sends, draft state

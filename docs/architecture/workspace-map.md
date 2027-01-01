@@ -18,7 +18,7 @@ tokens. There is no browser or DOM UI product.
 
 ## Crates (`crates/`)
 
-All 50 workspace crates grouped by architectural domain:
+All 56 workspace crates grouped by architectural domain:
 
 ### Core, Model & Runtime
 | Crate | Responsibility |
@@ -54,6 +54,9 @@ All 50 workspace crates grouped by architectural domain:
 | `crates/terminal` | PTY ownership, `TerminalManager`, and bounded terminal session lifecycle |
 | `crates/content` | Native PDF and terminal content rendering/inspection adapters and content surface lifecycle |
 | `crates/office` | Native OOXML (`.docx`/`.xlsx`/`.pptx`, templates, macro-sanitized read-only), `.emf`/`.wmf` vector metafile, and `.ods` document engine (`vibex-office`), `vibex-office-worker` process isolation, proposals/semantic Git diff, and built-in 12-tool loopback `Office` MCP server |
+| `crates/data-viewer` | Bounded structured data workbench engine (`CSV`, `TSV`, read-only `SQLite`, and Apache `Parquet`) with `<= 4,000` cells/RPC viewports, GB18030 round-trip save, and 5 s SQL timeout |
+| `crates/archive-viewer` | Bounded archive inspector & safe workspace extractor (`.zip`, `.jar`, `.apk`, `.whl`, `.vbxpkg`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.zst`, `.gz`, `.bz2`, `.zst`) with Zip-bomb ratio (`<= 100:1`) and path-traversal guards |
+| `crates/media-engine` | Pure-Rust media container/codec/waveform prober, bounded Remote v2 range reader (`<= 512 KiB` chunks), and authenticated loopback HTTP `206 Partial Content` `MediaStreamServer` |
 | `crates/diagnostics` | Redacted diagnostic bundle export and support evidence collection |
 | `crates/backup` | Database snapshot backup and restore utilities |
 | `crates/app-update` | Signed release manifest verification, channel checks, and desktop self-update |
@@ -91,6 +94,10 @@ All 50 workspace crates grouped by architectural domain:
 | `crates/vibex-mobile-ui` | Native Shell (`nsh`) mobile screens, panels, compact composition, and `assets/icons/`; no GPUI, transport, or runtime dependencies |
 | `crates/vibex-nsh-ui` | Shared Native Shell (`nsh`) design system: borderless tonal theme tokens, 10-language locale helper, generic `NshBridge<S, C>`, motion presets, formatters, Lucide/brand icons, and reusable controls; zero GPUI or desktop-only dependencies |
 | `crates/vibex-office-ui` | Cross-platform Native Shell (`nsh`) Office workbench (`#![forbid(unsafe_code)]`), mode-free inline editor, Agent/Bot proposal review drawer, and semantic OOXML Git diff shared across `apps/desktop` (`nsh_platform_gpui::AppView`) and `apps/mobile` (`compact_mode: true`) via `OfficeBridge`; zero GPUI or runtime dependencies |
+| `crates/vibex-data-ui` | Cross-platform Native Shell (`nsh`) structured data workbench (`#![forbid(unsafe_code)]`) for `CSV`/`TSV`/`SQLite`/`Parquet` sharing `vibex-nsh-ui::workbench` across Desktop and Mobile |
+| `crates/vibex-archive-ui` | Cross-platform Native Shell (`nsh`) archive inspector & extractor workbench (`#![forbid(unsafe_code)]`) sharing `vibex-nsh-ui::workbench` across Desktop and Mobile |
+| `crates/vibex-inspect-ui` | Cross-platform Native Shell (`nsh`) Hex Binary Inspector (`HexBinary`) and Large Log Stream (`> 8 MiB`) workbench (`#![forbid(unsafe_code)]`) sharing `vibex-nsh-ui::workbench` across Desktop and Mobile |
+| `crates/vibex-media-ui` | Cross-platform Native Shell (`nsh`) Route B media workbench (`#![forbid(unsafe_code)]`) mounting Desktop `NativeComponent("vibex-media-video")` and Mobile native `video()`, 64-bar audio waveform scrubber, and right timestamp-annotation island |
 | `crates/vibex-bot-ui` | Native Shell (`nsh`) Bot Space UI embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` and `BotSpaceBridge` |
 | `crates/vibex-forge-ui` | Native Shell (`nsh`) Repo Hub UI embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` and `ForgeHubBridge` |
 | `crates/vibex-usage-ui` | Native Shell (`nsh`) Usage Statistics dashboard & GPU canvas charts embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` and `UsageBridge` |
