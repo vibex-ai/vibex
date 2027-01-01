@@ -1,6 +1,6 @@
 # Vibex Office Document Engine, Worker Isolation & Built-In MCP Runtime Specification
 
-- **Status**: Proposal / Engineering Contract (4-Phase Roadmap)
+- **Status**: Implemented Engineering Contract
 - **Authority**: `DesktopRuntime` (`crates/desktop-runtime`) via `crates/core`, `crates/office` (`vibex-office`), `crates/fs`, `crates/vibex-backend`, `crates/remote`, and `crates/im-channel`
 - **Related specs**:
   - [Architecture Baseline](../../architecture/baseline.md)
@@ -67,6 +67,8 @@ crates/office/
     ├── verify.rs         # Round-trip save + reopen + untouched OPC part byte-identity census
     ├── diff.rs           # Semantic + visual OOXML diff for Git Changes review
     ├── service.rs        # Multi-session OfficeService registry & shared UI/Agent session attachment
+    ├── bin/
+    │   └── vibex-office-worker.rs # Standalone supervised worker binary fallback alongside --native-content-office-worker
     └── mcp/
         ├── mod.rs        # OFFICE_MCP_SERVER_ID ("Office"), session token auth, OfficeMcpHost trait
         ├── http.rs       # Loopback Streamable HTTP MCP endpoint
@@ -123,7 +125,7 @@ To keep desktop and headless server binaries compact while maintaining high pagi
 
  mirroring `pdf_worker.rs` in [Native Content Preview Runtime](native-content.md):
 
-1. **Self-exec entrypoint**: Both `vibex-desktop` and `vibex-server` expose `--native-content-office-worker <mode>` using the running binary's verified executable path.
+1. **Self-exec & standalone worker entrypoints**: Both `vibex-desktop` and `vibex-server` expose `--native-content-office-worker <mode>` using the running binary's verified executable path, with `vibex-office-worker` (`crates/office/src/bin/vibex-office-worker.rs`) available as a sibling binary fallback for standalone/test harnesses.
 2. **One-shot preflight & heavy export mode**:
    - Used for untrusted document open preflight, cold thumbnail/page batch rendering, `export_pdf`, `diff_office_revisions`, and standalone metafile conversion.
    - Enforces a `15 s` hard wall-clock deadline (`OFFICE_WORKER_TIMEOUT`). Cancellation or timeout kills the worker process group and reaps the child before returning `conflict/office_cancelled` or `process/office_worker_timeout`.
@@ -281,21 +283,21 @@ pub trait OfficeBackend: BackendBound {
 
 ---
 
-## 7. Phased Delivery & Required Verification Gates
+## 7. Shipped Architecture Milestones & Required Verification Gates
 
-1. **Phase 1 — Core DTOs, `crates/office` Engine, Variant/Metafile Guards & Worker Isolation**:
-   - Land `crates/core/src/office.rs` and `crates/office` (`blank`, `variants`, `fonts`, `metafile`, `ods_fallback`, `worker`, `docx`, `xlsx`, `pptx`, `verify`).
-   - Unit and integration tests covering: zip-bomb ratio rejection, path-traversal/alias rejection, spoofing `.xlsm`-as-`.xlsx` macro sanitization, `.dotx`/`.potx` template instantiation and `ContentType` preservation, `.emf`/`.wmf` bounded SVG output with zero scripts, worker timeout/crash reap recovery, and zero path/content sentinels in serialized diagnostics.
-   - Run `node scripts/check-licenses.mjs --write` and pass `pnpm check:licenses`.
-2. **Phase 2 — `OfficeRuntime`, `OfficeBackend`, Remote v2 & Built-In `Office` MCP**:
-   - Wire `OfficeService` into `DesktopRuntime`, `BackendFacade`, `RemoteGateway` v2, and loopback `Office` MCP injection for Project Agents and Bots.
-   - Integration tests verifying shared UI + Agent session attachment, `STALE_TARGET` optimistic concurrency refusal, idempotent `MutationRequest` replay over `WebRemoteBackend`, and workspace path confinement.
-3. **Phase 3 — `crates/vibex-office-ui` Viewing, Proposal Review & Git Semantic Diff**:
-   - Land NSH viewing stages and proposal review drawer (see [Vibex Office Workbench Product & Surface Specification](../surfaces/office.md)), replacing legacy `apps/desktop/src/office_surface.rs` and retiring `crates/content/src/office.rs`.
-4. **Phase 4 — Inline Lightweight Editing & Mobile/Bot Live Stage Parity**:
-   - Activate coordinate-anchored inline cell/paragraph/textbox/form editing and compact Mobile `nsh` review screens.
+1. **Phase 1 (Implemented) — Core DTOs, `crates/office` Engine, Variant/Metafile Guards & Worker Isolation**:
+   - Shipped `crates/core/src/office.rs` and `crates/office` (`blank`, `variants`, `fonts`, `metafile`, `ods_fallback`, `worker`, `docx`, `xlsx`, `pptx`, `verify`, and `bin/vibex-office-worker.rs`).
+   - Unit and integration tests cover zip-bomb ratio rejection, path-traversal/alias rejection, spoofing `.xlsm`-as-`.xlsx` macro sanitization, `.dotx`/`.potx` template instantiation and `ContentType` preservation, `.emf`/`.wmf` bounded SVG output with zero scripts, worker timeout/crash reap recovery, and zero path/content sentinels in serialized diagnostics.
+   - Verified via `node scripts/check-licenses.mjs --write` and `pnpm check:licenses`.
+2. **Phase 2 (Implemented) — `OfficeRuntime`, `OfficeBackend`, Remote v2 & Built-In `Office` MCP**:
+   - Wired `OfficeService` into `DesktopRuntime`, `BackendFacade`, `RemoteGateway` v2, and loopback `Office` MCP injection for Project Agents and Bots.
+   - Verified shared UI + Agent session attachment, `STALE_TARGET` optimistic concurrency refusal, idempotent `MutationRequest` replay over `WebRemoteBackend`, and workspace path confinement.
+3. **Phase 3 (Implemented) — `crates/vibex-office-ui` Viewing, Proposal Review & Git Semantic Diff**:
+   - Shipped NSH viewing stages, `@file#anchor` selection grounding, proposal review drawer, and semantic OOXML Git diff (see [Vibex Office Workbench Product & Surface Specification](../surfaces/office.md)), replacing legacy `apps/desktop/src/office_surface.rs` and retiring `crates/content/src/office.rs`.
+4. **Phase 4 (Implemented) — Inline Direct Editing, `Bot Live Stage` Modality & Mobile Parity**:
+   - Shipped mode-free inline DOCX/XLSX/PPTX editing and blank document creation (`18` `OfficeEditOperation` variants + Word Tracked Changes `AcceptTracked` attribution), `BotStageModality::Office` in `crates/vibex-bot-ui` and `apps/desktop/src/bot_stage.rs`, compact Mobile `nsh` Office viewer (`apps/mobile/src/office_viewer.rs` over `WebRemoteBackend`), and `/office-proposal` offline deterministic replay in `Fake Agent (Dev)`.
 
-Required gates before merging each phase:
+Required gates when modifying Office runtime or UI crates:
 ```bash
 cargo test -p vibex-office --locked
 pnpm check:affected

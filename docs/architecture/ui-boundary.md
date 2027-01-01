@@ -37,6 +37,10 @@ Shared across desktop and mobile:
   generates its theme file from the same source rather than defining colors.
 - Platform-neutral pairing (entries, claims, credentials, the on-device store)
   in `crates/vibex-mobile-pairing`, which the client and its tests share.
+- Cross-platform Native Shell (`nsh`) Office document viewing, inline editing,
+  proposal review, and semantic Git diff in `crates/vibex-office-ui` (mounted
+  via `nsh_platform_gpui::AppView` on desktop and inline `compact_mode` on
+  mobile over `OfficeBridge`).
 - Remote/Relay protocol behavior and tests.
 
 The native mobile renderer owns only platform bootstrap, pairing/storage, input,

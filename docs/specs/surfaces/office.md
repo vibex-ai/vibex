@@ -1,6 +1,6 @@
 # Vibex Office Workbench (`vibex-office-ui`) Product & Surface Specification
 
-- **Status**: Proposal / Engineering Contract (4-Phase Roadmap)
+- **Status**: Implemented Engineering Contract
 - **Supported Surfaces**:
   - **Desktop (`apps/desktop`, `crates/vibex-office-ui` via `nsh_platform_gpui::AppView`)**: Full Office Workbench hosted in Project `CodeWorkbench` tabs and Bot Space `Bot Live Stage` (`BotStageModality::Office`), plus semantic OOXML Git Diff view.
   - **Mobile (`apps/mobile`, `crates/vibex-office-ui` & `crates/vibex-mobile-ui`)**: Compact single-column high-fidelity viewer, `DataTable` sheet browser, and Agent/Bot Proposal approval sheet over `WebRemoteBackend`.
@@ -97,7 +97,7 @@ Viewing and lightweight editing share one unified surface without an explicit "E
 crates/vibex-office-ui/
 ├── Cargo.toml
 └── src/
-    ├── lib.rs             # #[component] pub fn OfficeWorkbenchRoot() -> impl IntoElement
+    ├── lib.rs             # OfficeWorkbenchRoot (#[component]) & render_office_workbench_with_bridge(&OfficeBridge)
     ├── bridge.rs          # OfficeBridge, PtrEqArc-wrapped OfficeUiSnapshot, OfficeUiCommand
     ├── theme.rs           # Paper elevation, grid hairlines, selection & revision semantic tokens
     ├── toolbar.rs         # Single-row 38px adaptive header toolbar & overflow DropdownMenu

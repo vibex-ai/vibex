@@ -18,7 +18,7 @@ tokens. There is no browser or DOM UI product.
 
 ## Crates (`crates/`)
 
-All 46 workspace crates grouped by architectural domain:
+All 50 workspace crates grouped by architectural domain:
 
 ### Core, Model & Runtime
 | Crate | Responsibility |
@@ -52,7 +52,8 @@ All 46 workspace crates grouped by architectural domain:
 | `crates/forge` | Forge/Repo Hub integration services (GitHub/GitLab/Gitea/Forgejo issues, PRs, reviews, and CI checks) |
 | `crates/workspace-snapshot` | Workspace Snapshot packer/unpacker: git bundle via a private staging repo, byte-for-byte overlay, path safety, secret-scan hook, staged restore |
 | `crates/terminal` | PTY ownership, `TerminalManager`, and bounded terminal session lifecycle |
-| `crates/content` | Native PDF, Office document, and terminal content rendering/inspection adapters |
+| `crates/content` | Native PDF and terminal content rendering/inspection adapters and content surface lifecycle |
+| `crates/office` | Native OOXML (`.docx`/`.xlsx`/`.pptx`, templates, macro-sanitized read-only), `.emf`/`.wmf` vector metafile, and `.ods` document engine (`vibex-office`), `vibex-office-worker` process isolation, proposals/semantic Git diff, and built-in 12-tool loopback `Office` MCP server |
 | `crates/diagnostics` | Redacted diagnostic bundle export and support evidence collection |
 | `crates/backup` | Database snapshot backup and restore utilities |
 | `crates/app-update` | Signed release manifest verification, channel checks, and desktop self-update |
@@ -67,17 +68,19 @@ All 46 workspace crates grouped by architectural domain:
 | `crates/vibex-mobile-pairing` | Platform-neutral mobile pairing core: entry classification, credential claims, schema, and on-device store |
 | `crates/operator` | Headless Vibex Operator Access runtime: MCP, HTTP API, policy engine, rate limits, audit log, and webhooks |
 
-### Browser, Computer & Phone Control
+### Browser, Computer, Phone & Speech
 | Crate | Responsibility |
 | --- | --- |
 | `crates/browser` | Embedded browser tool panel service over system Chrome/Chromium/Edge via CDP (tabs, refs, screencast frames, policy, audit) |
 | `crates/computer` | Desktop computer-use authority: helper process, accessibility observations, risk policy, approvals, and emergency stop |
 | `crates/phone` | Android virtual-screen phone control domain, access policy, `PhoneDriver` trait, and MCP tool surface |
+| `crates/speech` | Cross-platform 16 kHz microphone capture (`cpal`), curated GGUF ASR & Silero VAD catalog, process-isolated `--speech-worker` inference, and `SpeechService` dictation runtime |
 
-### Bot & IM Channels
+### Bot, Realtime & IM Channels
 | Crate | Responsibility |
 | --- | --- |
 | `crates/bot` | Vibex Bot domain services: templates, isolated home, Markdown memory, tidy-up journal, collaboration/rooms, and `.vibex-bot.tar.gz` bundles |
+| `crates/realtime` | Vendor-agnostic Live Cortex runtime (`LiveCortexBackend`: multimodal Realtime WebSockets + Model Gateway composed pipeline), `EchoGate`, `FloorController`, `DeicticPointerTracker`, and `ConfirmGate` |
 | `crates/im-channel` | IM chat channel host (Telegram transport, channel config, pairing, session bindings, approvals) over `ImAgentPort` |
 
 ### UI & Surfaces
@@ -87,6 +90,7 @@ All 46 workspace crates grouped by architectural domain:
 | `crates/vibex-terminal-ui` | Shared terminal emulator grid presentation and `child_environment` declarations |
 | `crates/vibex-mobile-ui` | Native Shell (`nsh`) mobile screens, panels, compact composition, and `assets/icons/`; no GPUI, transport, or runtime dependencies |
 | `crates/vibex-nsh-ui` | Shared Native Shell (`nsh`) design system: borderless tonal theme tokens, 10-language locale helper, generic `NshBridge<S, C>`, motion presets, formatters, Lucide/brand icons, and reusable controls; zero GPUI or desktop-only dependencies |
+| `crates/vibex-office-ui` | Cross-platform Native Shell (`nsh`) Office workbench (`#![forbid(unsafe_code)]`), mode-free inline editor, Agent/Bot proposal review drawer, and semantic OOXML Git diff shared across `apps/desktop` (`nsh_platform_gpui::AppView`) and `apps/mobile` (`compact_mode: true`) via `OfficeBridge`; zero GPUI or runtime dependencies |
 | `crates/vibex-bot-ui` | Native Shell (`nsh`) Bot Space UI embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` and `BotSpaceBridge` |
 | `crates/vibex-forge-ui` | Native Shell (`nsh`) Repo Hub UI embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` and `ForgeHubBridge` |
 | `crates/vibex-usage-ui` | Native Shell (`nsh`) Usage Statistics dashboard & GPU canvas charts embedded inside `apps/desktop` via `nsh_platform_gpui::AppView` and `UsageBridge` |
@@ -135,6 +139,7 @@ Everything listed below is in-repo and backed by code, tests, or recorded contra
 | Terminal client (TUI) | [TUI User Guide](../tui/README.md), [TUI Architecture](../tui/architecture.md), [TUI Session State](../specs/surfaces/tui-session-state.md), `crates/vibex-tui/src`, `apps/tui/src` |
 | Desktop GPUI workbench | [Desktop Components](../specs/surfaces/desktop-components.md), [Desktop State](../specs/surfaces/desktop-state.md), `apps/desktop/src`, `crates/vibex-ui/src` |
 | Native mobile client (`nsh`) | [Mobile Native Spec](../specs/surfaces/mobile-native.md), [iOS Unsigned Install](../operations/ios-unsigned-install.md), `apps/mobile`, `crates/vibex-mobile-ui` |
+| Office documents, proposals & built-in Office MCP | [Office Runtime Spec](../specs/runtime/office.md), [Office Workbench Surface](../specs/surfaces/office.md), `crates/office/src`, `crates/vibex-office-ui/src` |
 | Embedded browser, computer use & Vibex Use | [Embedded Browser](../specs/runtime/embedded-browser.md), [Computer Use](../specs/runtime/computer-use.md), [Vibex Use](../specs/runtime/vibex-use.md), `crates/browser/src`, `crates/computer/src`, `crates/phone/src` |
 | Operator Access & IM Channels | [Operator Access](../operator.md), [IM Channels](../im-channels.md), `crates/operator/src`, `crates/im-channel/src` |
 | Persistence, backup & recovery | [Database Spec](../specs/runtime/database.md), [Recovery Matrix](../operations/recovery-matrix.md), `crates/db/src`, `crates/backup/src`, `crates/diagnostics/src` |

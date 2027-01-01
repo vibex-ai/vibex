@@ -1,8 +1,10 @@
 # Native Content Preview Runtime
 
 Bounded PDF rendering, supervised per-request PDFium process isolation, and
-bounded Office ZIP/XML parsing contracts for `crates/content` and desktop
-native preview surfaces.
+content surface lifecycle contracts for `crates/content` and desktop native
+preview surfaces.
+
+> **Note**: Office Open XML (`.docx`/`.xlsx`/`.pptx`, templates, macro-sanitized read-only), `.emf`/`.wmf` metafile, and `.ods` handling migrated out of `crates/content` into `crates/office` (`vibex-office`) and `crates/vibex-office-ui`; see [Office Document Engine & Built-In MCP](office.md) and [Office Workbench Surface](../surfaces/office.md). The bounded Office ZIP/XML parsing scenario below remains as the baseline untrusted archive/XML hygiene contract inherited by `crates/office`.
 
 ## Scenario: Bounded PDF Controller Load And Render Lifecycle
 
