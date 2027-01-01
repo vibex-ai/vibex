@@ -224,22 +224,7 @@ pub fn render_toolbar(
         ));
     }
 
-    view()
-        .w_full()
-        .h(px(TOOLBAR_HEIGHT_PX))
-        .px(px(12.0))
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .bg(base.canvas_bg)
-        .border_b_1()
-        .border_color(base.divider_border)
-        .child(left)
-        .child(center)
-        .child(right)
-        .into_element()
+    vibex_nsh_ui::spatial_top_bar(left, center, right, theme.spatial)
 }
 
 fn render_nav_jump_capsule(

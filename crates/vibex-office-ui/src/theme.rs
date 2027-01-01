@@ -1,23 +1,28 @@
 //! Semantic theme tokens for `vibex-office-ui`, derived strictly from
-//! [`vibex_nsh_ui::NshTheme`] with concentric floating-island and sub-well
-//! surfaces across all 36 built-in light and dark themes.
+//! [`vibex_nsh_ui::SpatialWorkbenchTheme`] with concentric floating-island and
+//! sub-well surfaces across all 36 built-in light and dark themes.
 
 use nsh_core::prelude::*;
-use vibex_nsh_ui::{NshTheme, mix_hsla, with_alpha};
+use vibex_nsh_ui::{
+    COMPACT_BREAKPOINT, FLOATING_BOTTOM_CLEARANCE, FLOATING_EDGE_INSET, LEFT_ISLAND_W, NshTheme,
+    RIGHT_ISLAND_W, SpatialWorkbenchTheme, WORKBENCH_STATUS_BAR_H, WORKBENCH_SUBHEADER_H,
+    WORKBENCH_TOOLBAR_H, with_alpha,
+};
 
 use crate::bridge::{OfficeMetafileBackdrop, OfficeUiSnapshot};
 
-pub const TOOLBAR_HEIGHT_PX: f32 = 40.0;
-pub const FORMULA_BAR_HEIGHT_PX: f32 = 30.0;
-pub const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
-pub const FLOATING_EDGE_INSET_PX: f32 = 12.0;
-pub const FLOATING_BOTTOM_CLEARANCE_PX: f32 = 68.0;
-pub const NAVIGATOR_WIDTH_PX: f32 = 204.0;
-pub const REVIEW_DRAWER_WIDTH_PX: f32 = 292.0;
-pub const COMPACT_BREAKPOINT_PX: f32 = 860.0;
+pub const TOOLBAR_HEIGHT_PX: f32 = WORKBENCH_TOOLBAR_H;
+pub const FORMULA_BAR_HEIGHT_PX: f32 = WORKBENCH_SUBHEADER_H;
+pub const STATUS_BAR_HEIGHT_PX: f32 = WORKBENCH_STATUS_BAR_H;
+pub const FLOATING_EDGE_INSET_PX: f32 = FLOATING_EDGE_INSET;
+pub const FLOATING_BOTTOM_CLEARANCE_PX: f32 = FLOATING_BOTTOM_CLEARANCE;
+pub const NAVIGATOR_WIDTH_PX: f32 = LEFT_ISLAND_W;
+pub const REVIEW_DRAWER_WIDTH_PX: f32 = RIGHT_ISLAND_W;
+pub const COMPACT_BREAKPOINT_PX: f32 = COMPACT_BREAKPOINT;
 
 #[derive(Clone, Copy)]
 pub struct OfficeTheme {
+    pub spatial: SpatialWorkbenchTheme,
     pub base: NshTheme,
     /// Full-bleed recessed spatial canvas ground behind pages, slides, and floating islands.
     pub stage_well_bg: Hsla,
@@ -51,32 +56,9 @@ pub struct OfficeTheme {
 
 impl OfficeTheme {
     pub fn from_snapshot(snap: &OfficeUiSnapshot) -> Self {
-        let base = match snap.theme_palette {
-            Some(palette) => NshTheme::from_palette(palette),
-            None => NshTheme::for_mode(snap.dark_mode),
-        };
-        let stage_well_bg = if base.dark {
-            mix_hsla(base.canvas_bg, base.fg, 0.03)
-        } else {
-            mix_hsla(base.canvas_bg, base.fg, 0.04)
-        };
-        let island_bg = if base.dark {
-            mix_hsla(base.card_surface, base.fg, 0.025)
-        } else {
-            base.card_surface
-        };
-        let island_rim = if base.dark {
-            with_alpha(base.fg, 0.15)
-        } else {
-            with_alpha(base.fg, 0.12)
-        };
-        let sub_well_bg = if base.dark {
-            mix_hsla(base.canvas_bg, base.fg, 0.055)
-        } else {
-            mix_hsla(base.canvas_bg, base.fg, 0.05)
-        };
-        let ai_pill_bg = with_alpha(base.primary, if base.dark { 0.20 } else { 0.13 });
-        let ai_pill_border = with_alpha(base.primary, if base.dark { 0.42 } else { 0.32 });
+        let spatial =
+            SpatialWorkbenchTheme::from_palette_or_mode(snap.theme_palette, snap.dark_mode);
+        let base = spatial.base;
 
         // Document print pages and slides preserve authored light print fidelity while
         // sitting cleanly on a subtle hairline border in both appearances.
@@ -88,17 +70,18 @@ impl OfficeTheme {
         };
 
         Self {
+            spatial,
             base,
-            stage_well_bg,
-            island_bg,
-            island_rim,
-            sub_well_bg,
-            ai_pill_bg,
-            ai_pill_border,
+            stage_well_bg: spatial.stage_well_bg,
+            island_bg: spatial.island_bg,
+            island_rim: spatial.island_rim,
+            sub_well_bg: spatial.sub_well_bg,
+            ai_pill_bg: spatial.ai_pill_bg,
+            ai_pill_border: spatial.ai_pill_border,
             paper_surface,
             paper_border,
-            selection_border: base.primary,
-            selection_wash: with_alpha(base.primary, if base.dark { 0.18 } else { 0.12 }),
+            selection_border: spatial.selection_border,
+            selection_wash: spatial.selection_wash,
             form_field_border: with_alpha(base.info, 0.72),
             form_field_wash: with_alpha(base.info, if base.dark { 0.16 } else { 0.10 }),
             proposal_border: base.warning,

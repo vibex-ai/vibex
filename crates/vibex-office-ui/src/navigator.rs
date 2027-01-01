@@ -13,16 +13,14 @@ use vibex_core::{
     OfficeDocumentSnapshot, OfficeEditOperation, OfficeFormatSummary, OfficeOutlineNode,
     OfficeOutlineNodeKind,
 };
-use vibex_nsh_ui::{icon_btn, icons, secondary_btn};
+use vibex_nsh_ui::{icons, secondary_btn};
 
 use crate::{
     bridge::{
         OfficeBridge, OfficeInteractionMode, OfficeRenderedPageEntry, OfficeUiCommand,
         OfficeUiSnapshot, clean_human_label,
     },
-    theme::{
-        FLOATING_BOTTOM_CLEARANCE_PX, FLOATING_EDGE_INSET_PX, NAVIGATOR_WIDTH_PX, OfficeTheme,
-    },
+    theme::{NAVIGATOR_WIDTH_PX, OfficeTheme},
 };
 
 pub fn render_navigator(
@@ -247,50 +245,14 @@ pub fn render_navigator(
     }
 
     let b_close = bridge;
-    view()
-        .absolute()
-        .top(px(FLOATING_EDGE_INSET_PX))
-        .left(px(FLOATING_EDGE_INSET_PX))
-        .bottom(px(FLOATING_BOTTOM_CLEARANCE_PX - 4.0))
-        .w(px(NAVIGATOR_WIDTH_PX))
-        .rounded(px(14.0))
-        .bg(theme.island_bg)
-        .border_1()
-        .border_color(theme.island_rim)
-        .shadow_lg()
-        .overflow_hidden()
-        .flex_col()
-        .child(
-            view()
-                .w_full()
-                .h(px(34.0))
-                .pl(px(12.0))
-                .pr(px(6.0))
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(base.divider_border)
-                .child(
-                    text(section_title)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(base.fg_secondary)
-                        .truncate(),
-                )
-                .child(icon_btn(
-                    icons::x_mark(),
-                    22.0,
-                    12.0,
-                    base.fg_muted,
-                    false,
-                    base,
-                    move || b_close.send(OfficeUiCommand::ToggleNavigator),
-                )),
-        )
-        .child(scroll().flex_1().w_full().child(items_col))
-        .into_element()
+    vibex_nsh_ui::floating_island_frame(
+        true,
+        NAVIGATOR_WIDTH_PX,
+        section_title,
+        items_col,
+        theme.spatial,
+        move || b_close.send(OfficeUiCommand::ToggleNavigator),
+    )
 }
 
 fn render_docx_outline_node(

@@ -12,14 +12,14 @@ use vibex_core::{
     OfficeDocumentSnapshot, OfficeDocxFlowBlock, OfficeEditOperation, OfficeEngineFamily,
     OfficeFormatSummary,
 };
-use vibex_nsh_ui::{icons, tonal_tooltip};
+use vibex_nsh_ui::icons;
 
 use crate::{
     bridge::{
         OfficeBridge, OfficeDocxViewLayout, OfficeInteractionMode, OfficeMetafileBackdrop,
         OfficePptxViewLayout, OfficeReviewFilter, OfficeUiCommand, OfficeUiSnapshot,
     },
-    theme::{FLOATING_EDGE_INSET_PX, OfficeTheme},
+    theme::OfficeTheme,
 };
 
 /// Floating tool-pod sub-popover mounted above the bottom-center capsule.
@@ -79,36 +79,7 @@ pub fn render_bottom_floating_dock(
     let right_capsule =
         render_right_scale_capsule(snap, doc, theme, font_anchor, font_popover_open, bridge);
 
-    view()
-        .absolute()
-        .left(px(FLOATING_EDGE_INSET_PX + 2.0))
-        .right(px(FLOATING_EDGE_INSET_PX + 2.0))
-        .bottom(px(FLOATING_EDGE_INSET_PX))
-        .pointer_events(PointerEvents::BoxNone)
-        .flex_row()
-        .items_end()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .pointer_events(PointerEvents::BoxNone)
-                .flex_row()
-                .justify_start()
-                .child(left_slot),
-        )
-        .child(center_pod)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .pointer_events(PointerEvents::BoxNone)
-                .flex_row()
-                .justify_end()
-                .child(right_capsule),
-        )
-        .into_element()
+    vibex_nsh_ui::bottom_floating_dock_frame(left_slot, center_pod, right_capsule)
 }
 
 fn render_left_sheet_capsule(
@@ -1327,63 +1298,20 @@ fn render_right_scale_capsule(
     let b_reset = Arc::clone(&bridge);
     let b_in = bridge;
 
-    let zoom_well = sub_well(theme)
-        .child(pod_icon_btn_with_tip(
-            icons::minus(),
-            locale.tr(
-                "Zoom out (Ctrl/Cmd + Wheel)",
-                "缩小 (Ctrl/Cmd + 滚轮)",
-                "縮小 (Ctrl/Cmd + 滾輪)",
-            ),
-            false,
-            cur_zoom <= 50,
-            theme,
-            move || {
-                b_out.send(OfficeUiCommand::SetZoomPercent(
-                    cur_zoom.saturating_sub(15).max(50),
-                ))
-            },
-        ))
-        .child(
-            view()
-                .tooltip(tonal_tooltip(
-                    locale.tr(
-                        "Reset zoom to 100% (Cmd/Ctrl+0)",
-                        "重置为 100% (Cmd/Ctrl+0)",
-                        "重設為 100% (Cmd/Ctrl+0)",
-                    ),
-                    base,
-                ))
-                .child(
-                    button()
-                        .on_press(move || b_reset.send(OfficeUiCommand::FitZoomWidth))
-                        .h(px(24.0))
-                        .px(px(6.0))
-                        .rounded(px(6.0))
-                        .hover(move |s| s.bg(base.surface_hover))
-                        .flex_row()
-                        .items_center()
-                        .child(
-                            text(format!("{cur_zoom}%"))
-                                .text_size(px(11.0))
-                                .tabular_nums()
-                                .font_family(SharedString::from("monospace"))
-                                .text_color(base.fg_secondary),
-                        ),
-                ),
-        )
-        .child(pod_icon_btn_with_tip(
-            icons::plus(),
-            locale.tr(
-                "Zoom in (Ctrl/Cmd + Wheel)",
-                "放大 (Ctrl/Cmd + 滚轮)",
-                "放大 (Ctrl/Cmd + 滾輪)",
-            ),
-            false,
-            cur_zoom >= 300,
-            theme,
-            move || b_in.send(OfficeUiCommand::SetZoomPercent((cur_zoom + 15).min(300))),
-        ));
+    let zoom_well = vibex_nsh_ui::zoom_stepper_well(
+        cur_zoom,
+        50,
+        300,
+        locale,
+        theme.spatial,
+        move || {
+            b_out.send(OfficeUiCommand::SetZoomPercent(
+                cur_zoom.saturating_sub(15).max(50),
+            ))
+        },
+        move || b_reset.send(OfficeUiCommand::FitZoomWidth),
+        move || b_in.send(OfficeUiCommand::SetZoomPercent((cur_zoom + 15).min(300))),
+    );
 
     capsule.child(zoom_well).into_element()
 }
@@ -1753,28 +1681,11 @@ fn toggle_dock_popover(
 }
 
 fn floating_pod_shell(theme: OfficeTheme) -> nsh_core::element::View {
-    view()
-        .h(px(36.0))
-        .p(px(4.0))
-        .rounded(px(13.0))
-        .bg(theme.island_bg)
-        .border_1()
-        .border_color(theme.island_rim)
-        .shadow_lg()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
+    vibex_nsh_ui::floating_pod_shell(theme.spatial)
 }
 
 fn sub_well(theme: OfficeTheme) -> nsh_core::element::View {
-    view()
-        .h(px(28.0))
-        .p(px(2.0))
-        .rounded(px(9.0))
-        .bg(theme.sub_well_bg)
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
+    vibex_nsh_ui::sub_well(theme.spatial)
 }
 
 fn pod_icon_btn_with_tip(
@@ -1785,10 +1696,7 @@ fn pod_icon_btn_with_tip(
     theme: OfficeTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    view()
-        .tooltip(tonal_tooltip(tip, theme.base))
-        .child(pod_icon_btn(icon, active, disabled, theme, on_press))
-        .into_element()
+    vibex_nsh_ui::pod_icon_btn_with_tip(icon, tip, active, disabled, theme.spatial, on_press)
 }
 
 fn pod_icon_btn(
@@ -1798,37 +1706,7 @@ fn pod_icon_btn(
     theme: OfficeTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let base = theme.base;
-    let bg = if active {
-        theme.island_bg
-    } else {
-        rgba(0x00000000).into()
-    };
-    let fg = if disabled {
-        vibex_nsh_ui::with_alpha(base.fg_muted, 0.42)
-    } else if active {
-        base.primary
-    } else {
-        base.fg_secondary
-    };
-    button()
-        .disabled(disabled)
-        .on_press(on_press)
-        .size(px(24.0))
-        .rounded(px(7.0))
-        .bg(bg)
-        .hover(move |s| {
-            if disabled || active {
-                s
-            } else {
-                s.bg(base.surface_hover)
-            }
-        })
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .child(svg(icon).size(px(13.0)).flex_shrink_0().text_color(fg))
-        .into_element()
+    vibex_nsh_ui::pod_icon_btn(icon, active, disabled, theme.spatial, on_press)
 }
 
 fn pod_text_btn(
@@ -1839,57 +1717,7 @@ fn pod_text_btn(
     theme: OfficeTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let base = theme.base;
-    let bg = if active {
-        theme.island_bg
-    } else {
-        rgba(0x00000000).into()
-    };
-    let fg = if disabled {
-        vibex_nsh_ui::with_alpha(base.fg_muted, 0.42)
-    } else if active {
-        base.fg
-    } else {
-        base.fg_secondary
-    };
-    let mut btn = button()
-        .disabled(disabled)
-        .on_press(on_press)
-        .h(px(24.0))
-        .px(px(8.0))
-        .rounded(px(7.0))
-        .bg(bg)
-        .hover(move |s| {
-            if disabled || active {
-                s
-            } else {
-                s.bg(base.surface_hover)
-            }
-        })
-        .flex_row()
-        .items_center()
-        .gap(px(4.5));
-
-    if let Some(ic) = icon {
-        btn = btn.child(
-            svg(ic)
-                .size(px(12.0))
-                .flex_shrink_0()
-                .text_color(if active { base.primary } else { fg }),
-        );
-    }
-
-    btn.child(
-        text(label.into())
-            .text_size(px(11.5))
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(fg),
-    )
-    .into_element()
+    vibex_nsh_ui::pod_text_btn(label, icon, active, disabled, theme.spatial, on_press)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1903,47 +1731,16 @@ fn pod_monogram_btn(
     theme: OfficeTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let base = theme.base;
-    let bg = if active {
-        theme.selection_wash
-    } else {
-        rgba(0x00000000).into()
-    };
-    let fg = if disabled {
-        vibex_nsh_ui::with_alpha(base.fg_muted, 0.42)
-    } else if active {
-        base.primary
-    } else {
-        base.fg_secondary
-    };
-    let mut label = text(glyph).text_size(px(12.0)).text_color(fg);
-    if bold_glyph || active {
-        label = label.font_weight(FontWeight::BOLD);
-    }
-    if italic_glyph {
-        label = label.italic();
-    }
-    if underline_glyph {
-        label = label.underline();
-    }
-    button()
-        .disabled(disabled)
-        .on_press(on_press)
-        .size(px(24.0))
-        .rounded(px(7.0))
-        .bg(bg)
-        .hover(move |s| {
-            if disabled || active {
-                s
-            } else {
-                s.bg(base.surface_hover)
-            }
-        })
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .child(label)
-        .into_element()
+    vibex_nsh_ui::pod_monogram_btn(
+        glyph,
+        bold_glyph,
+        italic_glyph,
+        underline_glyph,
+        active,
+        disabled,
+        theme.spatial,
+        on_press,
+    )
 }
 
 fn render_ai_pod_trigger(
@@ -1953,92 +1750,20 @@ fn render_ai_pod_trigger(
     dock_popover: Signal<OfficeDockPopover>,
     theme: OfficeTheme,
 ) -> AnyElement {
-    let base = theme.base;
     let is_open = ai_popover_open.get();
-    button()
-        .on_press(move || {
-            dock_popover.set(OfficeDockPopover::None);
-            note_popover_open.set(false);
-            ai_popover_open.set(!ai_popover_open.get_untracked());
-        })
-        .h(px(28.0))
-        .px(px(10.0))
-        .rounded(px(9.0))
-        .bg(if is_open {
-            base.primary
-        } else {
-            theme.ai_pill_bg
-        })
-        .border_1()
-        .border_color(if is_open {
-            base.primary
-        } else {
-            theme.ai_pill_border
-        })
-        .hover(move |s| {
-            if is_open {
-                s
-            } else {
-                s.bg(theme.selection_wash)
-            }
-        })
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .child(
-            svg(icons::sparkles())
-                .size(px(12.0))
-                .flex_shrink_0()
-                .text_color(if is_open {
-                    base.primary_fg
-                } else {
-                    base.primary
-                }),
-        )
-        .child(
-            text(label.to_owned())
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if is_open {
-                    base.primary_fg
-                } else {
-                    base.primary
-                }),
-        )
-        .into_element()
+    vibex_nsh_ui::ai_pod_button(label, is_open, theme.spatial, move || {
+        dock_popover.set(OfficeDockPopover::None);
+        note_popover_open.set(false);
+        ai_popover_open.set(!ai_popover_open.get_untracked());
+    })
 }
 
 fn popover_card_shell(width: f32, theme: OfficeTheme) -> nsh_core::element::View {
-    view()
-        .w(px(width))
-        .p(px(6.0))
-        .rounded(px(12.0))
-        .bg(theme.island_bg)
-        .border_1()
-        .border_color(theme.island_rim)
-        .shadow_lg()
-        .flex_col()
-        .gap(px(2.0))
+    vibex_nsh_ui::popover_card_shell(width, theme.spatial)
 }
 
 fn popover_item_btn(label: &str, theme: OfficeTheme, on_press: impl Fn() + 'static) -> AnyElement {
-    let base = theme.base;
-    button()
-        .on_press(on_press)
-        .w_full()
-        .h(px(28.0))
-        .px(px(9.0))
-        .rounded(px(7.0))
-        .hover(move |s| s.bg(base.surface_hover))
-        .flex_row()
-        .items_center()
-        .child(
-            text(label.to_owned())
-                .text_size(px(12.0))
-                .text_color(base.fg)
-                .truncate(),
-        )
-        .into_element()
+    vibex_nsh_ui::popover_item_btn(label, theme.spatial, on_press)
 }
 
 struct ActiveDocxParaMeta {

@@ -1,7 +1,6 @@
 //! Zero-copy typed bidirectional bridge between any host (GPUI desktop,
 //! native mobile, or headless tests) and `OfficeWorkbenchRoot`.
 
-use std::ops::Deref;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -18,49 +17,11 @@ use vibex_core::{
 };
 use vibex_nsh_ui::{NshLocale, NshThemePalette, NshUiAppearance};
 
+pub use vibex_nsh_ui::PtrEqArc;
+
 /// Reserved optional desktop-only `NativeComponent` slot identifier for a
 /// future direct-GPU 60fps canvas mode (Phase 4+ escape hatch).
 pub const OFFICE_FAST_CANVAS_COMPONENT: &str = "vibex-office-fast-canvas";
-
-/// Pointer-equality `Arc<T>` wrapper so `OfficeBridge::push_snapshot_if_changed`
-/// compares multi-megabyte rendered page PNGs, sheet viewports, and outline
-/// pages in O(1) without deep byte scanning.
-#[derive(Debug)]
-pub struct PtrEqArc<T: ?Sized>(pub Arc<T>);
-
-impl<T: ?Sized> PtrEqArc<T> {
-    pub fn from_arc(inner: Arc<T>) -> Self {
-        Self(inner)
-    }
-}
-
-impl<T> PtrEqArc<T> {
-    pub fn new(value: T) -> Self {
-        Self(Arc::new(value))
-    }
-}
-
-impl<T: ?Sized> Clone for PtrEqArc<T> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-impl<T: ?Sized> PartialEq for PtrEqArc<T> {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl<T: ?Sized> Eq for PtrEqArc<T> {}
-
-impl<T: ?Sized> Deref for PtrEqArc<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
 
 /// Top-level surface host mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

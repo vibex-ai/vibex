@@ -3646,7 +3646,7 @@ mod tests {
         let huge = dir.path().join("huge.xlsx");
         let huge_file = fs::File::create(&huge).expect("create huge");
         huge_file
-            .set_len(vibex_core::OFFICE_MAX_OOXML_SOURCE_BYTES + 4096)
+            .set_len((vibex_core::OFFICE_MAX_OOXML_SOURCE_BYTES + 4096) as u64)
             .expect("set_len huge");
         let huge_err = svc
             .open_session(OpenOfficeSessionRequest {
@@ -3655,7 +3655,7 @@ mod tests {
                 instantiate_from_template: false,
             })
             .expect_err("oversized file should be rejected");
-        assert_eq!(huge_err.code, vibex_core::office_codes::SOURCE_TOO_LARGE);
+        assert_eq!(huge_err.code, vibex_core::office_codes::SOURCE_SIZE_INVALID);
 
         // Directory disguised as .docx is rejected.
         let dir_doc = dir.path().join("folder.docx");

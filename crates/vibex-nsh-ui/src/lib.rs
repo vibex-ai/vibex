@@ -16,6 +16,7 @@ pub mod icons;
 pub mod locale;
 pub mod motion;
 pub mod theme;
+pub mod workbench;
 
 pub use bridge::{NshBridge, use_bridge_snapshot};
 pub use controls::{
@@ -53,6 +54,13 @@ pub use motion::{
 pub use theme::{
     NshTheme, NshThemePalette, NshUiAppearance, ThemeRgba, apply_ui_font, contrast_fg, mix_hsla,
     to_hsla, with_alpha,
+};
+pub use workbench::{
+    COMPACT_BREAKPOINT, FLOATING_BOTTOM_CLEARANCE, FLOATING_EDGE_INSET, LEFT_ISLAND_W, PtrEqArc,
+    RIGHT_ISLAND_W, SpatialWorkbenchTheme, WORKBENCH_STATUS_BAR_H, WORKBENCH_SUBHEADER_H,
+    WORKBENCH_TOOLBAR_H, ai_pod_button, bottom_floating_dock_frame, floating_island_frame,
+    floating_pod_shell, pod_icon_btn, pod_icon_btn_with_tip, pod_monogram_btn, pod_text_btn,
+    popover_card_shell, popover_item_btn, spatial_top_bar, sub_well, zoom_stepper_well,
 };
 
 #[cfg(test)]
