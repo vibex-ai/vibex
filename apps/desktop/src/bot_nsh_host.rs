@@ -8429,18 +8429,32 @@ impl VibexWorkbench {
     }
 
     fn preview_nsh_workspace_file(&mut self, bot_id: BotId, path: String, cx: &mut Context<Self>) {
-        if vibex_desktop_model::content_preview_kind_for_path(&path)
-            == vibex_desktop_model::ContentPreviewKind::Office
-        {
-            let target_path = self
-                .bot_shell
-                .selected_memory
-                .as_ref()
-                .filter(|m| m.bot_id == bot_id)
-                .and_then(|m| confine_path_to_home(&m.home_dir, &path))
+        let confined_target = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .filter(|m| m.bot_id == bot_id)
+            .and_then(|m| confine_path_to_home(&m.home_dir, &path));
+        let kind = vibex_desktop_model::content_preview_kind_for_path(&path);
+        let is_large_text = confined_target
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .is_some_and(|m| m.len() > vibex_core::LARGE_TEXT_STREAM_THRESHOLD_BYTES);
+        let open_in_stage = matches!(
+            kind,
+            vibex_desktop_model::ContentPreviewKind::Office
+                | vibex_desktop_model::ContentPreviewKind::Pdf
+                | vibex_desktop_model::ContentPreviewKind::DataTable
+                | vibex_desktop_model::ContentPreviewKind::Archive
+                | vibex_desktop_model::ContentPreviewKind::MediaExternalOnly
+                | vibex_desktop_model::ContentPreviewKind::UnsupportedBinary
+        ) || (kind == vibex_desktop_model::ContentPreviewKind::TextEditor
+            && is_large_text);
+        if open_in_stage {
+            let target_path = confined_target
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or(path);
-            self.open_bot_office_in_stage(bot_id, target_path, cx);
+            self.open_bot_document_in_stage(bot_id, target_path, cx);
             return;
         }
         let Some(home_dir) = self

@@ -12615,14 +12615,14 @@ pub fn render_direct_chat_stage(
                 BotStageModality::Computer => icons::monitor(),
                 BotStageModality::Phone => icons::smartphone(),
                 BotStageModality::Canvas => icons::layers(),
-                BotStageModality::Office => icons::file_text(),
+                BotStageModality::Document => icons::file_text(),
             };
             let modality_short = |modality: BotStageModality| match modality {
                 BotStageModality::Browser => locale.tr("Browser", "浏览器", "瀏覽器"),
                 BotStageModality::Computer => locale.tr("Computer", "电脑", "電腦"),
                 BotStageModality::Phone => locale.tr("Phone", "手机", "手機"),
                 BotStageModality::Canvas => locale.tr("Canvas", "画布", "畫布"),
-                BotStageModality::Office => locale.tr("Office", "办公文档", "辦公文件"),
+                BotStageModality::Document => locale.tr("Document", "文档", "文件"),
             };
 
             let mut container = view()
@@ -12764,7 +12764,9 @@ pub fn render_direct_chat_stage(
                     BotStageModality::Phone => locale.tr("Handle on phone", "处理手机", "處理手機"),
                     BotStageModality::Computer => locale.tr("View desktop", "查看桌面", "查看桌面"),
                     BotStageModality::Canvas => locale.tr("Open canvas", "打开画布", "開啟畫布"),
-                    BotStageModality::Office => locale.tr("Review changes", "审阅修改", "審閱修改"),
+                    BotStageModality::Document => {
+                        locale.tr("Review changes", "审阅修改", "審閱修改")
+                    }
                 }
             } else {
                 match mod_stage {
@@ -12773,7 +12775,9 @@ pub fn render_direct_chat_stage(
                         locale.tr("Live view", "实时画面", "即時畫面")
                     }
                     BotStageModality::Canvas => locale.tr("Open canvas", "打开画布", "開啟畫布"),
-                    BotStageModality::Office => locale.tr("Open document", "打开文档", "開啟文件"),
+                    BotStageModality::Document => {
+                        locale.tr("Open document", "打开文档", "開啟文件")
+                    }
                 }
             };
             actions = actions.child(pill_button(
@@ -12913,7 +12917,7 @@ pub fn render_direct_chat_stage(
                         },
                     ));
                 }
-                BotStageModality::Canvas | BotStageModality::Office => {}
+                BotStageModality::Canvas | BotStageModality::Document => {}
             }
 
             let main_row = view()

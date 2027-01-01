@@ -174,6 +174,46 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Rich file surface docked inside `Bot Live Stage` (`BotStageModality::Document`).
+#[derive(Clone)]
+pub(in super::super) enum BotDockedDocument {
+    Office(Entity<crate::office_surface::OfficeSurface>),
+    PdfPending(std::path::PathBuf),
+    Pdf(Entity<crate::pdf_surface::PdfSurface>),
+    Data(Entity<crate::data_surface::DataSurface>),
+    Archive(Entity<crate::archive_surface::ArchiveSurface>),
+    Media(Entity<crate::media_surface::MediaSurface>),
+    Hex(Entity<crate::hex_surface::HexSurface>),
+    LogStream(Entity<crate::log_stream_surface::LogStreamSurface>),
+}
+
+impl BotDockedDocument {
+    pub(super) fn release_resources(&self, cx: &mut App) {
+        match self {
+            Self::Office(s) => s.update(cx, |s, cx| s.release_resources(cx)),
+            Self::PdfPending(_) | Self::Pdf(_) => {}
+            Self::Data(s) => s.update(cx, |s, cx| s.release_resources(cx)),
+            Self::Archive(s) => s.update(cx, |s, cx| s.release_resources(cx)),
+            Self::Media(s) => s.update(cx, |s, cx| s.release_resources(cx)),
+            Self::Hex(s) => s.update(cx, |s, cx| s.release_resources(cx)),
+            Self::LogStream(s) => s.update(cx, |s, cx| s.release_resources(cx)),
+        }
+    }
+
+    pub(super) fn render_element(&self) -> AnyElement {
+        match self {
+            Self::Office(s) => s.clone().into_any_element(),
+            Self::Pdf(s) => s.clone().into_any_element(),
+            Self::PdfPending(_) => div().flex_1().into_any_element(),
+            Self::Data(s) => s.clone().into_any_element(),
+            Self::Archive(s) => s.clone().into_any_element(),
+            Self::Media(s) => s.clone().into_any_element(),
+            Self::Hex(s) => s.clone().into_any_element(),
+            Self::LogStream(s) => s.clone().into_any_element(),
+        }
+    }
+}
+
 /// Unified state manager for the desktop `Bot Live Stage` companion pane.
 pub(in super::super) struct BotStageManager {
     pub open: bool,
@@ -214,10 +254,11 @@ pub(in super::super) struct BotStageManager {
     pub remote_phone_devices: Vec<vibex_core::PhoneDeviceInfo>,
     pub remote_phone_leases: Vec<vibex_core::PhoneActiveLeaseSnapshot>,
 
-    // Office document & proposal review surface docked per Bot inside Bot Live Stage.
-    pub docked_office: Option<(BotId, String, Entity<crate::office_surface::OfficeSurface>)>,
-    pub docked_office_sub: Option<Subscription>,
-    pub office_target_by_bot: HashMap<BotId, (String, usize)>,
+    // Generalized rich document & file surface docked per Bot inside Bot Live Stage
+    // (Office, PDF, DataTable, Archive, Media, Hex Binary, Large Log Stream).
+    pub docked_document: Option<(BotId, String, BotDockedDocument)>,
+    pub docked_document_sub: Option<Subscription>,
+    pub document_target_by_bot: HashMap<BotId, (String, usize)>,
 
     // Live runtime event bridge handles (idempotent per attached authority).
     pub attached_runtime_ptr: Option<usize>,
@@ -260,9 +301,9 @@ impl Default for BotStageManager {
             floating_phone_open_task: None,
             remote_phone_devices: Vec::new(),
             remote_phone_leases: Vec::new(),
-            docked_office: None,
-            docked_office_sub: None,
-            office_target_by_bot: HashMap::new(),
+            docked_document: None,
+            docked_document_sub: None,
+            document_target_by_bot: HashMap::new(),
             attached_runtime_ptr: None,
             attached_authority_generation: None,
             browser_event_task: None,
@@ -309,9 +350,9 @@ impl BotStageManager {
         self.floating_phone_open_task = None;
         self.remote_phone_devices.clear();
         self.remote_phone_leases.clear();
-        self.docked_office = None;
-        self.docked_office_sub = None;
-        self.office_target_by_bot.clear();
+        self.docked_document = None;
+        self.docked_document_sub = None;
+        self.document_target_by_bot.clear();
         self.attached_runtime_ptr = None;
         self.attached_authority_generation = None;
         self.browser_event_task = None;
@@ -329,7 +370,7 @@ impl BotStageManager {
             BotStageModality::Browser
             | BotStageModality::Computer
             | BotStageModality::Canvas
-            | BotStageModality::Office => self.landscape_width_px.clamp(
+            | BotStageModality::Document => self.landscape_width_px.clamp(
                 BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX,
                 BOT_STAGE_LANDSCAPE_MAX_WIDTH_PX,
             ),
@@ -347,7 +388,7 @@ impl BotStageManager {
             BotStageModality::Browser
             | BotStageModality::Computer
             | BotStageModality::Canvas
-            | BotStageModality::Office => {
+            | BotStageModality::Document => {
                 self.landscape_width_px = width_px.clamp(
                     BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX,
                     BOT_STAGE_LANDSCAPE_MAX_WIDTH_PX,
@@ -364,7 +405,7 @@ impl BotStageManager {
             BotStageModality::Browser
             | BotStageModality::Computer
             | BotStageModality::Canvas
-            | BotStageModality::Office => {
+            | BotStageModality::Document => {
                 self.landscape_width_px = BOT_STAGE_LANDSCAPE_DEFAULT_WIDTH_PX;
             }
         }
@@ -545,7 +586,7 @@ pub(super) fn bot_stage_min_width_px(modality: BotStageModality) -> f32 {
         BotStageModality::Browser
         | BotStageModality::Computer
         | BotStageModality::Canvas
-        | BotStageModality::Office => BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX,
+        | BotStageModality::Document => BOT_STAGE_LANDSCAPE_MIN_WIDTH_PX,
     }
 }
 
@@ -555,7 +596,7 @@ pub(super) fn bot_stage_max_share(modality: BotStageModality) -> f32 {
         BotStageModality::Browser
         | BotStageModality::Computer
         | BotStageModality::Canvas
-        | BotStageModality::Office => BOT_STAGE_LANDSCAPE_MAX_SHARE,
+        | BotStageModality::Document => BOT_STAGE_LANDSCAPE_MAX_SHARE,
     }
 }
 
@@ -572,7 +613,7 @@ pub(super) fn bot_stage_width_limits(
         BotStageModality::Browser
         | BotStageModality::Computer
         | BotStageModality::Canvas
-        | BotStageModality::Office => BOT_STAGE_LANDSCAPE_MAX_WIDTH_PX,
+        | BotStageModality::Document => BOT_STAGE_LANDSCAPE_MAX_WIDTH_PX,
     };
     if !container_width_px.is_finite() || container_width_px <= 1.0 {
         return (min_w, hard_max);
@@ -606,7 +647,7 @@ pub(super) fn should_force_narrow_fullscreen(
         && viewport_width_px < BOT_STAGE_NARROW_WINDOW_THRESHOLD_PX
         && matches!(
             modality,
-            BotStageModality::Browser | BotStageModality::Canvas | BotStageModality::Office
+            BotStageModality::Browser | BotStageModality::Canvas | BotStageModality::Document
         )
 }
 
@@ -1177,19 +1218,19 @@ impl VibexWorkbench {
             .count();
         self.bot_shell
             .stage_manager
-            .office_target_by_bot
+            .document_target_by_bot
             .insert(active_bot_id.clone(), (doc_path.to_owned(), pending));
 
         // Per `docs/specs/surfaces/office.md` §2.3: routine background `office_open`/`office_read`
         // stay quiet; auto-open `Bot Live Stage` when pending human-review proposals arrive!
         if pending > 0 {
-            self.open_bot_office_in_stage(active_bot_id, doc_path.to_owned(), cx);
+            self.open_bot_document_in_stage(active_bot_id, doc_path.to_owned(), cx);
         } else {
             cx.notify();
         }
     }
 
-    pub(in super::super) fn open_bot_office_in_stage(
+    pub(in super::super) fn open_bot_document_in_stage(
         &mut self,
         bot_id: BotId,
         target_path: String,
@@ -1198,56 +1239,210 @@ impl VibexWorkbench {
         let already_docked = self
             .bot_shell
             .stage_manager
-            .docked_office
+            .docked_document
             .as_ref()
             .is_some_and(|(bid, p, _)| bid == &bot_id && p == &target_path);
 
         if !already_docked {
-            if let Some((_, _, old_surface)) = self.bot_shell.stage_manager.docked_office.take() {
-                old_surface.update(cx, |s, cx| s.release_resources(cx));
+            if let Some((_, _, old_doc)) = self.bot_shell.stage_manager.docked_document.take() {
+                old_doc.release_resources(cx);
             }
+            self.bot_shell.stage_manager.docked_document_sub = None;
+
             let local_file = {
                 let candidate = std::path::PathBuf::from(&target_path);
                 candidate.is_file().then_some(candidate)
             };
-            let surface = if let Some(facade) = self.backend.clone() {
-                let req_path = target_path.clone();
-                cx.new(|cx| {
-                    crate::office_surface::OfficeSurface::new_with_backend(
-                        facade, None, req_path, local_file, cx,
-                    )
-                })
-            } else {
-                cx.new(|cx| crate::office_surface::OfficeSurface::new(local_file, cx))
+            let preview_kind = vibex_desktop_model::content_preview_kind_for_path(&target_path);
+            let is_large_text = local_file
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .is_some_and(|m| m.len() > vibex_core::LARGE_TEXT_STREAM_THRESHOLD_BYTES);
+
+            let (doc, sub) = match preview_kind {
+                vibex_desktop_model::ContentPreviewKind::Office => {
+                    let surface = if let Some(facade) = self.backend.clone() {
+                        let req_path = target_path.clone();
+                        cx.new(|cx| {
+                            crate::office_surface::OfficeSurface::new_with_backend(
+                                facade, None, req_path, local_file, cx,
+                            )
+                        })
+                    } else {
+                        cx.new(|cx| crate::office_surface::OfficeSurface::new(local_file, cx))
+                    };
+                    let sub = cx.subscribe(&surface, |this, _, event, cx| match event {
+                        crate::office_surface::OfficeSurfaceEvent::QuoteToChat { text } => {
+                            this.append_text_to_active_bot_composer(text, cx);
+                        }
+                        crate::office_surface::OfficeSurfaceEvent::AskAgentToEdit {
+                            prompt,
+                            ..
+                        } => {
+                            this.append_text_to_active_bot_composer(prompt, cx);
+                        }
+                        crate::office_surface::OfficeSurfaceEvent::DirtyChanged { .. }
+                        | crate::office_surface::OfficeSurfaceEvent::Saved { .. } => {}
+                    });
+                    (BotDockedDocument::Office(surface), Some(sub))
+                }
+                vibex_desktop_model::ContentPreviewKind::Pdf => {
+                    let pdf_path =
+                        local_file.unwrap_or_else(|| std::path::PathBuf::from(&target_path));
+                    (BotDockedDocument::PdfPending(pdf_path), None)
+                }
+                vibex_desktop_model::ContentPreviewKind::DataTable => {
+                    let surface = if let Some(path) = local_file {
+                        cx.new(|cx| crate::data_surface::DataSurface::new_local_external(path, cx))
+                    } else if let Some(facade) = self.backend.clone() {
+                        let req_path = target_path.clone();
+                        cx.new(|cx| {
+                            crate::data_surface::DataSurface::new_with_backend(
+                                facade, None, req_path, None, cx,
+                            )
+                        })
+                    } else {
+                        cx.new(|cx| {
+                            crate::data_surface::DataSurface::new_local_external(
+                                std::path::PathBuf::from(&target_path),
+                                cx,
+                            )
+                        })
+                    };
+                    let sub = cx.subscribe(&surface, |this, _, event, cx| match event {
+                        crate::data_surface::DataSurfaceEvent::QuoteToChat { text } => {
+                            this.append_text_to_active_bot_composer(text, cx);
+                        }
+                        crate::data_surface::DataSurfaceEvent::OpenInSystemApp { path } => {
+                            let _ = crate::platform::open_path_with_default_app(
+                                std::path::Path::new(path),
+                            );
+                        }
+                        crate::data_surface::DataSurfaceEvent::SwitchToSource { .. }
+                        | crate::data_surface::DataSurfaceEvent::DirtyChanged { .. }
+                        | crate::data_surface::DataSurfaceEvent::Saved { .. } => {}
+                    });
+                    (BotDockedDocument::Data(surface), Some(sub))
+                }
+                vibex_desktop_model::ContentPreviewKind::Archive => {
+                    let surface = if let Some(path) = local_file {
+                        cx.new(|cx| {
+                            crate::archive_surface::ArchiveSurface::new_local_external(path, cx)
+                        })
+                    } else if let Some(facade) = self.backend.clone() {
+                        let req_path = target_path.clone();
+                        cx.new(|cx| {
+                            crate::archive_surface::ArchiveSurface::new_with_backend(
+                                facade, None, req_path, None, cx,
+                            )
+                        })
+                    } else {
+                        cx.new(|cx| {
+                            crate::archive_surface::ArchiveSurface::new_local_external(
+                                std::path::PathBuf::from(&target_path),
+                                cx,
+                            )
+                        })
+                    };
+                    let sub = cx.subscribe(&surface, |this, _, event, cx| match event {
+                        crate::archive_surface::ArchiveSurfaceEvent::QuoteToChat { text } => {
+                            this.append_text_to_active_bot_composer(text, cx);
+                        }
+                        crate::archive_surface::ArchiveSurfaceEvent::OpenInSystemApp { path } => {
+                            let _ = crate::platform::open_path_with_default_app(
+                                std::path::Path::new(path),
+                            );
+                        }
+                        crate::archive_surface::ArchiveSurfaceEvent::Extracted { .. } => {}
+                    });
+                    (BotDockedDocument::Archive(surface), Some(sub))
+                }
+                vibex_desktop_model::ContentPreviewKind::MediaExternalOnly => {
+                    let surface = if let Some(path) = local_file {
+                        cx.new(|cx| {
+                            crate::media_surface::MediaSurface::new_local_external(path, cx)
+                        })
+                    } else if let Some(facade) = self.backend.clone() {
+                        let req_path = target_path.clone();
+                        cx.new(|cx| {
+                            crate::media_surface::MediaSurface::new_with_backend(
+                                facade, None, req_path, None, cx,
+                            )
+                        })
+                    } else {
+                        cx.new(|cx| {
+                            crate::media_surface::MediaSurface::new_local_external(
+                                std::path::PathBuf::from(&target_path),
+                                cx,
+                            )
+                        })
+                    };
+                    let sub = cx.subscribe(&surface, |this, _, event, cx| match event {
+                        crate::media_surface::MediaSurfaceEvent::QuoteToChat { text } => {
+                            this.append_text_to_active_bot_composer(text, cx);
+                        }
+                        crate::media_surface::MediaSurfaceEvent::OpenInSystemApp { path } => {
+                            let _ = crate::platform::open_path_with_default_app(
+                                std::path::Path::new(path),
+                            );
+                        }
+                    });
+                    (BotDockedDocument::Media(surface), Some(sub))
+                }
+                _ if is_large_text => {
+                    let path = local_file.unwrap_or_else(|| std::path::PathBuf::from(&target_path));
+                    let surface = cx.new(|cx| {
+                        crate::log_stream_surface::LogStreamSurface::new_local_external(path, cx)
+                    });
+                    let sub = cx.subscribe(&surface, |this, _, event, cx| match event {
+                        crate::log_stream_surface::LogStreamSurfaceEvent::QuoteToChat { text } => {
+                            this.append_text_to_active_bot_composer(text, cx);
+                        }
+                        crate::log_stream_surface::LogStreamSurfaceEvent::OpenInSystemApp {
+                            path,
+                        } => {
+                            let _ = crate::platform::open_path_with_default_app(
+                                std::path::Path::new(path),
+                            );
+                        }
+                    });
+                    (BotDockedDocument::LogStream(surface), Some(sub))
+                }
+                _ => {
+                    let path = local_file.unwrap_or_else(|| std::path::PathBuf::from(&target_path));
+                    let surface =
+                        cx.new(|cx| crate::hex_surface::HexSurface::new_local_external(path, cx));
+                    let sub = cx.subscribe(&surface, |this, _, event, cx| match event {
+                        crate::hex_surface::HexSurfaceEvent::QuoteToChat { text } => {
+                            this.append_text_to_active_bot_composer(text, cx);
+                        }
+                        crate::hex_surface::HexSurfaceEvent::OpenInSystemApp { path } => {
+                            let _ = crate::platform::open_path_with_default_app(
+                                std::path::Path::new(path),
+                            );
+                        }
+                    });
+                    (BotDockedDocument::Hex(surface), Some(sub))
+                }
             };
-            let sub = cx.subscribe(&surface, |this, _, event, cx| match event {
-                crate::office_surface::OfficeSurfaceEvent::QuoteToChat { text } => {
-                    this.append_text_to_active_bot_composer(text, cx);
-                }
-                crate::office_surface::OfficeSurfaceEvent::AskAgentToEdit { prompt, .. } => {
-                    this.append_text_to_active_bot_composer(prompt, cx);
-                }
-                crate::office_surface::OfficeSurfaceEvent::DirtyChanged { .. }
-                | crate::office_surface::OfficeSurfaceEvent::Saved { .. } => {}
-            });
-            self.bot_shell.stage_manager.docked_office_sub = Some(sub);
-            self.bot_shell.stage_manager.docked_office =
-                Some((bot_id.clone(), target_path.clone(), surface));
+
+            self.bot_shell.stage_manager.docked_document_sub = sub;
+            self.bot_shell.stage_manager.docked_document =
+                Some((bot_id.clone(), target_path.clone(), doc));
         }
 
         self.bot_shell
             .stage_manager
-            .office_target_by_bot
-            .entry(bot_id.clone())
-            .or_insert((target_path, 0));
+            .document_target_by_bot
+            .insert(bot_id.clone(), (target_path, 0));
         self.drop_bot_docked_phone(true);
         self.bot_shell.stage_manager.open = true;
         self.bot_shell.stage_manager.resize_drag = None;
-        self.bot_shell.stage_manager.active_modality = Some(BotStageModality::Office);
+        self.bot_shell.stage_manager.active_modality = Some(BotStageModality::Document);
         self.bot_shell
             .stage_manager
             .active_modality_by_bot
-            .insert(bot_id, BotStageModality::Office);
+            .insert(bot_id, BotStageModality::Document);
         self.sync_bot_browser_surface_activity(cx);
         cx.notify();
     }
@@ -2122,7 +2317,7 @@ impl VibexWorkbench {
             && let Some((doc_path, pending)) = self
                 .bot_shell
                 .stage_manager
-                .office_target_by_bot
+                .document_target_by_bot
                 .get(&bot_id)
         {
             let title = std::path::Path::new(doc_path)
@@ -2138,7 +2333,7 @@ impl VibexWorkbench {
                 )
             });
             controls.push(BotLiveDeviceControl {
-                modality: BotStageModality::Office,
+                modality: BotStageModality::Document,
                 target_id: doc_path.clone(),
                 title,
                 attention_reason: reason,
@@ -2148,7 +2343,7 @@ impl VibexWorkbench {
                     BotDeviceAttentionState::Active
                 },
                 can_hand_back: false,
-                stage_open: stage_open && active_modality == Some(BotStageModality::Office),
+                stage_open: stage_open && active_modality == Some(BotStageModality::Document),
             });
         }
 
@@ -2206,16 +2401,16 @@ impl VibexWorkbench {
                     return;
                 }
             }
-            BotStageModality::Office => {
-                let resolved_office = target_id.clone().or_else(|| {
+            BotStageModality::Document => {
+                let resolved_doc = target_id.clone().or_else(|| {
                     self.bot_shell
                         .stage_manager
-                        .office_target_by_bot
+                        .document_target_by_bot
                         .get(&bot_id)
                         .map(|(p, _)| p.clone())
                 });
-                if let Some(office_path) = resolved_office {
-                    self.open_bot_office_in_stage(bot_id, office_path, cx);
+                if let Some(doc_path) = resolved_doc {
+                    self.open_bot_document_in_stage(bot_id, doc_path, cx);
                 }
                 return;
             }
@@ -2235,7 +2430,7 @@ impl VibexWorkbench {
             .insert(bot_id.clone(), modality);
 
         match modality {
-            BotStageModality::Canvas | BotStageModality::Office => {
+            BotStageModality::Canvas | BotStageModality::Document => {
                 self.sync_bot_browser_surface_activity(cx);
                 cx.notify();
             }
@@ -2766,7 +2961,7 @@ impl VibexWorkbench {
                 });
                 cx.notify();
             }
-            BotStageModality::Computer | BotStageModality::Canvas | BotStageModality::Office => {}
+            BotStageModality::Computer | BotStageModality::Canvas | BotStageModality::Document => {}
         }
     }
 
@@ -3417,10 +3612,10 @@ impl VibexWorkbench {
                 .browser_opening_sessions
                 .contains(sid)
         });
-        let office_docked_for_bot = self
+        let document_docked_for_bot = self
             .bot_shell
             .stage_manager
-            .docked_office
+            .docked_document
             .as_ref()
             .is_some_and(|(bid, _, _)| bid == &active_bot_id);
         let active_has_content = match modality {
@@ -3428,7 +3623,7 @@ impl VibexWorkbench {
             BotStageModality::Computer => self.bot_shell.stage_manager.docked_computer.is_some(),
             BotStageModality::Phone => self.bot_shell.stage_manager.docked_phone.is_some(),
             BotStageModality::Canvas => self.bot_shell.canvas_manager.side_panel.is_some(),
-            BotStageModality::Office => office_docked_for_bot,
+            BotStageModality::Document => document_docked_for_bot,
         };
         if !active_has_content {
             return None;
@@ -3464,14 +3659,14 @@ impl VibexWorkbench {
         if self.bot_shell.canvas_manager.side_panel.is_some() {
             available_modalities.push(BotStageModality::Canvas);
         }
-        if office_docked_for_bot
+        if document_docked_for_bot
             || self
                 .bot_shell
                 .stage_manager
-                .office_target_by_bot
+                .document_target_by_bot
                 .contains_key(&active_bot_id)
         {
-            available_modalities.push(BotStageModality::Office);
+            available_modalities.push(BotStageModality::Document);
         }
 
         // Delegate single-modality Agent Canvas straight to its specialized header
@@ -3490,7 +3685,7 @@ impl VibexWorkbench {
             BotStageModality::Computer => locale::text("Computer", "电脑", "電腦"),
             BotStageModality::Phone => locale::text("Phone", "手机", "手機"),
             BotStageModality::Canvas => locale::text("Canvas", "画布", "畫布"),
-            BotStageModality::Office => locale::text("Office", "办公文档", "辦公文件"),
+            BotStageModality::Document => locale::text("Document", "文档", "文件"),
         };
 
         let leading_el: AnyElement = if available_modalities.len() > 1 {
@@ -3544,17 +3739,17 @@ impl VibexWorkbench {
                     .as_ref()
                     .map(|p| p.meta.surface.title.clone())
                     .unwrap_or_else(|| locale::text("Canvas", "画布", "畫布").to_string()),
-                BotStageModality::Office => self
+                BotStageModality::Document => self
                     .bot_shell
                     .stage_manager
-                    .docked_office
+                    .docked_document
                     .as_ref()
                     .and_then(|(_, p, _)| {
                         std::path::Path::new(p)
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                     })
-                    .unwrap_or_else(|| locale::text("Office", "办公文档", "辦公文件").to_string()),
+                    .unwrap_or_else(|| locale::text("Document", "文档", "文件").to_string()),
             };
             h_flex()
                 .flex_1()
@@ -3652,7 +3847,7 @@ impl VibexWorkbench {
                         );
                 }
             }
-            BotStageModality::Canvas | BotStageModality::Office => {}
+            BotStageModality::Canvas | BotStageModality::Document => {}
         }
 
         // Fullscreen + Collapse controls.
@@ -3839,15 +4034,31 @@ impl VibexWorkbench {
             BotStageModality::Canvas => self
                 .render_bot_canvas_side_panel_embedded(cx)
                 .unwrap_or_else(|| div().flex_1().into_any_element()),
-            BotStageModality::Office => {
-                if let Some((_, _, surface)) = self.bot_shell.stage_manager.docked_office.as_ref() {
+            BotStageModality::Document => {
+                // Lazily materialize PdfSurface on the first frame where `window` is available.
+                if let Some((_, _, doc)) = self.bot_shell.stage_manager.docked_document.as_mut()
+                    && let BotDockedDocument::PdfPending(pdf_path) = doc
+                {
+                    let path = pdf_path.clone();
+                    let surface = cx.new(|cx| {
+                        crate::pdf_surface::PdfSurface::new(
+                            vibex_content::PdfiumEngine::discover_library_path(),
+                            Some(path),
+                            None,
+                            window,
+                            cx,
+                        )
+                    });
+                    *doc = BotDockedDocument::Pdf(surface);
+                }
+                if let Some((_, _, doc)) = self.bot_shell.stage_manager.docked_document.as_ref() {
                     div()
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
                         .bg(cx.theme().background)
-                        .child(surface.clone())
+                        .child(doc.render_element())
                         .into_any_element()
                 } else {
                     div().flex_1().into_any_element()
@@ -4128,7 +4339,7 @@ impl VibexWorkbench {
                         .into_any_element(),
                 )
             }
-            BotStageModality::Computer | BotStageModality::Canvas | BotStageModality::Office => {
+            BotStageModality::Computer | BotStageModality::Canvas | BotStageModality::Document => {
                 None
             }
         }
