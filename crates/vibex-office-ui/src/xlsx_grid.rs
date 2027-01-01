@@ -19,8 +19,9 @@ use nsh_base::{
     button,
     data_table::{
         ColumnFixed, DataTable, DataTableAlign, DataTableApi, DataTableCell, DataTableCellClass,
-        DataTableCellPosition, DataTableCellRange, DataTableColumn, DataTableEvent, DataTableRange,
-        DataTableRows, DataTableSelection, DataTableStyles, DataTableTarget, data_table,
+        DataTableCellPosition, DataTableCellRange, DataTableColumn, DataTableEvent,
+        DataTableHeaderCell, DataTableRange, DataTableRows, DataTableSelection, DataTableStyles,
+        DataTableTarget, data_table,
     },
     input,
     text_view::PartStyle,
@@ -475,6 +476,172 @@ pub fn map_anchor_to_table_selection(
     Some(sel)
 }
 
+/// Indicates where keyboard focus belongs for an active spreadsheet cell edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XlsxEditFocusOrigin {
+    /// Editing directly inside the cell grid overlay (double-click or `F2`).
+    InCell,
+    /// Editing inside the top `fx` formula bar.
+    FormulaBar,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveCellEdit {
+    edit_serial: u64,
+    sheet_index: usize,
+    sheet_name: String,
+    row: u32,
+    abs_col: u32,
+    cell_a1: String,
+    initial_value: String,
+    origin: XlsxEditFocusOrigin,
+}
+
+/// Logical body-relative rectangle of the active in-cell editor overlay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CellEditorRect {
+    pub left: f32,
+    pub body_top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Computes the exact body-relative rectangle for the Excel-style in-cell editor
+/// over `(row, abs_col)`, expanding rightward when a typed formula/string exceeds
+/// the base column width while clipping cleanly against frozen columns and edges.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cell_editor_rect(
+    row: u32,
+    abs_col: u32,
+    col_start: u32,
+    row_h: f32,
+    lead_width: f32,
+    frozen_local_cols: usize,
+    widths: &[f32],
+    scroll_x: f32,
+    scroll_y: f32,
+    table_w: f32,
+    table_h: f32,
+    desired_text_w: f32,
+) -> Option<CellEditorRect> {
+    if abs_col < col_start {
+        return None;
+    }
+    let lc = (abs_col - col_start) as usize;
+    let cell_w = *widths.get(lc)?;
+    let fixed_n = frozen_local_cols.min(widths.len());
+    let fixed_w: f32 = widths[..fixed_n].iter().copied().sum();
+
+    let (raw_x, min_visible_x) = if lc < fixed_n {
+        let prefix: f32 = widths[..lc].iter().copied().sum();
+        (lead_width + prefix, lead_width)
+    } else {
+        let prefix: f32 = widths[fixed_n..lc].iter().copied().sum();
+        (
+            lead_width + fixed_w + prefix - scroll_x,
+            lead_width + fixed_w,
+        )
+    };
+
+    let body_top = (row as f32) * row_h - scroll_y;
+    let body_h = (table_h - HEADER_HEIGHT_PX).max(0.0);
+    if body_top + row_h <= 0.0 || (table_h > HEADER_HEIGHT_PX && body_top >= body_h) {
+        return None;
+    }
+    if raw_x + cell_w <= min_visible_x + 2.0 || (table_w > 0.0 && raw_x >= table_w - 2.0) {
+        return None;
+    }
+
+    let left = if lc >= fixed_n {
+        raw_x.max(min_visible_x)
+    } else {
+        raw_x
+    };
+    let clipped_cell_w = (raw_x + cell_w - left).max(MIN_COL_WIDTH_PX.min(cell_w));
+    let max_avail_w = if table_w > left + 4.0 {
+        (table_w - left - 4.0).max(clipped_cell_w)
+    } else {
+        clipped_cell_w
+    };
+    let width = clipped_cell_w.max(desired_text_w).min(max_avail_w);
+
+    Some(CellEditorRect {
+        left,
+        body_top,
+        width,
+        height: row_h,
+    })
+}
+
+fn next_edit_serial(counter: Signal<u64>) -> u64 {
+    let next = counter.get_untracked().wrapping_add(1).max(1);
+    counter.set(next);
+    next
+}
+
+fn commit_active_cell_edit(
+    active_cell_edit: Signal<Option<ActiveCellEdit>>,
+    formula_editing: Signal<bool>,
+    fallback: (usize, &str, &str),
+    val: String,
+    step: (u32, u32),
+    bridge: &OfficeBridge,
+) -> Option<(u32, u32)> {
+    let (fallback_sheet_index, fallback_sheet_name, fallback_cell_a1) = fallback;
+    let (dr, dc) = step;
+    let prev = active_cell_edit.get_untracked();
+    active_cell_edit.set(None);
+    formula_editing.set(false);
+
+    let (sheet_idx, sheet_name, cell_a1, coords, changed) = if let Some(edit) = prev {
+        let is_changed = val != edit.initial_value;
+        (
+            edit.sheet_index,
+            edit.sheet_name,
+            edit.cell_a1,
+            Some((edit.row, edit.abs_col)),
+            is_changed,
+        )
+    } else {
+        (
+            fallback_sheet_index,
+            fallback_sheet_name.to_owned(),
+            fallback_cell_a1.to_owned(),
+            parse_a1_cell_zero_based(fallback_cell_a1),
+            true,
+        )
+    };
+
+    let mut stepped_to = None;
+    if (dr > 0 || dc > 0)
+        && let Some((r, c)) = coords
+    {
+        let next_r = r.saturating_add(dr);
+        let next_c = c.saturating_add(dc);
+        let next_a1 = format!("{}{}", col_index_to_letters(next_c), next_r + 1);
+        let next_anchor = format!("{sheet_name}!{next_a1}");
+        bridge.send(OfficeUiCommand::SelectAnchor {
+            anchor: next_anchor,
+            label: next_a1,
+            formula_or_raw: None,
+            editable: true,
+        });
+        stepped_to = Some((next_r, next_c));
+    }
+
+    if changed {
+        bridge.send(OfficeUiCommand::ApplyEdits(vec![
+            OfficeEditOperation::XlsxSetCellInput {
+                sheet_index: sheet_idx,
+                cell_a1,
+                input: val,
+            },
+        ]));
+    }
+
+    stepped_to
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_persistent_xlsx_stage(
     effective_snap: Memo<Arc<OfficeUiSnapshot>>,
@@ -491,6 +658,8 @@ pub fn render_persistent_xlsx_stage(
         prepare_grid_from_snapshot(&snap)
     });
     let has_viewport = computed(move || prepared.with(Option::is_some));
+    let active_cell_edit = signal(None::<ActiveCellEdit>);
+    let edit_serial_counter = signal(0_u64);
 
     let b_formula = Arc::clone(&bridge);
     let b_charts = Arc::clone(&bridge);
@@ -530,6 +699,8 @@ pub fn render_persistent_xlsx_stage(
                 name_box_draft,
                 formula_editing,
                 formula_draft,
+                active_cell_edit,
+                edit_serial_counter,
                 ai_popover_open,
                 note_popover_open,
                 Arc::clone(&b_formula),
@@ -556,6 +727,8 @@ pub fn render_persistent_xlsx_stage(
                                 prepared,
                                 formula_editing,
                                 formula_draft,
+                                active_cell_edit,
+                                edit_serial_counter,
                                 Arc::clone(&b_table),
                             )
                         },
@@ -587,6 +760,8 @@ fn render_formula_subheader(
     name_box_draft: Signal<String>,
     formula_editing: Signal<bool>,
     formula_draft: Signal<String>,
+    active_cell_edit: Signal<Option<ActiveCellEdit>>,
+    edit_serial_counter: Signal<u64>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -677,127 +852,166 @@ fn render_formula_subheader(
 
     let formula_bar_el: AnyElement = if can_edit {
         let cur_formula = formula_display;
-        let is_editing_cell = formula_editing.get();
+        let cur_formula_focus = cur_formula.clone();
+        let cur_formula_change = cur_formula.clone();
         let sheet_idx = snap.active_sheet_index;
+        let focus_cell_a1 = primary_cell_a1.clone();
+        let focus_sheet_name = sheet_name.clone();
+        let change_cell_a1 = primary_cell_a1.clone();
+        let change_sheet_name = sheet_name.clone();
 
         let commit_and_step = {
             let b = Arc::clone(&bridge);
-            let cell_a1 = primary_cell_a1.clone();
+            let cell_a1 = primary_cell_a1;
             let s_name = sheet_name;
             move |val: String, dr: u32, dc: u32| {
-                formula_editing.set(false);
-                b.send(OfficeUiCommand::ApplyEdits(vec![
-                    OfficeEditOperation::XlsxSetCellInput {
-                        sheet_index: sheet_idx,
-                        cell_a1: cell_a1.clone(),
-                        input: val,
-                    },
-                ]));
-                if (dr > 0 || dc > 0)
-                    && let Some((r, c)) = parse_a1_cell_zero_based(&cell_a1)
-                {
-                    let next_a1 = format!(
-                        "{}{}",
-                        col_index_to_letters(c.saturating_add(dc)),
-                        r.saturating_add(dr) + 1
-                    );
-                    let next_anchor = format!("{s_name}!{next_a1}");
-                    b.send(OfficeUiCommand::SelectAnchor {
-                        anchor: next_anchor,
-                        label: next_a1,
-                        formula_or_raw: None,
-                        editable: true,
-                    });
-                }
+                let _ = commit_active_cell_edit(
+                    active_cell_edit,
+                    formula_editing,
+                    (sheet_idx, &s_name, &cell_a1),
+                    val,
+                    (dr, dc),
+                    &b,
+                );
             }
         };
         let commit_enter = commit_and_step.clone();
         let commit_tab = commit_and_step.clone();
         let commit_btn = commit_and_step;
 
-        let mut f_row = view()
+        view()
             .flex_1()
             .flex_row()
             .items_center()
             .gap(px(6.0))
             .child(
-            view()
-                .flex_1()
-                .h(px(22.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(base.field_bg(false))
-                .border_1()
-                .border_color(if is_editing_cell {
-                    base.primary
-                } else {
-                    base.input_border
-                })
-                .flex_row()
-                .items_center()
-                .child(
-                    input()
-                        .value(move || {
-                            if formula_editing.get() {
-                                formula_draft.get()
-                            } else {
-                                cur_formula.clone()
-                            }
-                        })
-                        .placeholder(locale.tr(
-                            "Double-click / F2 on cell or enter value / =FORMULA (Enter ↓ · Tab →)",
-                            "双击单元格 / 按 F2 或在此输入值与 =公式（Enter 下移 · Tab 右移）",
-                            "連按兩下儲存格 / 按 F2 或在此輸入值與 =公式（Enter 下移 · Tab 右移）",
-                        ))
-                        .placeholder_color(base.fg_muted)
-                        .caret_color(base.primary)
-                        .text_size(px(11.5))
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(base.fg)
-                        .auto_focus(is_editing_cell)
-                        .w_full()
-                        .on_change(move |v: &str| {
-                            formula_editing.set(true);
-                            formula_draft.set(v.to_owned());
-                        })
-                        .on_key_press(move |k: &str| {
-                            if k == "Escape" {
-                                formula_editing.set(false);
-                            } else if k == "Tab" && formula_editing.get_untracked() {
+                view()
+                    .flex_1()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(base.field_bg(false))
+                    .border_1()
+                    .border_color(move || {
+                        if formula_editing.get() {
+                            base.primary
+                        } else {
+                            base.input_border
+                        }
+                    })
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        input()
+                            .value(move || {
+                                if formula_editing.get() {
+                                    formula_draft.get()
+                                } else {
+                                    cur_formula.clone()
+                                }
+                            })
+                            .placeholder(locale.tr(
+                                "Double-click cell to edit in place, or enter value / =FORMULA here",
+                                "双击单元格直接原位编辑，或在此输入值与 =公式（Enter 下移 · Tab 右移）",
+                                "連按兩下儲存格直接原位編輯，或在此輸入值與 =公式（Enter 下移 · Tab 右移）",
+                            ))
+                            .placeholder_color(base.fg_muted)
+                            .caret_color(base.primary)
+                            .text_size(px(11.5))
+                            .font_family(SharedString::from("monospace"))
+                            .text_color(base.fg)
+                            // Never steal focus away from the active in-cell editor!
+                            .auto_focus(false)
+                            .w_full()
+                            .on_focus(move || {
+                                if let Some(mut existing) = active_cell_edit.get_untracked() {
+                                    if existing.origin != XlsxEditFocusOrigin::FormulaBar {
+                                        existing.origin = XlsxEditFocusOrigin::FormulaBar;
+                                        active_cell_edit.set(Some(existing));
+                                    }
+                                } else {
+                                    let (r, c) = parse_a1_cell_zero_based(&focus_cell_a1)
+                                        .unwrap_or((0, 0));
+                                    formula_draft.set(cur_formula_focus.clone());
+                                    active_cell_edit.set(Some(ActiveCellEdit {
+                                        edit_serial: next_edit_serial(edit_serial_counter),
+                                        sheet_index: sheet_idx,
+                                        sheet_name: focus_sheet_name.clone(),
+                                        row: r,
+                                        abs_col: c,
+                                        cell_a1: focus_cell_a1.clone(),
+                                        initial_value: cur_formula_focus.clone(),
+                                        origin: XlsxEditFocusOrigin::FormulaBar,
+                                    }));
+                                    formula_editing.set(true);
+                                }
+                            })
+                            .on_change(move |v: &str| {
+                                if active_cell_edit.get_untracked().is_none() {
+                                    let (r, c) = parse_a1_cell_zero_based(&change_cell_a1)
+                                        .unwrap_or((0, 0));
+                                    active_cell_edit.set(Some(ActiveCellEdit {
+                                        edit_serial: next_edit_serial(edit_serial_counter),
+                                        sheet_index: sheet_idx,
+                                        sheet_name: change_sheet_name.clone(),
+                                        row: r,
+                                        abs_col: c,
+                                        cell_a1: change_cell_a1.clone(),
+                                        initial_value: cur_formula_change.clone(),
+                                        origin: XlsxEditFocusOrigin::FormulaBar,
+                                    }));
+                                }
+                                formula_editing.set(true);
+                                formula_draft.set(v.to_owned());
+                            })
+                            .on_key_press(move |k: &str| {
+                                if k == "Escape" {
+                                    active_cell_edit.set(None);
+                                    formula_editing.set(false);
+                                } else if k == "Tab" && formula_editing.get_untracked() {
+                                    let val = formula_draft.get_untracked();
+                                    commit_tab(val, 0, 1);
+                                }
+                            })
+                            .on_submit(move |v: &str| {
+                                commit_enter(v.to_owned(), 1, 0);
+                            }),
+                    ),
+            )
+            .child(when(
+                move || formula_editing.get(),
+                move || {
+                    let commit_apply = commit_btn.clone();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(primary_btn(
+                            locale.tr("Apply", "确定", "確定"),
+                            Some(icons::check()),
+                            false,
+                            22.0,
+                            base,
+                            move || {
                                 let val = formula_draft.get_untracked();
-                                commit_tab(val, 0, 1);
-                            }
-                        })
-                        .on_submit(move |v: &str| {
-                            commit_enter(v.to_owned(), 1, 0);
-                        }),
-                ),
-        );
-
-        if is_editing_cell {
-            f_row = f_row
-                .child(primary_btn(
-                    locale.tr("Apply", "确定", "確定"),
-                    Some(icons::check()),
-                    false,
-                    22.0,
-                    base,
-                    move || {
-                        let val = formula_draft.get_untracked();
-                        commit_btn(val, 0, 0);
-                    },
-                ))
-                .child(icon_btn(
-                    icons::x_mark(),
-                    22.0,
-                    12.0,
-                    base.fg_muted,
-                    false,
-                    base,
-                    move || formula_editing.set(false),
-                ));
-        }
-        f_row.into_element()
+                                commit_apply(val, 0, 0);
+                            },
+                        ))
+                        .child(icon_btn(
+                            icons::x_mark(),
+                            22.0,
+                            12.0,
+                            base.fg_muted,
+                            false,
+                            base,
+                            move || {
+                                active_cell_edit.set(None);
+                                formula_editing.set(false);
+                            },
+                        ))
+                },
+            ))
+            .into_element()
     } else {
         view()
             .flex_1()
@@ -1097,11 +1311,62 @@ fn maybe_request_shifted_columns(
     }
 }
 
+fn resolve_selected_cell_edit(
+    snap: &OfficeUiSnapshot,
+    prepared: &Memo<Option<PreparedViewportGrid>>,
+    formula_draft: &Signal<String>,
+    edit_serial_counter: Signal<u64>,
+    origin: XlsxEditFocusOrigin,
+) -> Option<ActiveCellEdit> {
+    let (sheet_index, sheet_name, can_edit, cell_meta) = prepared.with_untracked(|g| {
+        g.as_ref().map(|p| {
+            (
+                p.sheet_index,
+                p.sheet_name.clone(),
+                p.can_edit,
+                Arc::clone(&p.cell_meta),
+            )
+        })
+    })?;
+    if !can_edit {
+        return None;
+    }
+    let coord = snap
+        .selection
+        .as_ref()
+        .map(|s| {
+            s.anchor
+                .rsplit_once('!')
+                .map(|(_, c)| c)
+                .unwrap_or(s.anchor.as_str())
+        })
+        .unwrap_or("A1");
+    let primary_a1 = coord.split(':').next().unwrap_or("A1");
+    let (r, abs_col) = parse_a1_cell_zero_based(primary_a1).unwrap_or((0, 0));
+    let cell_a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
+    let seed = cell_meta
+        .get(&(r, abs_col))
+        .and_then(|(disp, raw)| raw.clone().or_else(|| Some(disp.clone())))
+        .unwrap_or_else(|| formula_draft.get_untracked());
+    Some(ActiveCellEdit {
+        edit_serial: next_edit_serial(edit_serial_counter),
+        sheet_index,
+        sheet_name,
+        row: r,
+        abs_col,
+        cell_a1,
+        initial_value: seed,
+        origin,
+    })
+}
+
 fn mount_persistent_data_table(
     effective_snap: Memo<Arc<OfficeUiSnapshot>>,
     prepared: Memo<Option<PreparedViewportGrid>>,
     formula_editing: Signal<bool>,
     formula_draft: Signal<String>,
+    active_cell_edit: Signal<Option<ActiveCellEdit>>,
+    edit_serial_counter: Signal<u64>,
     bridge: Arc<OfficeBridge>,
 ) -> impl IntoElement {
     let dt_ref = component_ref::<DataTable>();
@@ -1109,9 +1374,46 @@ fn mount_persistent_data_table(
     let user_col_widths_pt = signal(HashMap::<(usize, u32), f32>::new());
     let live_col_widths = signal(Vec::<f32>::new());
     let scroll_x = signal(0.0_f32);
+    let scroll_y = signal(0.0_f32);
     let table_total_w = signal(0.0_f32);
+    let table_total_h = signal(0.0_f32);
     let active_resize = signal(None::<ActiveColResize>);
     let hovered_divider = signal(None::<usize>);
+
+    // Sync keyboard `F2` (which flips `formula_editing` to `true` from `lib.rs`)
+    // and global `Escape` (which flips `formula_editing` to `false`) with the
+    // floating Excel-style in-cell editor.
+    {
+        let table_handle = dt_ref;
+        effect(move || {
+            let editing = formula_editing.get();
+            untracked(|| {
+                if editing {
+                    if active_cell_edit.get_untracked().is_none()
+                        && let Some(next_edit) = resolve_selected_cell_edit(
+                            &effective_snap.get_untracked(),
+                            &prepared,
+                            &formula_draft,
+                            edit_serial_counter,
+                            XlsxEditFocusOrigin::InCell,
+                        )
+                    {
+                        if let Some(api) = table_handle.api::<DataTableApi>() {
+                            api.scroll_to_row(next_edit.row, Some(false));
+                            api.scroll_to_column(format!("c{}", next_edit.abs_col), Some(false));
+                        }
+                        formula_draft.set(next_edit.initial_value.clone());
+                        active_cell_edit.set(Some(next_edit));
+                    }
+                } else if active_cell_edit.get_untracked().is_some() {
+                    active_cell_edit.set(None);
+                    if let Some(api) = table_handle.api::<DataTableApi>() {
+                        api.focus();
+                    }
+                }
+            });
+        });
+    }
 
     {
         let table_handle = dt_ref;
@@ -1278,6 +1580,7 @@ fn mount_persistent_data_table(
 
     let b_sel = Arc::clone(&bridge);
     let b_dbl = Arc::clone(&bridge);
+    let b_cell_edit = Arc::clone(&bridge);
     let b_rows = Arc::clone(&bridge);
     let b_cols = Arc::clone(&bridge);
     let b_cols_after_resize = bridge;
@@ -1319,25 +1622,35 @@ fn mount_persistent_data_table(
         .movable_columns(false)
         .resizable_columns(false)
         .font_size(move || Points(prepared.with(|g| g.as_ref().map_or(12.0, |p| p.font_pt))))
+        .render_header_cell(move |head: &DataTableHeaderCell| {
+            text(head.title.clone())
+                .number_of_lines(1)
+                .w_full()
+                .text_center()
+        })
         .styles(move || {
             let snap = effective_snap.get();
             build_spreadsheet_styles(OfficeTheme::from_snapshot(&snap))
         })
         .on_scroll(move |ev: &DataTableEvent| {
-            if let DataTableEvent::Scroll(offset, _, _) = ev
-                && (scroll_x.get_untracked() - offset.x.0).abs() > 0.01
-            {
-                scroll_x.set(offset.x.0);
+            if let DataTableEvent::Scroll(offset, _, _) = ev {
+                if (scroll_x.get_untracked() - offset.x.0).abs() > 0.01 {
+                    scroll_x.set(offset.x.0);
+                }
+                if (scroll_y.get_untracked() - offset.y.0).abs() > 0.01 {
+                    scroll_y.set(offset.y.0);
+                }
             }
         })
         .on_selection_change(move |sel: &Option<DataTableSelection>| {
             let Some(sel) = sel else {
                 return;
             };
-            let Some((sheet_name, col_start, editable_doc, cell_meta)) =
-                prepared.with_untracked(|g| {
+            let Some((sheet_index, sheet_name, col_start, editable_doc, cell_meta)) = prepared
+                .with_untracked(|g| {
                     g.as_ref().map(|p| {
                         (
+                            p.sheet_index,
                             p.sheet_name.clone(),
                             p.col_start,
                             p.editable_doc,
@@ -1348,7 +1661,15 @@ fn mount_persistent_data_table(
             else {
                 return;
             };
+            // Like Excel, clicking away to another cell while editing commits
+            // any modified draft on the previous cell before moving selection.
+            let pending_commit = active_cell_edit.get_untracked().and_then(|edit| {
+                let draft = formula_draft.get_untracked();
+                (draft != edit.initial_value).then_some((edit.sheet_index, edit.cell_a1, draft))
+            });
+            active_cell_edit.set(None);
             formula_editing.set(false);
+            let _ = sheet_index;
             if let Some(range) = sel.range {
                 let r1 = range.start.row.min(range.end.row);
                 let r2 = range.start.row.max(range.end.row);
@@ -1417,43 +1738,93 @@ fn mount_persistent_data_table(
                     editable: editable_doc,
                 });
             }
+            if let Some((commit_sheet, commit_a1, commit_val)) = pending_commit {
+                b_sel.send(OfficeUiCommand::ApplyEdits(vec![
+                    OfficeEditOperation::XlsxSetCellInput {
+                        sheet_index: commit_sheet,
+                        cell_a1: commit_a1,
+                        input: commit_val,
+                    },
+                ]));
+            }
         })
-        .on_double_press(move |target: &DataTableTarget| {
-            let (Some(r), Some(c)) = (target.row, target.column) else {
-                return;
-            };
-            let Some((sheet_name, col_start, editable_doc, can_edit, cell_meta)) = prepared
-                .with_untracked(|g| {
-                    g.as_ref().map(|p| {
-                        (
-                            p.sheet_name.clone(),
-                            p.col_start,
-                            p.editable_doc,
-                            p.can_edit,
-                            Arc::clone(&p.cell_meta),
-                        )
+        .on_double_press({
+            let table_handle = dt_ref;
+            move |target: &DataTableTarget| {
+                let (Some(r), Some(c)) = (target.row, target.column) else {
+                    return;
+                };
+                let Some((sheet_index, sheet_name, col_start, editable_doc, can_edit, cell_meta)) =
+                    prepared.with_untracked(|g| {
+                        g.as_ref().map(|p| {
+                            (
+                                p.sheet_index,
+                                p.sheet_name.clone(),
+                                p.col_start,
+                                p.editable_doc,
+                                p.can_edit,
+                                Arc::clone(&p.cell_meta),
+                            )
+                        })
                     })
-                })
-            else {
-                return;
-            };
-            let abs_col = col_start + c;
-            let a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
-            let anchor = format!("{sheet_name}!{a1}");
-            let (disp, formula_or_raw) = cell_meta
-                .get(&(r, abs_col))
-                .cloned()
-                .unwrap_or_else(|| (String::new(), None));
-            let seed = formula_or_raw.clone().unwrap_or(disp);
-            b_dbl.send(OfficeUiCommand::SelectAnchor {
-                anchor,
-                label: a1,
-                formula_or_raw,
-                editable: editable_doc,
-            });
-            if can_edit {
-                formula_draft.set(seed);
-                formula_editing.set(true);
+                else {
+                    return;
+                };
+                let abs_col = col_start + c;
+                let a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
+                let anchor = format!("{sheet_name}!{a1}");
+                let (disp, formula_or_raw) = cell_meta
+                    .get(&(r, abs_col))
+                    .cloned()
+                    .unwrap_or_else(|| (String::new(), None));
+                let seed = formula_or_raw.clone().unwrap_or(disp);
+                b_dbl.send(OfficeUiCommand::SelectAnchor {
+                    anchor,
+                    label: a1.clone(),
+                    formula_or_raw,
+                    editable: editable_doc,
+                });
+                if can_edit {
+                    if let Some(api) = table_handle.api::<DataTableApi>() {
+                        api.scroll_to_row(r, Some(false));
+                        api.scroll_to_column(format!("c{abs_col}"), Some(false));
+                    }
+                    let (initial_val, draft_val) =
+                        if let Some(existing) = active_cell_edit.get_untracked() {
+                            if existing.sheet_index == sheet_index
+                                && existing.row == r
+                                && existing.abs_col == abs_col
+                            {
+                                (existing.initial_value, formula_draft.get_untracked())
+                            } else {
+                                let prev_draft = formula_draft.get_untracked();
+                                if prev_draft != existing.initial_value {
+                                    b_dbl.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::XlsxSetCellInput {
+                                            sheet_index: existing.sheet_index,
+                                            cell_a1: existing.cell_a1,
+                                            input: prev_draft,
+                                        },
+                                    ]));
+                                }
+                                (seed.clone(), seed)
+                            }
+                        } else {
+                            (seed.clone(), seed)
+                        };
+                    formula_draft.set(draft_val);
+                    active_cell_edit.set(Some(ActiveCellEdit {
+                        edit_serial: next_edit_serial(edit_serial_counter),
+                        sheet_index,
+                        sheet_name,
+                        row: r,
+                        abs_col,
+                        cell_a1: a1,
+                        initial_value: initial_val,
+                        origin: XlsxEditFocusOrigin::InCell,
+                    }));
+                    formula_editing.set(true);
+                }
             }
         })
         .on_visible_rows_change(move |range: &DataTableRange| {
@@ -1913,6 +2284,178 @@ fn mount_persistent_data_table(
         },
     );
 
+    // Excel-style floating in-cell editor mounted directly over the active cell
+    // whenever double-clicked or activated via `F2` (`XlsxEditFocusOrigin::InCell`).
+    let in_cell_mount_key = computed(move || {
+        let edit = active_cell_edit.get()?;
+        if edit.origin != XlsxEditFocusOrigin::InCell {
+            return None;
+        }
+        Some((
+            edit.edit_serial,
+            edit.sheet_index,
+            edit.sheet_name,
+            edit.row,
+            edit.abs_col,
+            edit.cell_a1,
+            edit.initial_value,
+        ))
+    });
+
+    let in_cell_rect_memo = computed(move || {
+        let edit = active_cell_edit.get()?;
+        if edit.origin != XlsxEditFocusOrigin::InCell {
+            return None;
+        }
+        let (col_start, row_h, font_pt) = prepared.with(|g| {
+            g.as_ref()
+                .map(|p| (p.col_start, p.row_h, p.font_pt))
+                .unwrap_or((0, 27.0, 12.0))
+        });
+        let lead = lead_width_memo.get();
+        let frozen_local = frozen_local_memo.get();
+        let sx = scroll_x.get();
+        let sy = scroll_y.get();
+        let tw = table_total_w.get();
+        let th = table_total_h.get();
+        let draft = formula_draft.get();
+        let text_css = format!("{font_pt}px system-ui");
+        let desired_text_w = if draft.is_empty() {
+            0.0
+        } else {
+            measure_text(&text_css, &draft).0 + 22.0
+        };
+        live_col_widths.with(|widths| {
+            compute_cell_editor_rect(
+                edit.row,
+                edit.abs_col,
+                col_start,
+                row_h,
+                lead,
+                frozen_local,
+                widths,
+                sx,
+                sy,
+                tw,
+                th,
+                desired_text_w,
+            )
+        })
+    });
+
+    let in_cell_editor_overlay = view()
+        .absolute()
+        .top(px(HEADER_HEIGHT_PX))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .overflow_hidden()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(dynamic(move || {
+            let Some((_serial, sheet_index, sheet_name, _row, _abs_col, cell_a1, initial_val)) =
+                in_cell_mount_key.get()
+            else {
+                return view().into_element();
+            };
+            let caret_end = initial_val.encode_utf16().count() as u32;
+            let b_submit = Arc::clone(&b_cell_edit);
+            let b_tab = Arc::clone(&b_cell_edit);
+            let dt_submit = dt_ref;
+            let dt_tab = dt_ref;
+            let dt_esc = dt_ref;
+            let s_name_submit = sheet_name.clone();
+            let a1_submit = cell_a1.clone();
+            let s_name_tab = sheet_name;
+            let a1_tab = cell_a1;
+
+            view()
+                .absolute()
+                .style_when(move || in_cell_rect_memo.get().is_none(), |s| s.hidden())
+                .left(move || Length::from(px(in_cell_rect_memo.get().map_or(0.0, |r| r.left))))
+                .top(move || Length::from(px(in_cell_rect_memo.get().map_or(0.0, |r| r.body_top))))
+                .w(move || Length::from(px(in_cell_rect_memo.get().map_or(104.0, |r| r.width))))
+                .h(move || Length::from(px(in_cell_rect_memo.get().map_or(27.0, |r| r.height))))
+                .px(px(6.0))
+                .bg(move || {
+                    OfficeTheme::from_snapshot(&effective_snap.get())
+                        .base
+                        .canvas_bg
+                })
+                .border_2()
+                .border_color(move || {
+                    OfficeTheme::from_snapshot(&effective_snap.get())
+                        .base
+                        .primary
+                })
+                .flex_row()
+                .items_center()
+                .child(
+                    input()
+                        .value(move || formula_draft.get())
+                        .selected_range((caret_end, caret_end))
+                        .auto_focus(true)
+                        .caret_color(move || {
+                            OfficeTheme::from_snapshot(&effective_snap.get())
+                                .base
+                                .primary
+                        })
+                        .text_size(move || {
+                            px(prepared.with(|g| g.as_ref().map_or(12.0, |p| p.font_pt)))
+                        })
+                        .text_color(move || {
+                            OfficeTheme::from_snapshot(&effective_snap.get()).base.fg
+                        })
+                        .w_full()
+                        .on_change(move |v: &str| {
+                            formula_draft.set(v.to_owned());
+                        })
+                        .on_key_press(move |k: &str| {
+                            if k == "Escape" {
+                                active_cell_edit.set(None);
+                                formula_editing.set(false);
+                                if let Some(api) = dt_esc.api::<DataTableApi>() {
+                                    api.focus();
+                                }
+                            } else if k == "Tab" {
+                                let val = formula_draft.get_untracked();
+                                let stepped = commit_active_cell_edit(
+                                    active_cell_edit,
+                                    formula_editing,
+                                    (sheet_index, &s_name_tab, &a1_tab),
+                                    val,
+                                    (0, 1),
+                                    &b_tab,
+                                );
+                                if let Some(api) = dt_tab.api::<DataTableApi>() {
+                                    if let Some((nr, nc)) = stepped {
+                                        api.scroll_to_row(nr, Some(false));
+                                        api.scroll_to_column(format!("c{nc}"), Some(false));
+                                    }
+                                    api.focus();
+                                }
+                            }
+                        })
+                        .on_submit(move |v: &str| {
+                            let stepped = commit_active_cell_edit(
+                                active_cell_edit,
+                                formula_editing,
+                                (sheet_index, &s_name_submit, &a1_submit),
+                                v.to_owned(),
+                                (1, 0),
+                                &b_submit,
+                            );
+                            if let Some(api) = dt_submit.api::<DataTableApi>() {
+                                if let Some((nr, nc)) = stepped {
+                                    api.scroll_to_row(nr, Some(false));
+                                    api.scroll_to_column(format!("c{nc}"), Some(false));
+                                }
+                                api.focus();
+                            }
+                        }),
+                )
+                .into_element()
+        }));
+
     view()
         .relative()
         .w_full()
@@ -1922,8 +2465,14 @@ fn mount_persistent_data_table(
             {
                 table_total_w.set(b.size.width.0);
             }
+            if b.size.height.0 > 0.0
+                && (table_total_h.get_untracked() - b.size.height.0).abs() > 0.5
+            {
+                table_total_h.set(b.size.height.0);
+            }
         })
         .child(table_el)
+        .child(in_cell_editor_overlay)
         .child(header_resize_overlay)
         .child(active_resize_guide_overlay)
 }
@@ -2187,5 +2736,52 @@ mod tests {
         assert_eq!(grid.columns[0].cell_class.as_deref(), Some("px-2"));
         assert!(grid.columns[1].cell_class.is_none());
         assert_eq!(grid.columns[2].cell_class.as_deref(), Some("px-2"));
+    }
+
+    #[test]
+    fn in_cell_editor_rect_tracks_cell_bounds_expands_for_long_formulas_and_clips_offscreen() {
+        let widths = [120.0_f32, 80.0, 90.0, 88.0];
+        // Unscrolled cell `D4` (`row = 3`, `abs_col = 3`), `lead = 40.0`, `row_h = 27.0`.
+        let rect = compute_cell_editor_rect(
+            3, 3, 0, 27.0, 40.0, 0, &widths, 0.0, 0.0, 800.0, 500.0, 42.0,
+        )
+        .expect("D4 rect");
+        assert_eq!(
+            rect,
+            CellEditorRect {
+                left: 330.0,
+                body_top: 81.0,
+                width: 88.0,
+                height: 27.0,
+            }
+        );
+
+        // Long formula (`desired_text_w = 210.0`) expands rightward past 88 px up to viewport edge.
+        let expanded = compute_cell_editor_rect(
+            3, 3, 0, 27.0, 40.0, 0, &widths, 0.0, 0.0, 500.0, 500.0, 210.0,
+        )
+        .expect("expanded D4 rect");
+        assert_eq!(expanded.left, 330.0);
+        assert_eq!(expanded.width, 166.0); // clamped to `500.0 - 330.0 - 4.0`
+
+        // Frozen column `A` (`frozen_local_cols = 1`) stays pinned at `left = 40.0` under horizontal scroll.
+        let frozen_a = compute_cell_editor_rect(
+            1, 0, 0, 27.0, 40.0, 1, &widths, 95.0, 10.0, 800.0, 500.0, 50.0,
+        )
+        .expect("frozen A2 rect");
+        assert_eq!(frozen_a.left, 40.0);
+        assert_eq!(frozen_a.body_top, 17.0);
+
+        // Scrolling column `B` (`abs_col = 1`) completely under frozen column `A` hides the overlay.
+        let scrolled_under_frozen = compute_cell_editor_rect(
+            1, 1, 0, 27.0, 40.0, 1, &widths, 95.0, 0.0, 800.0, 500.0, 50.0,
+        );
+        assert_eq!(scrolled_under_frozen, None);
+
+        // Vertically scrolled above the header (`body_top + row_h <= 0`) hides the overlay.
+        let scrolled_above = compute_cell_editor_rect(
+            0, 0, 0, 27.0, 40.0, 0, &widths, 0.0, 30.0, 800.0, 500.0, 50.0,
+        );
+        assert_eq!(scrolled_above, None);
     }
 }
