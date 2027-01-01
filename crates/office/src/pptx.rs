@@ -765,6 +765,264 @@ impl PptxEngineSession {
                     .map(|_| ())
                     .map_err(|e| step_err(anchor, map_pptx_error(&e)))
             }
+            OfficeEditOperation::PptxDuplicateShape {
+                slide_index,
+                shape_id,
+            } => {
+                let anchor = format!("slide-{}/shape-{shape_id}", slide_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*slide_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let normalized_shape_id = shape_id.strip_prefix("shape-").unwrap_or(shape_id);
+                let shape = slide
+                    .shapes
+                    .iter()
+                    .find(|s| s.id == normalized_shape_id || s.name == normalized_shape_id)
+                    .ok_or_else(|| {
+                        step_err(
+                            anchor.clone(),
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Shape identifier was not found on the target slide",
+                            ),
+                        )
+                    })?;
+                let model = self.presentation.model();
+                let max_w = model.width_emu.max(1_000_000);
+                let max_h = model.height_emu.max(1_000_000);
+                let offset_emu = (18.0 * EMU_PER_POINT).round() as i64;
+                let rect = ShapeRect {
+                    x: (shape.x + offset_emu).clamp(0, (max_w - shape.width).max(0)),
+                    y: (shape.y + offset_emu).clamp(0, (max_h - shape.height).max(0)),
+                    width: shape.width.max((24.0 * EMU_PER_POINT).round() as i64),
+                    height: shape.height.max((18.0 * EMU_PER_POINT).round() as i64),
+                };
+                let text = shape
+                    .text_stories
+                    .first()
+                    .map(|st| st.plain_text())
+                    .unwrap_or_default();
+                let first_para = shape
+                    .text_stories
+                    .first()
+                    .and_then(|st| st.paragraphs.first());
+                let first_style = first_para
+                    .and_then(|p| p.runs.first())
+                    .map(|r| r.style.clone())
+                    .unwrap_or_default();
+                let first_align = first_para.and_then(|p| p.alignment.clone());
+                let dup_name = format!("{} Copy", shape.name);
+
+                let receipt = if shape.text_box || shape.geometry.trim().is_empty() {
+                    let draft = ShapeDraft {
+                        name: dup_name,
+                        rect,
+                        text,
+                        style: first_style,
+                        text_anchor: shape.text_anchor,
+                        autofit: shape.autofit,
+                        text_insets: shape.text_insets,
+                    };
+                    self.presentation
+                        .add_text_box(ctx, &slide.id, &draft)
+                        .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?
+                } else {
+                    let draft = PresetShapeDraft {
+                        name: dup_name,
+                        geometry: shape.geometry.clone(),
+                        rect,
+                        fill: shape.resolved_fill_color.clone(),
+                        text: (!text.is_empty()).then_some(text),
+                        style: Some(first_style),
+                        text_anchor: shape.text_anchor,
+                    };
+                    self.presentation
+                        .add_shape(ctx, &slide.id, &draft)
+                        .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?
+                };
+                if let Some(align) = first_align
+                    && let Ok(next_snap) = self.presentation.snapshot()
+                    && let Some(new_shape) = next_snap
+                        .slides
+                        .get(*slide_index)
+                        .and_then(|sl| sl.shapes.iter().find(|s| s.id == receipt.shape_id))
+                    && let Some(story) = new_shape.text_stories.first()
+                    && story.length > 0
+                {
+                    let _ = self.presentation.set_paragraph_alignment(
+                        ctx,
+                        &story.id,
+                        0,
+                        story.length,
+                        Some(align.as_str()),
+                    );
+                }
+                Ok(())
+            }
+            OfficeEditOperation::PptxReorderShape {
+                slide_index,
+                shape_id,
+                to_front,
+            } => {
+                let anchor = format!("slide-{}/shape-{shape_id}", slide_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*slide_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let normalized_shape_id = shape_id.strip_prefix("shape-").unwrap_or(shape_id);
+                let shape = slide
+                    .shapes
+                    .iter()
+                    .find(|s| s.id == normalized_shape_id || s.name == normalized_shape_id)
+                    .ok_or_else(|| {
+                        step_err(
+                            anchor.clone(),
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Shape identifier was not found on the target slide",
+                            ),
+                        )
+                    })?;
+                if *to_front {
+                    self.presentation
+                        .bring_shape_to_front(ctx, &slide.id, &shape.id)
+                } else {
+                    self.presentation
+                        .send_shape_to_back(ctx, &slide.id, &shape.id)
+                }
+                .map(|_| ())
+                .map_err(|e| step_err(anchor, map_pptx_error(&e)))
+            }
+            OfficeEditOperation::PptxMoveSlide {
+                from_index,
+                to_index,
+            } => {
+                let anchor = format!("slide-{}", from_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*from_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Source slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let clamped_to = (*to_index).min(snap.slides.len().saturating_sub(1));
+                if clamped_to == *from_index {
+                    return Ok(());
+                }
+                self.presentation
+                    .move_slide(ctx, &slide.id, clamped_to as u32)
+                    .map(|_| ())
+                    .map_err(|e| step_err(anchor, map_pptx_error(&e)))
+            }
+            OfficeEditOperation::ReplaceDocumentText {
+                query,
+                replacement,
+                replace_all,
+                match_case,
+            } => {
+                if query.is_empty() {
+                    return Ok(());
+                }
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err("presentation".to_owned(), map_pptx_error(&e)))?;
+                for (slide_idx, slide) in snap.slides.iter().enumerate() {
+                    let slide_anchor = format!("slide-{}", slide_idx + 1);
+                    for shape in &slide.shapes {
+                        let Some(story) = shape.text_stories.first() else {
+                            continue;
+                        };
+                        let mut story_changed = false;
+                        let mut drafts = Vec::with_capacity(story.paragraphs.len());
+                        for para in &story.paragraphs {
+                            let mut runs = Vec::with_capacity(para.runs.len());
+                            for run in &para.runs {
+                                if (!*replace_all && story_changed) || run.text.is_empty() {
+                                    runs.push(TextRunDraft {
+                                        text: run.text.clone(),
+                                        style: run.style.clone(),
+                                    });
+                                } else if let Some(updated) =
+                                    crate::xlsx::replace_substring_with_case(
+                                        &run.text,
+                                        query,
+                                        replacement,
+                                        *match_case,
+                                        *replace_all,
+                                    )
+                                {
+                                    story_changed = true;
+                                    runs.push(TextRunDraft {
+                                        text: updated,
+                                        style: run.style.clone(),
+                                    });
+                                } else {
+                                    runs.push(TextRunDraft {
+                                        text: run.text.clone(),
+                                        style: run.style.clone(),
+                                    });
+                                }
+                            }
+                            drafts.push(TextParagraphDraft {
+                                alignment: para.alignment.clone(),
+                                bullet: None,
+                                runs,
+                            });
+                        }
+                        if story_changed {
+                            self.presentation
+                                .set_story_paragraphs(ctx, &story.id, &drafts)
+                                .map_err(|e| step_err(slide_anchor.clone(), map_pptx_error(&e)))?;
+                            if !*replace_all {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if !slide.notes.is_empty()
+                        && let Some(updated_notes) = crate::xlsx::replace_substring_with_case(
+                            &slide.notes,
+                            query,
+                            replacement,
+                            *match_case,
+                            *replace_all,
+                        )
+                    {
+                        self.presentation
+                            .set_slide_notes(ctx, &slide.id, &updated_notes)
+                            .map_err(|e| step_err(slide_anchor, map_pptx_error(&e)))?;
+                        if !*replace_all {
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(())
+            }
             _ => Err(step_err(
                 String::new(),
                 VibexError::validation(

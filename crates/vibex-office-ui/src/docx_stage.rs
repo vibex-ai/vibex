@@ -1018,6 +1018,24 @@ fn render_flow_table_block(
                 },
             ));
 
+            let col_count = rows.first().map_or(0, |r| r.len());
+            let b_add_col = Arc::clone(&bridge);
+            let t_add_col = table_anchor.to_owned();
+            bar = bar.child(mini_bar_btn(
+                locale.tr("+ Col", "+ 插一列", "+ 插一欄"),
+                Some(icons::plus()),
+                false,
+                theme,
+                move || {
+                    b_add_col.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::DocxAddTableColumn {
+                            table_anchor: t_add_col.clone(),
+                            after_col: None,
+                        },
+                    ]));
+                },
+            ));
+
             if rows.len() > 1
                 && let Some(r_del) = active_row_idx
             {
@@ -1035,6 +1053,27 @@ fn render_flow_table_block(
                             OfficeEditOperation::DocxDeleteTableRow {
                                 table_anchor: t_del.clone(),
                                 row_index: r_del,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            if col_count > 1 {
+                let b_del_col = Arc::clone(&bridge);
+                let t_del_col = table_anchor.to_owned();
+                let last_col = col_count - 1;
+                bar = bar.child(mini_bar_btn(
+                    locale.tr("Del col", "删末列", "刪末欄"),
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        inline_edit_open.set(false);
+                        b_del_col.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxDeleteTableColumn {
+                                table_anchor: t_del_col.clone(),
+                                col_index: last_col,
                             },
                         ]));
                     },

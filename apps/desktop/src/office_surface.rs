@@ -2446,7 +2446,13 @@ impl OfficeSurface {
                 OfficeEditOperation::PptxInsertSlide { .. }
                     | OfficeEditOperation::PptxDuplicateSlide { .. }
                     | OfficeEditOperation::PptxDeleteSlide { .. }
+                    | OfficeEditOperation::PptxMoveSlide { .. }
+                    | OfficeEditOperation::ReplaceDocumentText { .. }
             )
+        });
+        let moved_to_slide = operations.iter().find_map(|op| match op {
+            OfficeEditOperation::PptxMoveSlide { to_index, .. } => Some(*to_index),
+            _ => None,
         });
         let affected_slide = operations
             .iter()
@@ -2458,7 +2464,9 @@ impl OfficeSurface {
                 | OfficeEditOperation::PptxPatchShapeStyle { slide_index, .. }
                 | OfficeEditOperation::PptxAddPresetShape { slide_index, .. }
                 | OfficeEditOperation::PptxTransformShape { slide_index, .. }
-                | OfficeEditOperation::PptxDeleteShape { slide_index, .. } => Some(*slide_index),
+                | OfficeEditOperation::PptxDeleteShape { slide_index, .. }
+                | OfficeEditOperation::PptxDuplicateShape { slide_index, .. }
+                | OfficeEditOperation::PptxReorderShape { slide_index, .. } => Some(*slide_index),
                 _ => None,
             })
             .unwrap_or(self.active_page_or_slide);
@@ -2477,6 +2485,7 @@ impl OfficeSurface {
                 op,
                 OfficeEditOperation::XlsxSetRangeInputs { .. }
                     | OfficeEditOperation::XlsxMoveRange { .. }
+                    | OfficeEditOperation::XlsxFillRange { .. }
             )
         });
         if expand_for_range_op
@@ -2584,7 +2593,8 @@ impl OfficeSurface {
                     if let OfficeFormatSummary::Pptx(p) = &next_doc.summary
                         && p.slide_count > 0
                     {
-                        next_page_or_slide = active_page.min(p.slide_count - 1);
+                        next_page_or_slide =
+                            moved_to_slide.unwrap_or(active_page).min(p.slide_count - 1);
                     }
                     next_outline = driver
                         .read_outline(ReadOfficeOutlineRequest {
@@ -2741,6 +2751,9 @@ impl OfficeSurface {
                                 .and_then(|s| this.lookup_cached_anchor_raw(&s.anchor));
                             if let (Some(sel), Some(raw)) = (this.selection.as_mut(), cached_raw) {
                                 sel.formula_or_raw = Some(raw);
+                            }
+                            if this.find_open && !this.search_query.trim().is_empty() {
+                                this.run_search(this.search_query.clone(), cx);
                             }
                         }
                     }

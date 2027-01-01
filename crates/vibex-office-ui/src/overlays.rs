@@ -672,11 +672,21 @@ pub fn render_floating_note_popover(
 
 pub fn render_find_bar(
     snap: &OfficeUiSnapshot,
+    replace_open: Signal<bool>,
+    replace_draft: Signal<String>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let base = theme.base;
+    let can_replace = snap.document.as_ref().is_some_and(|d| {
+        d.access_mode.allows_in_place_save()
+            && matches!(
+                d.engine,
+                OfficeEngineFamily::Docx | OfficeEngineFamily::Xlsx | OfficeEngineFamily::Pptx
+            )
+    }) && snap.effective_interaction_mode()
+        == crate::bridge::OfficeInteractionMode::Edit;
     let hit_count = snap
         .search_results
         .as_ref()
@@ -699,17 +709,20 @@ pub fn render_find_bar(
     let b_close_key = Arc::clone(&bridge);
     let b_prev = Arc::clone(&bridge);
     let b_next = Arc::clone(&bridge);
+    let b_rep_one = Arc::clone(&bridge);
+    let b_rep_all = Arc::clone(&bridge);
+    let b_rep_enter = Arc::clone(&bridge);
+    let b_rep_esc = Arc::clone(&bridge);
     let b_close = bridge;
     let cur_query = snap.search_query.clone();
+    let q_for_one = cur_query.clone();
+    let q_for_all = cur_query.clone();
+    let q_for_enter = cur_query.clone();
 
-    view()
+    let mut find_row = view()
         .w_full()
         .h(px(34.0))
         .px(px(12.0))
-        .flex_shrink_0()
-        .bg(base.card_surface)
-        .border_b_1()
-        .border_color(base.divider_border)
         .flex_row()
         .items_center()
         .gap(px(8.0))
@@ -738,6 +751,7 @@ pub fn render_find_bar(
                 })
                 .on_key_press(move |key: &str| {
                     if key == "Escape" {
+                        replace_open.set(false);
                         b_close_key.send(OfficeUiCommand::SetFindOpen(false));
                     }
                 })
@@ -769,17 +783,136 @@ pub fn render_find_bar(
             hit_count == 0,
             base,
             move || b_next.send(OfficeUiCommand::StepSearchHit { forward: true }),
-        ))
-        .child(icon_btn(
-            icons::x_mark(),
-            24.0,
-            13.0,
-            base.fg_muted,
+        ));
+
+    if can_replace {
+        find_row = find_row.child(secondary_btn(
+            locale.tr("Replace", "替换", "取代"),
+            None,
+            replace_open.get(),
             false,
+            24.0,
             base,
-            move || b_close.send(OfficeUiCommand::SetFindOpen(false)),
-        ))
-        .into_element()
+            move || replace_open.set(!replace_open.get_untracked()),
+        ));
+    }
+
+    find_row = find_row.child(icon_btn(
+        icons::x_mark(),
+        24.0,
+        13.0,
+        base.fg_muted,
+        false,
+        base,
+        move || {
+            replace_open.set(false);
+            b_close.send(OfficeUiCommand::SetFindOpen(false));
+        },
+    ));
+
+    let mut container = view()
+        .w_full()
+        .flex_shrink_0()
+        .bg(base.card_surface)
+        .border_b_1()
+        .border_color(base.divider_border)
+        .flex_col()
+        .child(find_row);
+
+    if can_replace && replace_open.get() {
+        let query_empty = snap.search_query.is_empty();
+        container = container.child(
+            view()
+                .w_full()
+                .h(px(34.0))
+                .px(px(12.0))
+                .border_t_1()
+                .border_color(base.divider_border)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    svg(icons::pencil())
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(base.fg_muted),
+                )
+                .child(
+                    input()
+                        .value(move || replace_draft.get())
+                        .placeholder(locale.tr(
+                            "Replace with",
+                            "输入替换后的新文本（Enter 替换下一处）",
+                            "輸入取代後的新文字（Enter 取代下一處）",
+                        ))
+                        .placeholder_color(base.fg_muted)
+                        .caret_color(base.primary)
+                        .text_size(px(12.0))
+                        .text_color(base.fg)
+                        .flex_1()
+                        .on_change(move |v: &str| replace_draft.set(v.to_owned()))
+                        .on_key_press(move |key: &str| {
+                            if key == "Escape" {
+                                replace_open.set(false);
+                                b_rep_esc.send(OfficeUiCommand::SetFindOpen(false));
+                            }
+                        })
+                        .on_submit(move |v: &str| {
+                            if !q_for_enter.is_empty() {
+                                b_rep_enter.send(OfficeUiCommand::ApplyEdits(vec![
+                                    OfficeEditOperation::ReplaceDocumentText {
+                                        query: q_for_enter.clone(),
+                                        replacement: v.to_owned(),
+                                        replace_all: false,
+                                        match_case: false,
+                                    },
+                                ]));
+                            }
+                        }),
+                )
+                .child(secondary_btn(
+                    locale.tr("Replace", "替换一处", "取代一處"),
+                    None,
+                    false,
+                    query_empty,
+                    24.0,
+                    base,
+                    move || {
+                        if !q_for_one.is_empty() {
+                            b_rep_one.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::ReplaceDocumentText {
+                                    query: q_for_one.clone(),
+                                    replacement: replace_draft.get_untracked(),
+                                    replace_all: false,
+                                    match_case: false,
+                                },
+                            ]));
+                        }
+                    },
+                ))
+                .child(primary_btn(
+                    locale.tr("Replace all", "全部替换", "全部取代"),
+                    None,
+                    query_empty,
+                    24.0,
+                    base,
+                    move || {
+                        if !q_for_all.is_empty() {
+                            b_rep_all.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::ReplaceDocumentText {
+                                    query: q_for_all.clone(),
+                                    replacement: replace_draft.get_untracked(),
+                                    replace_all: true,
+                                    match_case: false,
+                                },
+                            ]));
+                        }
+                    },
+                )),
+        );
+    }
+
+    container.into_element()
 }
 
 pub fn render_external_conflict_banner(

@@ -694,6 +694,77 @@ impl DocxEngineSession {
                 table_anchor,
                 *row_index,
             ),
+            OfficeEditOperation::DocxInsertTable {
+                after_anchor,
+                rows,
+                cols,
+            } => insert_table_after_in_model(
+                &mut self.document.model_mut().body.content,
+                after_anchor,
+                *rows,
+                *cols,
+            ),
+            OfficeEditOperation::DocxAddTableColumn {
+                table_anchor,
+                after_col,
+            } => add_table_column_in_model(
+                &mut self.document.model_mut().body.content,
+                table_anchor,
+                *after_col,
+            ),
+            OfficeEditOperation::DocxDeleteTableColumn {
+                table_anchor,
+                col_index,
+            } => delete_table_column_in_model(
+                &mut self.document.model_mut().body.content,
+                table_anchor,
+                *col_index,
+            ),
+            OfficeEditOperation::DocxToggleList { anchor, ordered } => mutate_paragraph_in_model(
+                &mut self.document.model_mut().body.content,
+                anchor,
+                |para| toggle_paragraph_list_in_model(para, *ordered),
+            ),
+            OfficeEditOperation::DocxInsertPageBreak { after_anchor } => {
+                if let Ok(para_id) = self.resolve_paragraph_id_for_anchor(after_anchor) {
+                    let step = json!({
+                        "op": "insertPageBreakAfter",
+                        "target": {
+                            "story": "body",
+                            "paraId": para_id,
+                        },
+                    });
+                    if self.run_docx_json_step(after_anchor.clone(), step).is_ok() {
+                        return Ok(());
+                    }
+                }
+                mutate_paragraph_in_model(
+                    &mut self.document.model_mut().body.content,
+                    after_anchor,
+                    |para| {
+                        para.rendered_page_break_before = Some(true);
+                    },
+                )
+            }
+            OfficeEditOperation::ReplaceDocumentText {
+                query,
+                replacement,
+                replace_all,
+                match_case,
+            } => {
+                if !query.is_empty() {
+                    let mut done_one = false;
+                    replace_text_in_docx_blocks(
+                        &mut self.document.model_mut().body.content,
+                        query,
+                        replacement,
+                        *match_case,
+                        *replace_all,
+                        &mut done_one,
+                    );
+                }
+                Ok(())
+            }
             _ => Err(Box::new((
                 String::new(),
                 VibexError::validation(
@@ -1756,4 +1827,255 @@ fn delete_table_row_in_model(
     }
     table.rows.remove(row_index);
     Ok(())
+}
+
+fn make_docx_cell_paragraph(text: &str, bold: bool) -> BlockContent {
+    let mut para: Paragraph = serde_json::from_value(json!({ "type": "paragraph", "content": [] }))
+        .expect("construct blank Paragraph");
+    set_paragraph_plain_text(&mut para, text);
+    if bold {
+        apply_paragraph_format_in_model(&mut para, Some(true), None, None, None, None);
+    }
+    BlockContent::Paragraph(Arc::new(para))
+}
+
+fn insert_table_after_in_model(
+    blocks: &mut Vec<BlockContent>,
+    after_anchor: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<(), Box<(String, VibexError)>> {
+    let r_count = rows.clamp(1, 20);
+    let c_count = cols.clamp(1, 10);
+    let mut table_rows = Vec::with_capacity(r_count);
+    for r in 0..r_count {
+        let mut cells = Vec::with_capacity(c_count);
+        for c in 0..c_count {
+            let seed = if r == 0 {
+                format!("列 {}", c + 1)
+            } else {
+                String::new()
+            };
+            let cell: betteroffice_docx::TableCell = serde_json::from_value(json!({
+                "type": "tableCell",
+                "content": []
+            }))
+            .expect("construct TableCell");
+            let mut cell = cell;
+            cell.content = vec![make_docx_cell_paragraph(&seed, r == 0)];
+            cells.push(cell);
+        }
+        let row: betteroffice_docx::TableRow = serde_json::from_value(json!({
+            "type": "tableRow",
+            "cells": []
+        }))
+        .expect("construct TableRow");
+        let mut row = row;
+        row.cells = cells;
+        table_rows.push(row);
+    }
+    let mut table = betteroffice_docx::Table::empty();
+    table.rows = table_rows;
+    let new_block = BlockContent::Table(Arc::new(table));
+
+    if let Ok(target) = parse_docx_anchor_target(after_anchor) {
+        let mut cur_idx = 0usize;
+        let mut insert_pos = None;
+        for (pos, block) in blocks.iter().enumerate() {
+            if let BlockContent::Paragraph(para) = block {
+                let idx = cur_idx;
+                cur_idx = cur_idx.saturating_add(1);
+                let matched = match &target {
+                    AnchorTarget::ParaId(pid) => para.para_id.as_deref() == Some(*pid),
+                    AnchorTarget::Index(want) => idx == *want,
+                };
+                if matched {
+                    insert_pos = Some(pos + 1);
+                    break;
+                }
+            }
+        }
+        if let Some(pos) = insert_pos {
+            blocks.insert(pos, new_block);
+            return Ok(());
+        }
+    }
+    blocks.push(new_block);
+    Ok(())
+}
+
+fn add_table_column_in_model(
+    blocks: &mut [BlockContent],
+    table_anchor: &str,
+    after_col: Option<usize>,
+) -> Result<(), Box<(String, VibexError)>> {
+    let want = parse_table_index(table_anchor)?;
+    let mut cur = 0usize;
+    let table = find_table_mut_walk(blocks, want, &mut cur).ok_or_else(|| {
+        Box::new((
+            table_anchor.to_owned(),
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Target DOCX table was not found",
+            ),
+        ))
+    })?;
+    for (r_idx, row) in table.rows.iter_mut().enumerate() {
+        let template_col = after_col
+            .unwrap_or_else(|| row.cells.len().saturating_sub(1))
+            .min(row.cells.len().saturating_sub(1));
+        let mut new_cell = row.cells.get(template_col).cloned().unwrap_or_else(|| {
+            serde_json::from_value(json!({ "type": "tableCell", "content": [] }))
+                .expect("construct TableCell")
+        });
+        new_cell.leading_bookmarks = None;
+        let insert_pos = after_col
+            .map(|c| (c + 1).min(row.cells.len()))
+            .unwrap_or(row.cells.len());
+        let label = if r_idx == 0 {
+            format!("列 {}", insert_pos + 1)
+        } else {
+            String::new()
+        };
+        new_cell.content = vec![make_docx_cell_paragraph(&label, r_idx == 0)];
+        row.cells.insert(insert_pos, new_cell);
+    }
+    if let Some(widths) = table.column_widths.as_mut()
+        && !widths.is_empty()
+    {
+        let avg = widths.iter().copied().sum::<f64>() / (widths.len() as f64);
+        let insert_pos = after_col
+            .map(|c| (c + 1).min(widths.len()))
+            .unwrap_or(widths.len());
+        widths.insert(insert_pos, avg);
+    }
+    Ok(())
+}
+
+fn delete_table_column_in_model(
+    blocks: &mut [BlockContent],
+    table_anchor: &str,
+    col_index: usize,
+) -> Result<(), Box<(String, VibexError)>> {
+    let want = parse_table_index(table_anchor)?;
+    let mut cur = 0usize;
+    let table = find_table_mut_walk(blocks, want, &mut cur).ok_or_else(|| {
+        Box::new((
+            table_anchor.to_owned(),
+            VibexError::validation(
+                office_codes::TARGET_OUT_OF_BOUNDS,
+                "Target DOCX table was not found",
+            ),
+        ))
+    })?;
+    let col_count = table.rows.first().map_or(0, |r| r.cells.len());
+    if col_count <= 1 {
+        return Err(Box::new((
+            table_anchor.to_owned(),
+            VibexError::validation(
+                office_codes::EDIT_REFUSED,
+                "Cannot delete the final remaining column of a DOCX table",
+            ),
+        )));
+    }
+    for row in &mut table.rows {
+        let target = col_index.min(row.cells.len().saturating_sub(1));
+        if row.cells.len() > 1 {
+            row.cells.remove(target);
+        }
+    }
+    if let Some(widths) = table.column_widths.as_mut()
+        && widths.len() > 1
+    {
+        let target = col_index.min(widths.len() - 1);
+        widths.remove(target);
+    }
+    Ok(())
+}
+
+fn toggle_paragraph_list_in_model(para: &mut Paragraph, ordered: bool) {
+    let cur = get_paragraph_text(para);
+    let trimmed = cur.trim_start();
+    let bullet_rest = trimmed
+        .strip_prefix("• ")
+        .or_else(|| trimmed.strip_prefix("- "));
+    let ordered_rest = trimmed.find(". ").and_then(|dot_pos| {
+        let head = &trimmed[..dot_pos];
+        (!head.is_empty() && head.chars().all(|c| c.is_ascii_digit()))
+            .then_some(&trimmed[dot_pos + 2..])
+    });
+    let next_text = if ordered {
+        if let Some(rest) = ordered_rest {
+            rest.to_owned()
+        } else if let Some(rest) = bullet_rest {
+            format!("1. {rest}")
+        } else {
+            format!("1. {trimmed}")
+        }
+    } else if let Some(rest) = bullet_rest {
+        rest.to_owned()
+    } else if let Some(rest) = ordered_rest {
+        format!("• {rest}")
+    } else {
+        format!("• {trimmed}")
+    };
+    set_paragraph_plain_text(para, &next_text);
+}
+
+fn replace_text_in_docx_blocks(
+    blocks: &mut [BlockContent],
+    query: &str,
+    replacement: &str,
+    match_case: bool,
+    replace_all: bool,
+    done_one: &mut bool,
+) {
+    for block in blocks {
+        if !replace_all && *done_one {
+            return;
+        }
+        match block {
+            BlockContent::Paragraph(para) => {
+                let cur = get_paragraph_text(para);
+                if let Some(updated) = crate::xlsx::replace_substring_with_case(
+                    &cur,
+                    query,
+                    replacement,
+                    match_case,
+                    replace_all,
+                ) {
+                    set_paragraph_plain_text(Arc::make_mut(para), &updated);
+                    *done_one = true;
+                }
+            }
+            BlockContent::Table(table) => {
+                for row in &mut Arc::make_mut(table).rows {
+                    for cell in &mut row.cells {
+                        replace_text_in_docx_blocks(
+                            &mut cell.content,
+                            query,
+                            replacement,
+                            match_case,
+                            replace_all,
+                            done_one,
+                        );
+                        if !replace_all && *done_one {
+                            return;
+                        }
+                    }
+                }
+            }
+            BlockContent::BlockSdt(sdt) => {
+                replace_text_in_docx_blocks(
+                    &mut Arc::make_mut(sdt).content,
+                    query,
+                    replacement,
+                    match_case,
+                    replace_all,
+                    done_one,
+                );
+            }
+            BlockContent::RawXml(_) => {}
+        }
+    }
 }

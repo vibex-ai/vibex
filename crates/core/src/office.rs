@@ -619,6 +619,28 @@ pub enum OfficeEditOperation {
         table_anchor: String,
         row_index: usize,
     },
+    DocxInsertTable {
+        after_anchor: String,
+        rows: usize,
+        cols: usize,
+    },
+    DocxAddTableColumn {
+        table_anchor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_col: Option<usize>,
+    },
+    DocxDeleteTableColumn {
+        table_anchor: String,
+        col_index: usize,
+    },
+    DocxToggleList {
+        anchor: String,
+        #[serde(default)]
+        ordered: bool,
+    },
+    DocxInsertPageBreak {
+        after_anchor: String,
+    },
     XlsxSetCellInput {
         sheet_index: usize,
         cell_a1: String,
@@ -634,6 +656,11 @@ pub enum OfficeEditOperation {
         source_range_a1: String,
         target_sheet_index: usize,
         target_cell_a1: String,
+    },
+    XlsxFillRange {
+        sheet_index: usize,
+        source_range_a1: String,
+        target_range_a1: String,
     },
     XlsxClearRange {
         sheet_index: usize,
@@ -706,6 +733,14 @@ pub enum OfficeEditOperation {
         range_a1: String,
         before: bool,
     },
+    XlsxDeleteRows {
+        sheet_index: usize,
+        range_a1: String,
+    },
+    XlsxDeleteColumns {
+        sheet_index: usize,
+        range_a1: String,
+    },
     PptxSetSlideNotes {
         slide_index: usize,
         text: String,
@@ -770,6 +805,27 @@ pub enum OfficeEditOperation {
     PptxDeleteShape {
         slide_index: usize,
         shape_id: String,
+    },
+    PptxDuplicateShape {
+        slide_index: usize,
+        shape_id: String,
+    },
+    PptxReorderShape {
+        slide_index: usize,
+        shape_id: String,
+        to_front: bool,
+    },
+    PptxMoveSlide {
+        from_index: usize,
+        to_index: usize,
+    },
+    ReplaceDocumentText {
+        query: String,
+        replacement: String,
+        #[serde(default)]
+        replace_all: bool,
+        #[serde(default)]
+        match_case: bool,
     },
 }
 

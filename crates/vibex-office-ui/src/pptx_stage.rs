@@ -600,7 +600,7 @@ fn render_anchored_shape_bar(
     let y = (hit.y_px * scale_y).max(0.0);
     let h = (hit.height_px * scale_y).max(14.0);
 
-    let bar_w_est = if can_edit { 420.0_f32 } else { 230.0_f32 };
+    let bar_w_est = if can_edit { 540.0_f32 } else { 230.0_f32 };
     let bar_left = x.clamp(4.0, (slide_w - bar_w_est).max(4.0));
     let bar_top = if y >= 10.0 {
         y - 36.0
@@ -756,6 +756,83 @@ fn render_anchored_shape_bar(
                                 text_color: None,
                                 fill_color: Some(next_fill.to_owned()),
                                 alignment: None,
+                            },
+                        ]));
+                    },
+                ));
+
+            for (align_code, align_lbl) in [
+                ("l", locale.tr("L", "左", "左")),
+                ("ctr", locale.tr("C", "中", "中")),
+                ("r", locale.tr("R", "右", "右")),
+            ] {
+                let b_al = Arc::clone(&bridge);
+                let s_al = sid.clone();
+                let ac = align_code.to_owned();
+                bar = bar.child(mini_bar_btn(align_lbl, None, false, theme, move || {
+                    b_al.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::PptxPatchShapeStyle {
+                            slide_index: slide_idx,
+                            shape_id: s_al.clone(),
+                            bold: None,
+                            italic: None,
+                            underline: None,
+                            font_size_pt: None,
+                            text_color: None,
+                            fill_color: None,
+                            alignment: Some(ac.clone()),
+                        },
+                    ]));
+                }));
+            }
+
+            let b_dup = Arc::clone(&bridge);
+            let s_dup = sid.clone();
+            let b_front = Arc::clone(&bridge);
+            let s_front = sid.clone();
+            let b_back = Arc::clone(&bridge);
+            let s_back = sid.clone();
+            bar = bar
+                .child(mini_bar_btn(
+                    locale.tr("Copy", "复制", "複製"),
+                    Some(icons::copy()),
+                    false,
+                    theme,
+                    move || {
+                        b_dup.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxDuplicateShape {
+                                slide_index: slide_idx,
+                                shape_id: s_dup.clone(),
+                            },
+                        ]));
+                    },
+                ))
+                .child(mini_bar_btn(
+                    locale.tr("Front", "顶层", "最上層"),
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        b_front.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxReorderShape {
+                                slide_index: slide_idx,
+                                shape_id: s_front.clone(),
+                                to_front: true,
+                            },
+                        ]));
+                    },
+                ))
+                .child(mini_bar_btn(
+                    locale.tr("Back", "底层", "最下層"),
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        b_back.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxReorderShape {
+                                slide_index: slide_idx,
+                                shape_id: s_back.clone(),
+                                to_front: false,
                             },
                         ]));
                     },

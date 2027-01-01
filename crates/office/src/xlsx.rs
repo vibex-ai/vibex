@@ -1,7 +1,8 @@
 use betteroffice_xlsx::{
-    CalculationOptions, CellRange, CellRef, CellValue, DefinedNamesRequest,
-    EditRequest as XlsxBatchEditRequest, GridGeometry, NumberFormatMutation, OpenOptions,
-    PngTarget, RenderOptions, SheetId, Workbook, XlsxExportOptions,
+    CalculationOptions, CellPosition, CellRange, CellRef, CellValue, DefinedNamesRequest,
+    EditRequest as XlsxBatchEditRequest, GridGeometry, NumberFormatKind, NumberFormatMutation,
+    OpenOptions, PngTarget, RangeAddress, RangeTarget, ReadRequest, RenderOptions, SheetId,
+    Workbook, XlsxExportOptions,
 };
 use serde_json::json;
 use vibex_core::{
@@ -245,12 +246,45 @@ impl XlsxEngineSession {
                 .workbook
                 .merged_ranges(sheet_id, window_range)
                 .unwrap_or_default();
+            let formatted_grid = self
+                .workbook
+                .sheet_ids()
+                .get(sheet_index)
+                .cloned()
+                .and_then(|sid| {
+                    self.workbook
+                        .read_cells(&ReadRequest {
+                            ranges: vec![RangeTarget {
+                                sheet_id: sid,
+                                range: RangeAddress::RowCol {
+                                    start: CellPosition {
+                                        row: row_start,
+                                        col: col_start,
+                                    },
+                                    end: CellPosition {
+                                        row: end_row,
+                                        col: end_col,
+                                    },
+                                },
+                            }],
+                            include: Vec::new(),
+                        })
+                        .ok()
+                        .and_then(|res| res.ok())
+                        .and_then(|mut read| read.ranges.pop().map(|r| r.cells))
+                });
 
             for r in row_start..=end_row {
                 for c in col_start..=end_col {
                     let cell_ref = CellRef::new(r, c);
                     let model_cell = sheet.cell(cell_ref);
                     let shown = self.workbook.cell(sheet_id, cell_ref).ok();
+                    let formatted_text = formatted_grid
+                        .as_ref()
+                        .and_then(|rows| rows.get((r - row_start) as usize))
+                        .and_then(|cols| cols.get((c - col_start) as usize))
+                        .map(|cr| cr.display_text.as_str())
+                        .filter(|s| !s.is_empty());
 
                     let (value_kind, display_value) = match model_cell.map(|mc| &mc.value) {
                         None | Some(CellValue::Empty) => {
@@ -262,9 +296,10 @@ impl XlsxEngineSession {
                         Some(CellValue::Text { value }) => {
                             (OfficeCellValueKind::Text, value.clone())
                         }
-                        Some(CellValue::Number { value }) => {
-                            (OfficeCellValueKind::Number, format_number(*value))
-                        }
+                        Some(CellValue::Number { value }) => (
+                            OfficeCellValueKind::Number,
+                            formatted_text.map_or_else(|| format_number(*value), str::to_owned),
+                        ),
                         Some(CellValue::Bool { value }) => (
                             OfficeCellValueKind::Boolean,
                             if *value { "TRUE" } else { "FALSE" }.to_owned(),
@@ -274,7 +309,7 @@ impl XlsxEngineSession {
                         }
                     };
 
-                    let (raw_input, formula) = match shown {
+                    let (mut raw_input, formula) = match shown {
                         Some(edit) if edit.is_formula => (edit.input.clone(), Some(edit.input)),
                         Some(edit) => (edit.input, None),
                         None => (display_value.clone(), None),
@@ -285,6 +320,13 @@ impl XlsxEngineSession {
                         .workbook
                         .selection_formatting(sheet_id, single_range)
                         .ok();
+                    if formula.is_none()
+                        && !display_value.is_empty()
+                        && fmt.as_ref().and_then(|f| f.number_format)
+                            == Some(NumberFormatKind::Date)
+                    {
+                        raw_input = display_value.clone();
+                    }
                     let bold = fmt.as_ref().and_then(|f| f.bold).unwrap_or(false);
                     let italic = fmt.as_ref().and_then(|f| f.italic).unwrap_or(false);
                     let text_color = fmt.as_ref().and_then(|f| f.text_color.clone());
@@ -515,6 +557,11 @@ impl XlsxEngineSession {
                     *target_sheet_index,
                     target_cell_a1,
                 ),
+                OfficeEditOperation::XlsxFillRange {
+                    sheet_index,
+                    source_range_a1,
+                    target_range_a1,
+                } => self.fill_xlsx_range(*sheet_index, source_range_a1, target_range_a1),
                 OfficeEditOperation::XlsxClearRange {
                     sheet_index,
                     range_a1,
@@ -861,6 +908,46 @@ impl XlsxEngineSession {
                         Err(e) => Err(e),
                     }
                 }
+                OfficeEditOperation::XlsxDeleteRows {
+                    sheet_index,
+                    range_a1,
+                } => {
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "deleteRows",
+                                "target": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": clean_range },
+                                },
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                OfficeEditOperation::XlsxDeleteColumns {
+                    sheet_index,
+                    range_a1,
+                } => {
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "deleteColumns",
+                                "target": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": clean_range },
+                                },
+                            }),
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
                 OfficeEditOperation::XlsxSortRange {
                     sheet_index,
                     range_a1,
@@ -870,6 +957,12 @@ impl XlsxEngineSession {
                     let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     self.sort_xlsx_range(*sheet_index, clean_range, *ascending, anchor)
                 }
+                OfficeEditOperation::ReplaceDocumentText {
+                    query,
+                    replacement,
+                    replace_all,
+                    match_case,
+                } => self.replace_xlsx_text(query, replacement, *replace_all, *match_case),
                 _ => Err(Box::new((
                     String::new(),
                     VibexError::validation(
@@ -1124,6 +1217,367 @@ impl XlsxEngineSession {
         )
     }
 
+    fn fill_xlsx_range(
+        &mut self,
+        sheet_index: usize,
+        source_range_a1: &str,
+        target_range_a1: &str,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean_src = strip_sheet_prefix(source_range_a1);
+        let clean_dst = strip_sheet_prefix(target_range_a1);
+        let anchor = format!("sheet-{}:{clean_dst}", sheet_index + 1);
+        let sheet_id_str = self.resolve_sheet_batch_id(sheet_index, &anchor)?;
+        let sheet_id = SheetId(sheet_index as u32);
+
+        let src_raw = CellRange::parse_a1(clean_src).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid source A1 range for auto-fill",
+                ),
+            ))
+        })?;
+        let dst_raw = CellRange::parse_a1(clean_dst).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid target A1 range for auto-fill",
+                ),
+            ))
+        })?;
+
+        let sr1 = src_raw.start.row.min(src_raw.end.row);
+        let sr2 = src_raw.start.row.max(src_raw.end.row);
+        let sc1 = src_raw.start.col.min(src_raw.end.col);
+        let sc2 = src_raw.start.col.max(src_raw.end.col);
+
+        let dr1 = dst_raw.start.row.min(dst_raw.end.row);
+        let dr2 = dst_raw.start.row.max(dst_raw.end.row);
+        let dc1 = dst_raw.start.col.min(dst_raw.end.col);
+        let dc2 = dst_raw.start.col.max(dst_raw.end.col);
+
+        if dr1 != sr1 || dc1 != sc1 || dr2 < sr2 || dc2 < sc2 {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::EDIT_REFUSED,
+                    "Auto-fill target range must start at source top-left and enclose source",
+                ),
+            )));
+        }
+        if dr2 == sr2 && dc2 == sc2 {
+            return Ok((0, 0));
+        }
+        let total_cells = ((dr2 - dr1 + 1) as usize).saturating_mul((dc2 - dc1 + 1) as usize);
+        if total_cells > 10_000 {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                    "Auto-fill range exceeds the 10,000-cell interactive budget",
+                ),
+            )));
+        }
+
+        // Partition lanes into disjoint non-overlapping batch steps so formula/copy lanes
+        // use native `fillRange` (relative reference translation + style tiling) while
+        // smart-series lanes (arithmetic numbers, numbered labels like `Q1` / `Item 01` /
+        // `第1周`, dates, and Chinese/English weekdays & months) combine `setCellInputs` +
+        // `applyFormat` with zero overlapping content claims inside one single-Undo batch.
+        let mut steps = Vec::new();
+        if dr2 > sr2 && dc2 == sc2 {
+            let fill_len = (dr2 - sr2) as usize;
+            let mut lane_tails: Vec<(u32, Option<Vec<String>>)> =
+                Vec::with_capacity((sc2 - sc1 + 1) as usize);
+            for c in sc1..=sc2 {
+                let mut seed = Vec::with_capacity((sr2 - sr1 + 1) as usize);
+                let mut has_formula = false;
+                for r in sr1..=sr2 {
+                    if let Ok(cell_edit) = self.workbook.cell(sheet_id, CellRef::new(r, c)) {
+                        if cell_edit.is_formula || cell_edit.input.trim_start().starts_with('=') {
+                            has_formula = true;
+                            break;
+                        }
+                        seed.push(cell_edit.input);
+                    } else {
+                        seed.push(String::new());
+                    }
+                }
+                let tail = if has_formula {
+                    None
+                } else if seed.len() == 1
+                    && self
+                        .workbook
+                        .selection_formatting(
+                            sheet_id,
+                            CellRange::new(CellRef::new(sr1, c), CellRef::new(sr1, c)),
+                        )
+                        .ok()
+                        .and_then(|f| f.number_format)
+                        == Some(NumberFormatKind::Date)
+                    && let Ok(serial) = seed[0].trim().parse::<f64>()
+                    && serial.is_finite()
+                {
+                    Some(
+                        (1..=fill_len)
+                            .map(|i| format_number(serial + i as f64))
+                            .collect(),
+                    )
+                } else {
+                    compute_smart_series_tail(&seed, fill_len)
+                };
+                lane_tails.push((c, tail));
+            }
+
+            let mut idx = 0;
+            while idx < lane_tails.len() {
+                let c_start = lane_tails[idx].0;
+                if lane_tails[idx].1.is_some() {
+                    let mut end = idx;
+                    while end + 1 < lane_tails.len() && lane_tails[end + 1].1.is_some() {
+                        end += 1;
+                    }
+                    let c_end = lane_tails[end].0;
+                    let run_cols = end - idx + 1;
+                    let mut matrix = vec![Vec::with_capacity(run_cols); fill_len];
+                    for (_, tail_opt) in &lane_tails[idx..=end] {
+                        if let Some(tail) = tail_opt {
+                            for (row_i, val) in tail.iter().enumerate() {
+                                matrix[row_i].push(val.clone());
+                            }
+                        }
+                    }
+                    let src_run_a1 = format_range_a1(sr1, c_start, sr2, c_end);
+                    let tail_run_a1 = format_range_a1(sr2 + 1, c_start, dr2, c_end);
+                    steps.push(json!({
+                        "op": "setCellInputs",
+                        "target": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": tail_run_a1 },
+                        },
+                        "inputs": matrix,
+                    }));
+                    steps.push(json!({
+                        "op": "applyFormat",
+                        "source": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": src_run_a1 },
+                        },
+                        "target": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": tail_run_a1 },
+                        },
+                    }));
+                    idx = end + 1;
+                } else {
+                    let mut end = idx;
+                    while end + 1 < lane_tails.len() && lane_tails[end + 1].1.is_none() {
+                        end += 1;
+                    }
+                    let c_end = lane_tails[end].0;
+                    steps.push(json!({
+                        "op": "fillRange",
+                        "source": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": format_range_a1(sr1, c_start, sr2, c_end) },
+                        },
+                        "target": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": format_range_a1(sr1, c_start, dr2, c_end) },
+                        },
+                    }));
+                    idx = end + 1;
+                }
+            }
+        } else if dc2 > sc2 && dr2 == sr2 {
+            let fill_len = (dc2 - sc2) as usize;
+            let mut lane_tails: Vec<(u32, Option<Vec<String>>)> =
+                Vec::with_capacity((sr2 - sr1 + 1) as usize);
+            for r in sr1..=sr2 {
+                let mut seed = Vec::with_capacity((sc2 - sc1 + 1) as usize);
+                let mut has_formula = false;
+                for c in sc1..=sc2 {
+                    if let Ok(cell_edit) = self.workbook.cell(sheet_id, CellRef::new(r, c)) {
+                        if cell_edit.is_formula || cell_edit.input.trim_start().starts_with('=') {
+                            has_formula = true;
+                            break;
+                        }
+                        seed.push(cell_edit.input);
+                    } else {
+                        seed.push(String::new());
+                    }
+                }
+                let tail = if has_formula {
+                    None
+                } else if seed.len() == 1
+                    && self
+                        .workbook
+                        .selection_formatting(
+                            sheet_id,
+                            CellRange::new(CellRef::new(r, sc1), CellRef::new(r, sc1)),
+                        )
+                        .ok()
+                        .and_then(|f| f.number_format)
+                        == Some(NumberFormatKind::Date)
+                    && let Ok(serial) = seed[0].trim().parse::<f64>()
+                    && serial.is_finite()
+                {
+                    Some(
+                        (1..=fill_len)
+                            .map(|i| format_number(serial + i as f64))
+                            .collect(),
+                    )
+                } else {
+                    compute_smart_series_tail(&seed, fill_len)
+                };
+                lane_tails.push((r, tail));
+            }
+
+            let mut idx = 0;
+            while idx < lane_tails.len() {
+                let r_start = lane_tails[idx].0;
+                if lane_tails[idx].1.is_some() {
+                    let mut end = idx;
+                    while end + 1 < lane_tails.len() && lane_tails[end + 1].1.is_some() {
+                        end += 1;
+                    }
+                    let r_end = lane_tails[end].0;
+                    let matrix: Vec<Vec<String>> = lane_tails[idx..=end]
+                        .iter()
+                        .filter_map(|(_, tail_opt)| tail_opt.clone())
+                        .collect();
+                    let src_run_a1 = format_range_a1(r_start, sc1, r_end, sc2);
+                    let tail_run_a1 = format_range_a1(r_start, sc2 + 1, r_end, dc2);
+                    steps.push(json!({
+                        "op": "setCellInputs",
+                        "target": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": tail_run_a1 },
+                        },
+                        "inputs": matrix,
+                    }));
+                    steps.push(json!({
+                        "op": "applyFormat",
+                        "source": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": src_run_a1 },
+                        },
+                        "target": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": tail_run_a1 },
+                        },
+                    }));
+                    idx = end + 1;
+                } else {
+                    let mut end = idx;
+                    while end + 1 < lane_tails.len() && lane_tails[end + 1].1.is_none() {
+                        end += 1;
+                    }
+                    let r_end = lane_tails[end].0;
+                    steps.push(json!({
+                        "op": "fillRange",
+                        "source": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": format_range_a1(r_start, sc1, r_end, sc2) },
+                        },
+                        "target": {
+                            "sheetId": sheet_id_str,
+                            "range": { "kind": "a1", "a1": format_range_a1(r_start, sc1, r_end, dc2) },
+                        },
+                    }));
+                    idx = end + 1;
+                }
+            }
+        } else {
+            steps.push(json!({
+                "op": "fillRange",
+                "source": {
+                    "sheetId": sheet_id_str,
+                    "range": { "kind": "a1", "a1": format_range_a1(sr1, sc1, sr2, sc2) },
+                },
+                "target": {
+                    "sheetId": sheet_id_str,
+                    "range": { "kind": "a1", "a1": format_range_a1(dr1, dc1, dr2, dc2) },
+                },
+            }));
+        }
+
+        self.run_xlsx_batch_steps(anchor, steps)
+    }
+
+    fn replace_xlsx_text(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        replace_all: bool,
+        match_case: bool,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        if query.is_empty() {
+            return Ok((0, 0));
+        }
+        if replace_all {
+            let sheet_count = self.workbook.sheet_count();
+            let mut steps = Vec::new();
+            for idx in 0..sheet_count {
+                let sheet_id = SheetId(idx as u32);
+                let Ok(sheet) = self.workbook.sheet(sheet_id) else {
+                    continue;
+                };
+                let (total_rows, total_cols) = compute_used_bounds(sheet);
+                if total_rows == 0 || total_cols == 0 {
+                    continue;
+                }
+                let Ok(sheet_id_str) = self.resolve_sheet_batch_id(idx, "workbook") else {
+                    continue;
+                };
+                let range_a1 = format_range_a1(
+                    0,
+                    0,
+                    total_rows.saturating_sub(1),
+                    total_cols.saturating_sub(1),
+                );
+                steps.push(json!({
+                    "op": "replaceText",
+                    "target": {
+                        "sheetId": sheet_id_str,
+                        "range": { "kind": "a1", "a1": range_a1 },
+                    },
+                    "query": query,
+                    "replacement": replacement,
+                    "matchCase": match_case,
+                }));
+            }
+            if steps.is_empty() {
+                return Ok((0, 0));
+            }
+            return self.run_xlsx_batch_steps("workbook".to_owned(), steps);
+        }
+
+        let matches = self.workbook.search_text(query, match_case, Some(1));
+        let Some(first) = matches.first() else {
+            return Ok((0, 0));
+        };
+        let addr = self.workbook.format_address(first.address);
+        let sheet_id = first.address.sheet;
+        let cell_ref = first.address.cell;
+        let cur_input = self
+            .workbook
+            .cell(sheet_id, cell_ref)
+            .map(|e| e.input)
+            .unwrap_or_else(|_| first.text.clone());
+        let Some(updated) =
+            replace_substring_with_case(&cur_input, query, replacement, match_case, false)
+        else {
+            return Ok((0, 0));
+        };
+        self.workbook
+            .edit_cell(sheet_id, cell_ref, &updated, CalculationOptions::default())
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((addr, map_xlsx_error(&e))))
+    }
+
     fn sort_xlsx_range(
         &mut self,
         sheet_index: usize,
@@ -1374,8 +1828,8 @@ fn compute_selection_stats(
 fn parse_number_format_mutation(pattern: &str) -> NumberFormatMutation {
     match pattern.trim() {
         "" | "auto" | "General" => NumberFormatMutation::Automatic,
-        "percent" | "0%" | "0.00%" => NumberFormatMutation::Percent,
-        "date" | "yyyy-mm-dd" => NumberFormatMutation::Date,
+        "percent" => NumberFormatMutation::Percent,
+        "date" => NumberFormatMutation::Date,
         custom => NumberFormatMutation::Custom {
             pattern: custom.to_owned(),
         },
@@ -1396,4 +1850,351 @@ fn strip_sheet_prefix(raw: &str) -> &str {
         .rsplit_once('!')
         .map(|(_, coord)| coord.trim())
         .unwrap_or(trimmed)
+}
+
+fn format_range_a1(r1: u32, c1: u32, r2: u32, c2: u32) -> String {
+    let start = format_a1(r1, c1);
+    if r1 == r2 && c1 == c2 {
+        start
+    } else {
+        format!("{start}:{}", format_a1(r2, c2))
+    }
+}
+
+pub(crate) fn replace_substring_with_case(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+    match_case: bool,
+    replace_all: bool,
+) -> Option<String> {
+    if needle.is_empty() {
+        return None;
+    }
+    if match_case {
+        if !haystack.contains(needle) {
+            return None;
+        }
+        return Some(if replace_all {
+            haystack.replace(needle, replacement)
+        } else {
+            haystack.replacen(needle, replacement, 1)
+        });
+    }
+    let needle_lower = needle.to_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    let mut replaced_any = false;
+    while cursor <= haystack.len() {
+        let rest = &haystack[cursor..];
+        let mut matched_span: Option<(usize, usize)> = None;
+        for (byte_off, _) in rest.char_indices() {
+            let tail = &rest[byte_off..];
+            let mut prefix_bytes = 0usize;
+            let mut matched = true;
+            let mut tail_chars = tail.chars();
+            for n_ch in needle_lower.chars() {
+                let Some(t_ch) = tail_chars.next() else {
+                    matched = false;
+                    break;
+                };
+                prefix_bytes += t_ch.len_utf8();
+                let mut lowered = t_ch.to_lowercase();
+                if lowered.next() != Some(n_ch) || lowered.next().is_some() {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                matched_span = Some((byte_off, prefix_bytes));
+                break;
+            }
+        }
+        let Some((rel_start, match_len)) = matched_span else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..rel_start]);
+        out.push_str(replacement);
+        replaced_any = true;
+        cursor += rel_start + match_len;
+        if !replace_all {
+            out.push_str(&haystack[cursor..]);
+            break;
+        }
+    }
+    replaced_any.then_some(out)
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m, d)
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let m = month;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + i64::from(doe) - 719_468)
+}
+
+fn parse_iso_date_days(raw: &str) -> Option<(i64, char)> {
+    let s = raw.trim();
+    let sep = if s.contains('-') {
+        '-'
+    } else if s.contains('/') {
+        '/'
+    } else {
+        return None;
+    };
+    let mut parts = s.split(sep);
+    let y_s = parts.next()?;
+    let m_s = parts.next()?;
+    let d_s = parts.next()?;
+    if parts.next().is_some() || y_s.len() != 4 || m_s.len() > 2 || d_s.len() > 2 {
+        return None;
+    }
+    let y = y_s.parse::<i32>().ok()?;
+    let m = m_s.parse::<u32>().ok()?;
+    let d = d_s.parse::<u32>().ok()?;
+    days_from_civil(y, m, d).map(|days| (days, sep))
+}
+
+fn split_affix_integer(raw: &str) -> Option<(&str, i64, usize, &str)> {
+    let s = raw.trim();
+    if s.is_empty() || s.parse::<f64>().is_ok() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut last_digit_end = None;
+    let mut last_digit_start = None;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i].is_ascii_digit() {
+            last_digit_end = Some(i + 1);
+            let mut j = i;
+            while j > 0 && bytes[j - 1].is_ascii_digit() {
+                j -= 1;
+            }
+            last_digit_start = Some(j);
+            break;
+        }
+    }
+    let (start, end) = (last_digit_start?, last_digit_end?);
+    let prefix = &s[..start];
+    let digits = &s[start..end];
+    let suffix = &s[end..];
+    if prefix.is_empty() && suffix.is_empty() {
+        return None;
+    }
+    let val = digits.parse::<i64>().ok()?;
+    let pad_width = if digits.starts_with('0') && digits.len() > 1 {
+        digits.len()
+    } else {
+        0
+    };
+    Some((prefix, val, pad_width, suffix))
+}
+
+const CYCLIC_LISTS: &[&[&str]] = &[
+    &["周一", "周二", "周三", "周四", "周五", "周六", "周日"],
+    &[
+        "星期一",
+        "星期二",
+        "星期三",
+        "星期四",
+        "星期五",
+        "星期六",
+        "星期日",
+    ],
+    &[
+        "一月",
+        "二月",
+        "三月",
+        "四月",
+        "五月",
+        "六月",
+        "七月",
+        "八月",
+        "九月",
+        "十月",
+        "十一月",
+        "十二月",
+    ],
+    &["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+    &[
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ],
+    &[
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ],
+    &[
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ],
+];
+
+fn compute_smart_series_tail(seed: &[String], count: usize) -> Option<Vec<String>> {
+    if seed.is_empty() || count == 0 || seed.iter().any(|s| s.trim().is_empty()) {
+        return None;
+    }
+
+    // 1. ISO date series (`YYYY-MM-DD` / `YYYY/MM/DD`), single-cell (+1 day) or multi-cell step.
+    let parsed_dates: Option<Vec<(i64, char)>> =
+        seed.iter().map(|s| parse_iso_date_days(s)).collect();
+    if let Some(dates) = parsed_dates {
+        let sep = dates[0].1;
+        let step = if dates.len() == 1 {
+            1_i64
+        } else {
+            let d = dates[1].0 - dates[0].0;
+            if d == 0 || !dates.windows(2).all(|w| w[1].0 - w[0].0 == d) {
+                return None;
+            }
+            d
+        };
+        let last = dates.last()?.0;
+        let mut out = Vec::with_capacity(count);
+        for k in 1..=count {
+            let (y, m, d) = civil_from_days(last + step * (k as i64));
+            out.push(format!("{y:04}{sep}{m:02}{sep}{d:02}"));
+        }
+        return Some(out);
+    }
+
+    // 2. Weekday & month cyclic lists (Chinese & English).
+    for cycle in CYCLIC_LISTS {
+        let indices: Option<Vec<usize>> = seed
+            .iter()
+            .map(|s| {
+                let t = s.trim();
+                cycle.iter().position(|entry| entry.eq_ignore_ascii_case(t))
+            })
+            .collect();
+        if let Some(idxs) = indices {
+            let n = cycle.len() as isize;
+            let step = if idxs.len() == 1 {
+                1_isize
+            } else {
+                let diff = (idxs[1] as isize - idxs[0] as isize).rem_euclid(n);
+                if diff == 0
+                    || !idxs
+                        .windows(2)
+                        .all(|w| (w[1] as isize - w[0] as isize).rem_euclid(n) == diff)
+                {
+                    continue;
+                }
+                diff
+            };
+            let last = *idxs.last()? as isize;
+            let mut out = Vec::with_capacity(count);
+            for k in 1..=count {
+                let next_idx = (last + step * (k as isize)).rem_euclid(n) as usize;
+                out.push(cycle[next_idx].to_owned());
+            }
+            return Some(out);
+        }
+    }
+
+    // 3. Multi-cell pure numeric arithmetic progression (`[1, 2] -> 3, 4, 5`; `[10, 20] -> 30, 40`).
+    if seed.len() >= 2 {
+        let nums: Option<Vec<f64>> = seed
+            .iter()
+            .map(|s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite()))
+            .collect();
+        if let Some(vals) = nums {
+            let step = vals[1] - vals[0];
+            if step.abs() > 1e-12
+                && vals
+                    .windows(2)
+                    .all(|w| ((w[1] - w[0]) - step).abs() <= 1e-9)
+            {
+                let last = *vals.last()?;
+                let mut out = Vec::with_capacity(count);
+                for k in 1..=count {
+                    let raw_v = last + step * (k as f64);
+                    let clean_v = (raw_v * 1_000_000_000.0).round() / 1_000_000_000.0;
+                    out.push(format_number(clean_v));
+                }
+                return Some(out);
+            }
+        }
+    }
+
+    // 4. Prefixed/suffixed numbered text label (`Q1`, `Item 01`, `第1周`, `Task 2, Task 4`).
+    let affixes: Option<Vec<(&str, i64, usize, &str)>> =
+        seed.iter().map(|s| split_affix_integer(s)).collect();
+    if let Some(items) = affixes {
+        let (prefix, _, pad_w, suffix) = items[0];
+        if items
+            .iter()
+            .all(|&(p, _, _, sx)| p == prefix && sx == suffix)
+        {
+            let step = if items.len() == 1 {
+                1_i64
+            } else {
+                let d = items[1].1 - items[0].1;
+                if d == 0 || !items.windows(2).all(|w| w[1].1 - w[0].1 == d) {
+                    return None;
+                }
+                d
+            };
+            let last_n = items.last()?.1;
+            let mut out = Vec::with_capacity(count);
+            for k in 1..=count {
+                let next_n = (last_n + step * (k as i64)).max(0);
+                if pad_w > 0 {
+                    out.push(format!("{prefix}{next_n:0pad_w$}{suffix}"));
+                } else {
+                    out.push(format!("{prefix}{next_n}{suffix}"));
+                }
+            }
+            return Some(out);
+        }
+    }
+
+    None
 }

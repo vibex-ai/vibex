@@ -1299,3 +1299,204 @@ fn non_paraid_docx_table_indexing_alignment_row_ops_and_xlsx_clear_range_work() 
         Some("Item")
     );
 }
+
+#[test]
+fn xlsx_smart_fill_pptx_shape_slide_ops_docx_table_list_and_cross_suite_replace_work() {
+    // 1. XLSX Smart Fill (formulas + arithmetic progression + numbered labels + ISO dates + weekdays)
+    let mut wb =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Xlsx, None, None).unwrap();
+    let v0 = wb.snapshot().unwrap().doc_version;
+    let seeded = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v0,
+            operations: vec![
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "F1".to_owned(),
+                    input: "3".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetRangeInputs {
+                    sheet_index: 0,
+                    range_a1: "A1:E2".to_owned(),
+                    inputs: vec![
+                        vec![
+                            "第1周".to_owned(),
+                            "10".to_owned(),
+                            "=B1*$F$1".to_owned(),
+                            "2026-05-30".to_owned(),
+                            "周六".to_owned(),
+                        ],
+                        vec![
+                            "第2周".to_owned(),
+                            "20".to_owned(),
+                            "=B2*$F$1".to_owned(),
+                            "2026-05-31".to_owned(),
+                            "周日".to_owned(),
+                        ],
+                    ],
+                },
+                OfficeEditOperation::XlsxSetRangeNumberFormat {
+                    sheet_index: 0,
+                    range_a1: "D1:D2".to_owned(),
+                    format_pattern: "yyyy-mm-dd".to_owned(),
+                },
+            ],
+        })
+        .unwrap();
+    assert!(seeded.applied);
+
+    let filled = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: seeded.doc_version,
+            operations: vec![OfficeEditOperation::XlsxFillRange {
+                sheet_index: 0,
+                source_range_a1: "A1:E2".to_owned(),
+                target_range_a1: "A1:E4".to_owned(),
+            }],
+        })
+        .unwrap();
+    assert!(filled.applied);
+    let vp = wb.read_xlsx_viewport(0, 0, 0, 10, 8, None).unwrap();
+    let val_at = |a1: &str| {
+        vp.cells
+            .iter()
+            .find(|c| c.a1 == a1)
+            .map(|c| c.display_value.as_str())
+    };
+    assert_eq!(val_at("A3"), Some("第3周"));
+    assert_eq!(val_at("A4"), Some("第4周"));
+    assert_eq!(val_at("B3"), Some("30"));
+    assert_eq!(val_at("B4"), Some("40"));
+    assert_eq!(val_at("C3"), Some("90"));
+    assert_eq!(val_at("C4"), Some("120"));
+    assert_eq!(val_at("D3"), Some("2026-06-01"));
+    assert_eq!(val_at("D4"), Some("2026-06-02"));
+    assert_eq!(val_at("E3"), Some("周一"));
+    assert_eq!(val_at("E4"), Some("周二"));
+
+    // Replace text across workbook & delete row
+    let replaced_xlsx = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: filled.doc_version,
+            operations: vec![
+                OfficeEditOperation::ReplaceDocumentText {
+                    query: "周".to_owned(),
+                    replacement: "阶段".to_owned(),
+                    replace_all: true,
+                    match_case: false,
+                },
+                OfficeEditOperation::XlsxDeleteRows {
+                    sheet_index: 0,
+                    range_a1: "A4".to_owned(),
+                },
+            ],
+        })
+        .unwrap();
+    assert!(replaced_xlsx.applied);
+    let vp2 = wb.read_xlsx_viewport(0, 0, 0, 10, 8, None).unwrap();
+    assert_eq!(
+        vp2.cells
+            .iter()
+            .find(|c| c.a1 == "A3")
+            .map(|c| c.display_value.as_str()),
+        Some("第3阶段")
+    );
+    assert!(!vp2.cells.iter().any(|c| c.a1 == "A4"));
+
+    // 2. DOCX table insertion, column add/delete, list toggle, and document replace
+    let mut doc =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Docx, None, None).unwrap();
+    let dv0 = doc.snapshot().unwrap().doc_version;
+    let d_ed = doc
+        .apply_edits(&OfficeEditRequest {
+            expect_version: dv0,
+            operations: vec![
+                OfficeEditOperation::DocxReplaceParagraphText {
+                    paragraph_index: 0,
+                    text: "Project Alpha milestone".to_owned(),
+                },
+                OfficeEditOperation::DocxToggleList {
+                    anchor: "p0".to_owned(),
+                    ordered: false,
+                },
+                OfficeEditOperation::DocxInsertTable {
+                    after_anchor: "p0".to_owned(),
+                    rows: 2,
+                    cols: 2,
+                },
+                OfficeEditOperation::DocxAddTableColumn {
+                    table_anchor: "table:0".to_owned(),
+                    after_col: None,
+                },
+                OfficeEditOperation::ReplaceDocumentText {
+                    query: "alpha".to_owned(),
+                    replacement: "Omega".to_owned(),
+                    replace_all: true,
+                    match_case: false,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(d_ed.applied);
+    let md = doc.export_markdown().unwrap();
+    assert!(md.contains("• Project Omega milestone"), "markdown: {md}");
+    assert!(md.contains("列 3"), "markdown: {md}");
+
+    // 3. PPTX shape duplication, layering, slide reorder, and presentation replace
+    let mut deck =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Pptx, None, None).unwrap();
+    let pv0 = deck.snapshot().unwrap().doc_version;
+    let p1 = deck
+        .apply_edits(&OfficeEditRequest {
+            expect_version: pv0,
+            operations: vec![
+                OfficeEditOperation::PptxAddPresetShape {
+                    slide_index: 0,
+                    geometry: "roundRect".to_owned(),
+                    text: Some("Draft Strategy".to_owned()),
+                    fill_color: Some("#EEF2FF".to_owned()),
+                },
+                OfficeEditOperation::PptxInsertSlide { index: 1 },
+            ],
+        })
+        .unwrap();
+    assert!(p1.applied);
+    let rendered = deck
+        .render_target(&OfficeRenderTarget::PptxSlide { slide_index: 0 }, 1.0)
+        .unwrap();
+    let shape_anchor = &rendered.interactive_boxes.last().unwrap().anchor;
+    let shape_id = shape_anchor
+        .rsplit_once("/shape-")
+        .map(|(_, id)| id.to_owned())
+        .unwrap();
+    let p2 = deck
+        .apply_edits(&OfficeEditRequest {
+            expect_version: p1.doc_version,
+            operations: vec![
+                OfficeEditOperation::PptxDuplicateShape {
+                    slide_index: 0,
+                    shape_id: shape_id.clone(),
+                },
+                OfficeEditOperation::PptxReorderShape {
+                    slide_index: 0,
+                    shape_id,
+                    to_front: false,
+                },
+                OfficeEditOperation::ReplaceDocumentText {
+                    query: "Draft".to_owned(),
+                    replacement: "Approved".to_owned(),
+                    replace_all: true,
+                    match_case: false,
+                },
+                OfficeEditOperation::PptxMoveSlide {
+                    from_index: 0,
+                    to_index: 1,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(p2.applied);
+    let hits = deck.search("Approved Strategy", false, 10).unwrap();
+    assert_eq!(hits.hits.len(), 2);
+    assert!(hits.hits.iter().all(|h| h.anchor.starts_with("slide-2/")));
+}

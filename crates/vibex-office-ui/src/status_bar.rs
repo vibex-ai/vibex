@@ -780,6 +780,42 @@ fn render_edit_mode_pod(
                 ));
 
             if slide_total > 1 {
+                if slide_idx > 0 {
+                    let b_up = Arc::clone(&bridge);
+                    author_well = author_well.child(pod_icon_btn_with_tip(
+                        icons::chevron_up(),
+                        locale.tr("Move slide up", "上移幻灯片", "上移投影片"),
+                        false,
+                        snap.busy,
+                        theme,
+                        move || {
+                            b_up.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::PptxMoveSlide {
+                                    from_index: slide_idx,
+                                    to_index: slide_idx - 1,
+                                },
+                            ]));
+                        },
+                    ));
+                }
+                if slide_idx + 1 < slide_total {
+                    let b_down = Arc::clone(&bridge);
+                    author_well = author_well.child(pod_icon_btn_with_tip(
+                        icons::chevron_down(),
+                        locale.tr("Move slide down", "下移幻灯片", "下移投影片"),
+                        false,
+                        snap.busy,
+                        theme,
+                        move || {
+                            b_down.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::PptxMoveSlide {
+                                    from_index: slide_idx,
+                                    to_index: slide_idx + 1,
+                                },
+                            ]));
+                        },
+                    ));
+                }
                 let b_del = Arc::clone(&bridge);
                 author_well = author_well.child(pod_icon_btn(
                     icons::trash(),
@@ -961,9 +997,45 @@ fn render_edit_mode_pod(
 
             let b_ins = Arc::clone(&bridge);
             let a_ins = para_anchor.clone();
+            let b_bull = Arc::clone(&bridge);
+            let a_bull = para_anchor.clone();
+            let b_num = Arc::clone(&bridge);
+            let a_num = para_anchor.clone();
+            let b_tbl = Arc::clone(&bridge);
+            let a_tbl = para_anchor.clone();
             let b_del_p = Arc::clone(&bridge);
             let a_del_p = para_anchor;
             let struct_well = sub_well(theme)
+                .child(pod_text_btn(
+                    locale.tr("• List", "• 列表", "• 清單"),
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_bull.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxToggleList {
+                                anchor: a_bull.clone(),
+                                ordered: false,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("1. List", "1. 编号", "1. 編號"),
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_num.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxToggleList {
+                                anchor: a_num.clone(),
+                                ordered: true,
+                            },
+                        ]));
+                    },
+                ))
                 .child(pod_text_btn(
                     locale.tr("Paragraph", "插段落", "插段落"),
                     Some(icons::plus()),
@@ -976,6 +1048,22 @@ fn render_edit_mode_pod(
                                 after_anchor: a_ins.clone(),
                                 text: "新段落内容".to_owned(),
                                 style_id: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Table", "插表格", "插表格"),
+                    Some(icons::calendar_grid()),
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_tbl.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxInsertTable {
+                                after_anchor: a_tbl.clone(),
+                                rows: 3,
+                                cols: 3,
                             },
                         ]));
                     },
@@ -1025,7 +1113,7 @@ fn render_edit_mode_pod(
             let b_wrap = Arc::clone(&bridge);
             let r_wrap = range_a1.clone();
 
-            let style_well = sub_well(theme)
+            let mut style_well = sub_well(theme)
                 .child(pod_monogram_btn(
                     "B",
                     true,
@@ -1135,23 +1223,121 @@ fn render_edit_mode_pod(
                     },
                 ));
 
-            let mut num_well = sub_well(theme).child(pod_text_btn(
-                locale.tr("Format ▾", "数值格式 ▾", "數值格式 ▾"),
-                None,
-                dock_popover.get() == OfficeDockPopover::XlsxNumberFormat,
-                snap.busy,
-                theme,
-                move || {
-                    toggle_dock_popover(
-                        dock_popover,
-                        OfficeDockPopover::XlsxNumberFormat,
-                        ai_popover_open,
-                        note_popover_open,
-                    );
-                },
-            ));
+            let cur_align = cell_state.and_then(|c| c.horizontal_align.as_deref());
+            for (align_key, align_lbl) in [
+                ("left", locale.tr("L", "左", "左")),
+                ("center", locale.tr("C", "中", "中")),
+                ("right", locale.tr("R", "右", "右")),
+            ] {
+                let b_al = Arc::clone(&bridge);
+                let r_al = range_a1.clone();
+                let ak = align_key.to_owned();
+                let is_active = cur_align == Some(align_key);
+                style_well = style_well.child(pod_text_btn(
+                    align_lbl,
+                    None,
+                    is_active,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_al.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r_al.clone(),
+                                bold: None,
+                                italic: None,
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: Some(ak.clone()),
+                                wrap_text: None,
+                            },
+                        ]));
+                    },
+                ));
+            }
 
-            if range_a1.contains(':') {
+            let b_autosum = Arc::clone(&bridge);
+            let sum_plan = {
+                let sel_anchor = snap.selection.as_ref().map(|s| s.anchor.as_str());
+                let vp_opt = snap.xlsx_viewport.as_ref();
+                crate::xlsx_grid::plan_xlsx_autosum(sel_anchor, |r, c| {
+                    vp_opt.is_some_and(|vp| {
+                        vp.cells.iter().any(|cell| {
+                            cell.row == r
+                                && cell.col == c
+                                && cell.value_kind == vibex_core::OfficeCellValueKind::Number
+                        })
+                    })
+                })
+            };
+            let sheet_name_for_sum = snap
+                .xlsx_viewport
+                .as_ref()
+                .map(|v| v.sheet_name.clone())
+                .unwrap_or_else(|| "Sheet1".to_owned());
+
+            let mut num_well = sub_well(theme)
+                .child(pod_text_btn(
+                    locale.tr("Format ▾", "数值格式 ▾", "數值格式 ▾"),
+                    None,
+                    dock_popover.get() == OfficeDockPopover::XlsxNumberFormat,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::XlsxNumberFormat,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Σ Sum", "Σ 求和", "Σ 加總"),
+                    None,
+                    false,
+                    snap.busy || sum_plan.is_none(),
+                    theme,
+                    move || {
+                        if let Some((dest_a1, formula)) = sum_plan.clone() {
+                            b_autosum.send(OfficeUiCommand::SelectAnchor {
+                                anchor: format!("{sheet_name_for_sum}!{dest_a1}"),
+                                label: dest_a1.clone(),
+                                formula_or_raw: Some(formula.clone()),
+                                editable: true,
+                            });
+                            b_autosum.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::XlsxSetCellInput {
+                                    sheet_index: sheet_idx,
+                                    cell_a1: dest_a1,
+                                    input: formula,
+                                },
+                            ]));
+                        }
+                    },
+                ));
+
+            let is_merged = cell_state.is_some_and(|c| c.merge_span.is_some());
+            if is_merged {
+                let b_unmerge = Arc::clone(&bridge);
+                let r_unmerge = range_a1.clone();
+                num_well = num_well.child(pod_text_btn(
+                    locale.tr("Unmerge", "取消合并", "取消合併"),
+                    None,
+                    true,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_unmerge.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxUnmergeCells {
+                                sheet_index: sheet_idx,
+                                range_a1: r_unmerge.clone(),
+                            },
+                        ]));
+                    },
+                ));
+            } else if range_a1.contains(':') {
                 let b_merge = Arc::clone(&bridge);
                 let r_merge = range_a1.clone();
                 num_well = num_well.child(pod_text_btn(
@@ -1369,6 +1555,24 @@ pub fn render_dock_popover_overlay(
                     ]));
                 }));
             }
+            let b_pb = Arc::clone(&bridge);
+            let a_pb = anchor;
+            col = col.child(popover_item_btn(
+                locale.tr(
+                    "Insert page break",
+                    "在此后插入分页符",
+                    "在此後插入分頁符號",
+                ),
+                theme,
+                move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b_pb.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::DocxInsertPageBreak {
+                            after_anchor: a_pb.clone(),
+                        },
+                    ]));
+                },
+            ));
             col.into_element()
         }
         OfficeDockPopover::XlsxFillColor => {
@@ -1506,12 +1710,18 @@ pub fn render_dock_popover_overlay(
             let next_filter = !snap.auto_filter_enabled;
             let b_row = Arc::clone(&bridge);
             let r_row = range_a1.clone();
+            let b_row_after = Arc::clone(&bridge);
+            let r_row_after = range_a1.clone();
+            let b_del_row = Arc::clone(&bridge);
+            let r_del_row = range_a1.clone();
             let b_col = Arc::clone(&bridge);
             let r_col = range_a1.clone();
+            let b_del_col = Arc::clone(&bridge);
+            let r_del_col = range_a1.clone();
             let b_clr = bridge;
             let r_clr = range_a1;
 
-            popover_card_shell(216.0, theme)
+            popover_card_shell(224.0, theme)
                 .child(popover_item_btn(
                     locale.tr(
                         "Clear selected cells (Del)",
@@ -1590,6 +1800,33 @@ pub fn render_dock_popover_overlay(
                     },
                 ))
                 .child(popover_item_btn(
+                    locale.tr("Insert row below", "在下方插入一行", "在下方插入一列"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_row_after.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxInsertRows {
+                                sheet_index: sheet_idx,
+                                range_a1: r_row_after.clone(),
+                                before: false,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Delete selected rows", "删除所选整行", "刪除所選整列"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_del_row.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxDeleteRows {
+                                sheet_index: sheet_idx,
+                                range_a1: r_del_row.clone(),
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
                     locale.tr("Insert column left", "在左侧插入一列", "在左側插入一欄"),
                     theme,
                     move || {
@@ -1599,6 +1836,19 @@ pub fn render_dock_popover_overlay(
                                 sheet_index: sheet_idx,
                                 range_a1: r_col.clone(),
                                 before: true,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Delete selected columns", "删除所选整列", "刪除所選整欄"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_del_col.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxDeleteColumns {
+                                sheet_index: sheet_idx,
+                                range_a1: r_del_col.clone(),
                             },
                         ]));
                     },

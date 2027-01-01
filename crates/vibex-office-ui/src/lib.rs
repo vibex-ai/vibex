@@ -229,6 +229,8 @@ fn mount_office_workbench_tree(
     let formula_editing = signal(false);
     let formula_draft = signal(String::new());
     let pending_xlsx_cut = signal(None::<PendingXlsxCut>);
+    let replace_open = signal(false);
+    let replace_draft = signal(String::new());
     let notes_editing = signal(false);
     let notes_draft = signal(String::new());
     let sheet_renaming = signal(None::<usize>);
@@ -588,8 +590,285 @@ fn mount_office_workbench_tree(
         let b = Arc::clone(&bridge);
         on_key("mod+f", move |_| {
             let currently_open = snapshot.with_untracked(|s| s.find_open);
+            if currently_open {
+                replace_open.set(false);
+            }
             b.send(OfficeUiCommand::SetFindOpen(!currently_open));
         });
+    }
+    for replace_key in ["ctrl+h", "alt+mod+f"] {
+        let b = Arc::clone(&bridge);
+        on_key(replace_key, move |_| {
+            replace_open.set(true);
+            b.send(OfficeUiCommand::SetFindOpen(true));
+        });
+    }
+    // Cross-suite typography shortcuts (`Mod+B` Bold, `Mod+I` Italic, `Mod+U` Underline)
+    // across XLSX cells/ranges, DOCX paragraphs, and PPTX shapes.
+    for (fmt_key, mark_kind) in [("mod+b", 0u8), ("mod+i", 1u8), ("mod+u", 2u8)] {
+        let b = Arc::clone(&bridge);
+        on_key_with(
+            fmt_key,
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                repeat: false,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if any_text_editor_active() || snapshot.with_untracked(|s| s.find_open) {
+                    return;
+                }
+                let op = snapshot.with_untracked(|s| {
+                    let doc = s.document.as_ref()?;
+                    if !doc.access_mode.allows_in_place_save()
+                        || s.effective_interaction_mode() != OfficeInteractionMode::Edit
+                    {
+                        return None;
+                    }
+                    match doc.engine {
+                        OfficeEngineFamily::Xlsx => {
+                            if mark_kind == 2 {
+                                return None;
+                            }
+                            let range_a1 = active_xlsx_range_a1(s);
+                            let (r1, c1, _, _) = s
+                                .selection
+                                .as_ref()
+                                .and_then(|sel| parse_a1_range_zero_based(&sel.anchor))
+                                .unwrap_or((0, 0, 0, 0));
+                            let cur_cell = s.xlsx_viewport.as_ref().and_then(|vp| {
+                                vp.cells.iter().find(|c| c.row == r1 && c.col == c1)
+                            });
+                            let cur_bold = cur_cell.is_some_and(|c| c.bold);
+                            let cur_italic = cur_cell.is_some_and(|c| c.italic);
+                            Some(OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: s.active_sheet_index,
+                                range_a1,
+                                bold: (mark_kind == 0).then_some(!cur_bold),
+                                italic: (mark_kind == 1).then_some(!cur_italic),
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: None,
+                                wrap_text: None,
+                            })
+                        }
+                        OfficeEngineFamily::Docx => {
+                            let sel_anchor = s
+                                .selection
+                                .as_ref()
+                                .map(|sel| sel.anchor.as_str())
+                                .unwrap_or("p0");
+                            let para_block = s.outline.as_ref().and_then(|o| {
+                                o.docx_blocks.iter().find_map(|blk| match blk {
+                                    vibex_core::OfficeDocxFlowBlock::Paragraph {
+                                        anchor,
+                                        bold,
+                                        italic,
+                                        underline,
+                                        ..
+                                    } if anchor == sel_anchor => {
+                                        Some((anchor.clone(), *bold, *italic, *underline))
+                                    }
+                                    _ => None,
+                                })
+                            });
+                            let (anchor, cur_b, cur_i, cur_u) = para_block
+                                .unwrap_or_else(|| (sel_anchor.to_owned(), false, false, false));
+                            Some(OfficeEditOperation::DocxFormatParagraph {
+                                anchor,
+                                bold: (mark_kind == 0).then_some(!cur_b),
+                                italic: (mark_kind == 1).then_some(!cur_i),
+                                underline: (mark_kind == 2).then_some(!cur_u),
+                                strike: None,
+                                alignment: None,
+                            })
+                        }
+                        OfficeEngineFamily::Pptx => {
+                            let sel = s.selection.as_ref()?;
+                            let shape_id = extract_shape_id(&sel.anchor)?;
+                            let hit = s
+                                .rendered_pages
+                                .iter()
+                                .find(|p| p.index == s.active_page_or_slide)
+                                .and_then(|p| {
+                                    p.interactive_boxes.iter().find(|h| h.anchor == sel.anchor)
+                                });
+                            let cur_b = hit.is_some_and(|h| h.bold);
+                            let cur_i = hit.is_some_and(|h| h.italic);
+                            Some(OfficeEditOperation::PptxPatchShapeStyle {
+                                slide_index: s.active_page_or_slide,
+                                shape_id,
+                                font_size_pt: None,
+                                bold: (mark_kind == 0).then_some(!cur_b),
+                                italic: (mark_kind == 1).then_some(!cur_i),
+                                underline: (mark_kind == 2).then_some(true),
+                                text_color: None,
+                                fill_color: None,
+                                alignment: None,
+                            })
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(op) = op {
+                    b.send(OfficeUiCommand::ApplyEdits(vec![op]));
+                }
+            },
+        );
+    }
+    // `Mod+D`: Excel Fill Down (`XlsxFillRange`), or PowerPoint Duplicate Shape / Duplicate Slide!
+    {
+        let b = Arc::clone(&bridge);
+        on_key_with(
+            "mod+d",
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                repeat: false,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if any_text_editor_active() || snapshot.with_untracked(|s| s.find_open) {
+                    return;
+                }
+                let action = snapshot.with_untracked(|s| {
+                    let doc = s.document.as_ref()?;
+                    if !doc.access_mode.allows_in_place_save()
+                        || s.effective_interaction_mode() != OfficeInteractionMode::Edit
+                    {
+                        return None;
+                    }
+                    match doc.engine {
+                        OfficeEngineFamily::Xlsx => {
+                            let sel_anchor = s.selection.as_ref().map(|sel| sel.anchor.as_str());
+                            let (src_a1, dst_a1) =
+                                crate::xlsx_grid::plan_xlsx_shortcut_fill(sel_anchor, false)?;
+                            Some(OfficeEditOperation::XlsxFillRange {
+                                sheet_index: s.active_sheet_index,
+                                source_range_a1: src_a1,
+                                target_range_a1: dst_a1,
+                            })
+                        }
+                        OfficeEngineFamily::Pptx => {
+                            if let Some(sel) = s.selection.as_ref()
+                                && let Some(shape_id) = extract_shape_id(&sel.anchor)
+                            {
+                                Some(OfficeEditOperation::PptxDuplicateShape {
+                                    slide_index: s.active_page_or_slide,
+                                    shape_id,
+                                })
+                            } else {
+                                Some(OfficeEditOperation::PptxDuplicateSlide {
+                                    slide_index: s.active_page_or_slide,
+                                })
+                            }
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(op) = action {
+                    pending_xlsx_cut.set(None);
+                    b.send(OfficeUiCommand::ApplyEdits(vec![op]));
+                }
+            },
+        );
+    }
+    // `Mod+R`: Excel Fill Right (`XlsxFillRange`).
+    {
+        let b = Arc::clone(&bridge);
+        on_key_with(
+            "mod+r",
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                repeat: false,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if any_text_editor_active() || snapshot.with_untracked(|s| s.find_open) {
+                    return;
+                }
+                let op = snapshot.with_untracked(|s| {
+                    let doc = s.document.as_ref()?;
+                    if doc.engine != OfficeEngineFamily::Xlsx
+                        || !doc.access_mode.allows_in_place_save()
+                        || s.effective_interaction_mode() != OfficeInteractionMode::Edit
+                    {
+                        return None;
+                    }
+                    let sel_anchor = s.selection.as_ref().map(|sel| sel.anchor.as_str());
+                    let (src_a1, dst_a1) =
+                        crate::xlsx_grid::plan_xlsx_shortcut_fill(sel_anchor, true)?;
+                    Some(OfficeEditOperation::XlsxFillRange {
+                        sheet_index: s.active_sheet_index,
+                        source_range_a1: src_a1,
+                        target_range_a1: dst_a1,
+                    })
+                });
+                if let Some(op) = op {
+                    pending_xlsx_cut.set(None);
+                    b.send(OfficeUiCommand::ApplyEdits(vec![op]));
+                }
+            },
+        );
+    }
+    // `Alt+=`: Excel AutoSum (`=SUM(...)`).
+    {
+        let b = Arc::clone(&bridge);
+        on_key_with(
+            "alt+=",
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                repeat: false,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if any_text_editor_active() || snapshot.with_untracked(|s| s.find_open) {
+                    return;
+                }
+                let sum_op = snapshot.with_untracked(|s| {
+                    let doc = s.document.as_ref()?;
+                    if doc.engine != OfficeEngineFamily::Xlsx
+                        || !doc.access_mode.allows_in_place_save()
+                        || s.effective_interaction_mode() != OfficeInteractionMode::Edit
+                    {
+                        return None;
+                    }
+                    let sel_anchor = s.selection.as_ref().map(|sel| sel.anchor.as_str());
+                    let vp = s.xlsx_viewport.as_ref();
+                    let (dest_a1, formula) =
+                        crate::xlsx_grid::plan_xlsx_autosum(sel_anchor, |r, c| {
+                            vp.is_some_and(|v| {
+                                v.cells.iter().any(|cell| {
+                                    cell.row == r
+                                        && cell.col == c
+                                        && cell.value_kind
+                                            == vibex_core::OfficeCellValueKind::Number
+                                })
+                            })
+                        })?;
+                    let sheet_name = vp
+                        .map(|v| v.sheet_name.clone())
+                        .unwrap_or_else(|| "Sheet1".to_owned());
+                    Some((s.active_sheet_index, sheet_name, dest_a1, formula))
+                });
+                if let Some((sheet_index, sheet_name, dest_a1, formula)) = sum_op {
+                    pending_xlsx_cut.set(None);
+                    b.send(OfficeUiCommand::SelectAnchor {
+                        anchor: format!("{sheet_name}!{dest_a1}"),
+                        label: dest_a1.clone(),
+                        formula_or_raw: Some(formula.clone()),
+                        editable: true,
+                    });
+                    b.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxSetCellInput {
+                            sheet_index,
+                            cell_a1: dest_a1,
+                            input: formula,
+                        },
+                    ]));
+                }
+            },
+        );
     }
     {
         let b = Arc::clone(&bridge);
@@ -884,6 +1163,7 @@ fn mount_office_workbench_tree(
                     OfficePptxViewLayout::SingleSlide,
                 ));
             } else if snapshot.with_untracked(|s| s.find_open) {
+                replace_open.set(false);
                 b.send(OfficeUiCommand::SetFindOpen(false));
             } else if pending_xlsx_cut.get_untracked().is_some() {
                 pending_xlsx_cut.set(None);
@@ -959,7 +1239,13 @@ fn mount_office_workbench_tree(
                 ));
             }
             if snap.find_open {
-                top_stack = top_stack.child(render_find_bar(&snap, theme, Arc::clone(&b_top)));
+                top_stack = top_stack.child(render_find_bar(
+                    &snap,
+                    replace_open,
+                    replace_draft,
+                    theme,
+                    Arc::clone(&b_top),
+                ));
             }
             top_stack.into_element()
         }))

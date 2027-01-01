@@ -893,6 +893,235 @@ pub fn compute_range_overlay_rect(
     })
 }
 
+/// Active interactive bottom-right Fill Handle drag state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveFillDrag {
+    source_bounds: (u32, u32, u32, u32),
+    target_bounds: (u32, u32, u32, u32),
+    moved: bool,
+}
+
+pub fn format_zero_based_range_a1(r1: u32, c1: u32, r2: u32, c2: u32) -> String {
+    let start = format!("{}{}", col_index_to_letters(c1), r1 + 1);
+    if r1 == r2 && c1 == c2 {
+        start
+    } else {
+        format!("{start}:{}{}", col_index_to_letters(c2), r2 + 1)
+    }
+}
+
+/// Computes the exact body-relative `(x, y)` coordinates of the bottom-right
+/// Excel Fill Handle corner for `bounds = (r1, c1, r2, c2)`, returning `None`
+/// whenever the bottom-right cell `(r2, c2)` is scrolled off-screen or hidden
+/// under frozen columns.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_fill_handle_corner(
+    bounds: (u32, u32, u32, u32),
+    col_start: u32,
+    row_h: f32,
+    lead_width: f32,
+    frozen_local_cols: usize,
+    widths: &[f32],
+    scroll_x: f32,
+    scroll_y: f32,
+    table_w: f32,
+    table_h: f32,
+) -> Option<(f32, f32)> {
+    let (_r1, _c1, r2, c2) = bounds;
+    if c2 < col_start {
+        return None;
+    }
+    let lc = (c2 - col_start) as usize;
+    if lc >= widths.len() {
+        return None;
+    }
+    let fixed_n = frozen_local_cols.min(widths.len());
+    let fixed_w: f32 = widths[..fixed_n].iter().copied().sum();
+    let min_x = if lc < fixed_n {
+        lead_width
+    } else {
+        lead_width + fixed_w
+    };
+    let right_x = if lc < fixed_n {
+        lead_width + widths[..=lc].iter().copied().sum::<f32>()
+    } else {
+        lead_width + fixed_w + widths[fixed_n..=lc].iter().copied().sum::<f32>() - scroll_x
+    };
+    let bottom_y = ((r2 + 1) as f32) * row_h - scroll_y;
+    let body_h = (table_h - HEADER_HEIGHT_PX).max(0.0);
+    if right_x <= min_x + 4.0 || (table_w > 0.0 && right_x > table_w - 2.0) {
+        return None;
+    }
+    if bottom_y <= 4.0 || (table_h > HEADER_HEIGHT_PX && bottom_y > body_h - 2.0) {
+        return None;
+    }
+    Some((right_x, bottom_y))
+}
+
+/// Computes the axis-locked Excel Fill Handle target `(r1, c1, target_r2, target_c2)`
+/// from pointer `(dx, dy)` drag displacement relative to the source bottom-right corner.
+pub fn compute_fill_handle_drag_target(
+    source_bounds: (u32, u32, u32, u32),
+    delta: (f32, f32),
+    col_start: u32,
+    row_h: f32,
+    widths: &[f32],
+) -> (u32, u32, u32, u32) {
+    let (r1, c1, r2, c2) = source_bounds;
+    let (dx, dy) = delta;
+    if dx <= 4.0 && dy <= 4.0 {
+        return source_bounds;
+    }
+    if dy >= dx {
+        let step_h = row_h.max(12.0);
+        let extra_rows = ((dy + step_h * 0.45) / step_h).floor().max(0.0) as u32;
+        (
+            r1,
+            c1,
+            r2.saturating_add(extra_rows).min(XLSX_MAX_ROW_INDEX),
+            c2,
+        )
+    } else {
+        let mut target_c2 = c2;
+        let mut acc_w = 0.0_f32;
+        let start_next = c2.saturating_add(1);
+        for next_col in start_next..=start_next.saturating_add(128).min(XLSX_MAX_COL_INDEX) {
+            let col_w = if next_col >= col_start {
+                widths
+                    .get((next_col - col_start) as usize)
+                    .copied()
+                    .unwrap_or(104.0)
+            } else {
+                104.0
+            }
+            .max(MIN_COL_WIDTH_PX);
+            if dx > acc_w + col_w * 0.45 {
+                target_c2 = next_col;
+                acc_w += col_w;
+            } else {
+                break;
+            }
+        }
+        (r1, c1, r2, target_c2)
+    }
+}
+
+/// Computes the destination end row when double-clicking the Fill Handle:
+/// inspects the left neighbor column (`c1 - 1`) or right neighbor column (`c2 + 1`)
+/// for contiguous populated rows below `r2`, matching Excel's double-click auto-fill.
+pub fn compute_fill_handle_double_click_row(
+    source_bounds: (u32, u32, u32, u32),
+    has_neighbor_value: impl Fn(u32, u32) -> bool,
+    max_scan_row: u32,
+) -> Option<u32> {
+    let (_r1, c1, r2, c2) = source_bounds;
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(left) = c1.checked_sub(1) {
+        candidates.push(left);
+    }
+    if c2 < XLSX_MAX_COL_INDEX {
+        candidates.push(c2 + 1);
+    }
+    for adj_col in candidates {
+        if !has_neighbor_value(r2.saturating_add(1), adj_col) {
+            continue;
+        }
+        let mut last_row = r2 + 1;
+        for r in (r2 + 2)..=max_scan_row.min(XLSX_MAX_ROW_INDEX) {
+            if has_neighbor_value(r, adj_col) {
+                last_row = r;
+            } else {
+                break;
+            }
+        }
+        return Some(last_row);
+    }
+    None
+}
+
+/// Plans `Ctrl/Cmd+D` (Fill Down, `rightward = false`) or `Ctrl/Cmd+R`
+/// (Fill Right, `rightward = true`) `(source_range_a1, target_range_a1)`:
+/// - Multi-row selection `B2:D6` + `Ctrl+D` -> `("B2:D2", "B2:D6")`
+/// - Single-row selection `B3:D3` + `Ctrl+D` -> `("B2:D2", "B2:D3")` (copies from row above)
+/// - Multi-col selection `B2:F4` + `Ctrl+R` -> `("B2:B4", "B2:F4")`
+/// - Single-col selection `C2:C4` + `Ctrl+R` -> `("B2:B4", "B2:C4")` (copies from col left)
+pub fn plan_xlsx_shortcut_fill(
+    selection_anchor: Option<&str>,
+    rightward: bool,
+) -> Option<(String, String)> {
+    let (r1, c1, r2, c2) = selection_anchor.and_then(parse_a1_range_zero_based)?;
+    if !rightward {
+        if r2 > r1 {
+            Some((
+                format_zero_based_range_a1(r1, c1, r1, c2),
+                format_zero_based_range_a1(r1, c1, r2, c2),
+            ))
+        } else if r1 > 0 {
+            Some((
+                format_zero_based_range_a1(r1 - 1, c1, r1 - 1, c2),
+                format_zero_based_range_a1(r1 - 1, c1, r1, c2),
+            ))
+        } else {
+            None
+        }
+    } else if c2 > c1 {
+        Some((
+            format_zero_based_range_a1(r1, c1, r2, c1),
+            format_zero_based_range_a1(r1, c1, r2, c2),
+        ))
+    } else if c1 > 0 {
+        Some((
+            format_zero_based_range_a1(r1, c1 - 1, r2, c1 - 1),
+            format_zero_based_range_a1(r1, c1 - 1, r2, c1),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Plans Excel `Alt+=` AutoSum `(target_cell_a1, sum_formula)`:
+/// - If a multi-row single-column range `B2:B8` is selected, writes `=SUM(B2:B8)` into `B9`.
+/// - If a multi-column single-row range `B2:F2` is selected, writes `=SUM(B2:F2)` into `G2`.
+/// - If a single cell `B9` is selected, scans contiguous numeric cells directly above
+///   (or directly to the left) and writes `=SUM(B2:B8)` into `B9`.
+pub fn plan_xlsx_autosum(
+    selection_anchor: Option<&str>,
+    is_numeric_at: impl Fn(u32, u32) -> bool,
+) -> Option<(String, String)> {
+    let (r1, c1, r2, c2) = selection_anchor
+        .and_then(parse_a1_range_zero_based)
+        .unwrap_or((0, 0, 0, 0));
+    if r2 > r1 && c1 == c2 && r2 < XLSX_MAX_ROW_INDEX {
+        let sum_range = format_zero_based_range_a1(r1, c1, r2, c1);
+        let dest = format_zero_based_range_a1(r2 + 1, c1, r2 + 1, c1);
+        return Some((dest, format!("=SUM({sum_range})")));
+    }
+    if c2 > c1 && r1 == r2 && c2 < XLSX_MAX_COL_INDEX {
+        let sum_range = format_zero_based_range_a1(r1, c1, r1, c2);
+        let dest = format_zero_based_range_a1(r1, c2 + 1, r1, c2 + 1);
+        return Some((dest, format!("=SUM({sum_range})")));
+    }
+    if r1 > 0 && is_numeric_at(r1 - 1, c1) {
+        let mut top_r = r1 - 1;
+        while top_r > 0 && is_numeric_at(top_r - 1, c1) {
+            top_r -= 1;
+        }
+        let sum_range = format_zero_based_range_a1(top_r, c1, r1 - 1, c1);
+        let dest = format_zero_based_range_a1(r1, c1, r1, c1);
+        return Some((dest, format!("=SUM({sum_range})")));
+    }
+    if c1 > 0 && is_numeric_at(r1, c1 - 1) {
+        let mut left_c = c1 - 1;
+        while left_c > 0 && is_numeric_at(r1, left_c - 1) {
+            left_c -= 1;
+        }
+        let sum_range = format_zero_based_range_a1(r1, left_c, r1, c1 - 1);
+        let dest = format_zero_based_range_a1(r1, c1, r1, c1);
+        return Some((dest, format!("=SUM({sum_range})")));
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveCellEdit {
     edit_serial: u64,
@@ -2085,9 +2314,11 @@ fn mount_persistent_data_table(
     let b_sel = Arc::clone(&bridge);
     let b_dbl = Arc::clone(&bridge);
     let b_cell_edit = Arc::clone(&bridge);
+    let b_fill = Arc::clone(&bridge);
     let b_rows = Arc::clone(&bridge);
     let b_cols = Arc::clone(&bridge);
     let b_cols_after_resize = bridge;
+    let active_fill_drag = signal(None::<ActiveFillDrag>);
 
     let controlled_selection = computed(move || {
         let snap = effective_snap.get();
@@ -3050,6 +3281,329 @@ fn mount_persistent_data_table(
             },
         ));
 
+    // Interactive Excel bottom-right Fill Handle (`8x8 px` solid primary square inside a
+    // `14x14 px` crosshair hit target) + live `2 px` dashed auto-fill preview & target pill.
+    let active_selection_bounds_memo = computed(move || {
+        if formula_editing.get() || active_cell_edit.get().is_some() {
+            return None;
+        }
+        let can_edit = prepared.with(|g| g.as_ref().is_some_and(|p| p.can_edit));
+        if !can_edit {
+            return None;
+        }
+        let snap = effective_snap.get();
+        let anchor = snap
+            .selection
+            .as_ref()
+            .map(|s| s.anchor.as_str())
+            .unwrap_or("A1");
+        parse_a1_range_zero_based(anchor).or(Some((0, 0, 0, 0)))
+    });
+
+    let fill_handle_corner_memo = computed(move || {
+        let bounds = active_selection_bounds_memo.get()?;
+        let (col_start, row_h) = prepared.with(|g| {
+            let p = g.as_ref()?;
+            Some((p.col_start, p.row_h))
+        })?;
+        let lead = lead_width_memo.get();
+        let frozen_local = frozen_local_memo.get();
+        let sx = scroll_x.get();
+        let sy = scroll_y.get();
+        let tw = table_total_w.get();
+        let th = table_total_h.get();
+        live_col_widths.with(|widths| {
+            compute_fill_handle_corner(
+                bounds,
+                col_start,
+                row_h,
+                lead,
+                frozen_local,
+                widths,
+                sx,
+                sy,
+                tw,
+                th,
+            )
+        })
+    });
+
+    let fill_preview_rect_memo = computed(move || {
+        let drag = active_fill_drag.get()?;
+        if !drag.moved || drag.target_bounds == drag.source_bounds {
+            return None;
+        }
+        let (col_start, row_h) = prepared.with(|g| {
+            let p = g.as_ref()?;
+            Some((p.col_start, p.row_h))
+        })?;
+        let lead = lead_width_memo.get();
+        let frozen_local = frozen_local_memo.get();
+        let sx = scroll_x.get();
+        let sy = scroll_y.get();
+        let tw = table_total_w.get();
+        let th = table_total_h.get();
+        live_col_widths.with(|widths| {
+            compute_range_overlay_rect(
+                drag.target_bounds,
+                col_start,
+                row_h,
+                lead,
+                frozen_local,
+                widths,
+                sx,
+                sy,
+                tw,
+                th,
+            )
+        })
+    });
+
+    let last_fill_handle_tap: Rc<Cell<Option<nsh_core::time::Instant>>> = Rc::new(Cell::new(None));
+    let fill_tap_release = Rc::clone(&last_fill_handle_tap);
+
+    let fill_handle_overlay = view()
+        .absolute()
+        .top(px(HEADER_HEIGHT_PX))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .overflow_hidden()
+        .pointer_events(PointerEvents::BoxNone)
+        // 1. Live dashed target preview rectangle + target range badge while dragging
+        .child(when(
+            move || fill_preview_rect_memo.get().is_some(),
+            move || {
+                view()
+                    .absolute()
+                    .pointer_events(PointerEvents::None)
+                    .left(move || {
+                        Length::from(px(fill_preview_rect_memo.get().map_or(0.0, |r| r.left)))
+                    })
+                    .top(move || {
+                        Length::from(px(fill_preview_rect_memo.get().map_or(0.0, |r| r.body_top)))
+                    })
+                    .w(move || {
+                        Length::from(px(fill_preview_rect_memo.get().map_or(0.0, |r| r.width)))
+                    })
+                    .h(move || {
+                        Length::from(px(fill_preview_rect_memo.get().map_or(0.0, |r| r.height)))
+                    })
+                    .bg(move || {
+                        let primary = OfficeTheme::from_snapshot(&effective_snap.get())
+                            .base
+                            .primary;
+                        vibex_nsh_ui::with_alpha(primary, 0.06)
+                    })
+                    .border_2()
+                    .border_dashed()
+                    .border_color(move || {
+                        OfficeTheme::from_snapshot(&effective_snap.get())
+                            .base
+                            .primary
+                    })
+                    .child(
+                        view()
+                            .absolute()
+                            .right(px(4.0))
+                            .bottom(px(4.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(move || OfficeTheme::from_snapshot(&effective_snap.get()).island_bg)
+                            .border_1()
+                            .border_color(move || {
+                                OfficeTheme::from_snapshot(&effective_snap.get())
+                                    .base
+                                    .primary
+                            })
+                            .shadow_sm()
+                            .child(
+                                text(move || {
+                                    active_fill_drag
+                                        .get()
+                                        .map(|d| {
+                                            let (r1, c1, r2, c2) = d.target_bounds;
+                                            format_zero_based_range_a1(r1, c1, r2, c2)
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .tabular_nums()
+                                .text_color(move || {
+                                    OfficeTheme::from_snapshot(&effective_snap.get())
+                                        .base
+                                        .primary
+                                }),
+                            ),
+                    )
+            },
+        ))
+        // 2. Interactive `8x8 px` Fill Handle square at the bottom-right corner of the active selection
+        .child(when(
+            move || fill_handle_corner_memo.get().is_some(),
+            move || {
+                let b_commit = Arc::clone(&b_fill);
+                let tap_tracker = Rc::clone(&fill_tap_release);
+                view()
+                    .label(move || {
+                        let locale = effective_snap.with(|s| s.locale);
+                        SharedString::from(locale.tr(
+                            "Drag or double-click to auto-fill cells",
+                            "拖动或双击填充柄以自动填充序列与公式",
+                            "拖曳或連按兩下填滿控點以自動填滿數列與公式",
+                        ))
+                    })
+                    .absolute()
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .left(move || {
+                        Length::from(px(fill_handle_corner_memo
+                            .get()
+                            .map_or(-50.0, |p| p.0 - 7.0)))
+                    })
+                    .top(move || {
+                        Length::from(px(fill_handle_corner_memo
+                            .get()
+                            .map_or(-50.0, |p| p.1 - 7.0)))
+                    })
+                    .cursor(Cursor::Crosshair)
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .claim_touches(TouchClaim::on_start())
+                    .keep_touches(true)
+                    .on_responder_grant(move |_: &ResponderEvent| {
+                        if let Some(src) = active_selection_bounds_memo.get_untracked() {
+                            active_fill_drag.set(Some(ActiveFillDrag {
+                                source_bounds: src,
+                                target_bounds: src,
+                                moved: false,
+                            }));
+                        }
+                    })
+                    .on_responder_move(move |e: &ResponderEvent| {
+                        let Some(cur) = active_fill_drag.get_untracked() else {
+                            return;
+                        };
+                        let dx = e.gesture.delta.x.0;
+                        let dy = e.gesture.delta.y.0;
+                        let moved = cur.moved || dx.abs() > 3.5 || dy.abs() > 3.5;
+                        let (col_start, row_h) = prepared.with_untracked(|g| {
+                            g.as_ref().map_or((0, 27.0), |p| (p.col_start, p.row_h))
+                        });
+                        let next_target = live_col_widths.with_untracked(|widths| {
+                            compute_fill_handle_drag_target(
+                                cur.source_bounds,
+                                (dx, dy),
+                                col_start,
+                                row_h,
+                                widths,
+                            )
+                        });
+                        active_fill_drag.set(Some(ActiveFillDrag {
+                            source_bounds: cur.source_bounds,
+                            target_bounds: next_target,
+                            moved,
+                        }));
+                    })
+                    .on_responder_release(move |_: &ResponderEvent| {
+                        let Some(drag) = active_fill_drag.get_untracked() else {
+                            return;
+                        };
+                        active_fill_drag.set(None);
+                        let Some((sheet_index, sheet_name, total_rows, cell_meta)) = prepared
+                            .with_untracked(|g| {
+                                g.as_ref().map(|p| {
+                                    (
+                                        p.sheet_index,
+                                        p.sheet_name.clone(),
+                                        p.total_rows,
+                                        Arc::clone(&p.cell_meta),
+                                    )
+                                })
+                            })
+                        else {
+                            return;
+                        };
+
+                        let now = nsh_core::time::now();
+                        let final_target = if !drag.moved {
+                            let prev_tap = tap_tracker.take();
+                            if let Some(at) = prev_tap
+                                && now.duration_since(at) < Duration::from_millis(DOUBLE_TAP_MS)
+                            {
+                                compute_fill_handle_double_click_row(
+                                    drag.source_bounds,
+                                    |r, c| {
+                                        cell_meta.get(&(r, c)).is_some_and(|(disp, raw)| {
+                                            !disp.is_empty()
+                                                || raw.as_deref().is_some_and(|s| !s.is_empty())
+                                        })
+                                    },
+                                    total_rows,
+                                )
+                                .map(|end_r| {
+                                    (
+                                        drag.source_bounds.0,
+                                        drag.source_bounds.1,
+                                        end_r,
+                                        drag.source_bounds.3,
+                                    )
+                                })
+                            } else {
+                                tap_tracker.set(Some(now));
+                                None
+                            }
+                        } else if drag.target_bounds != drag.source_bounds {
+                            tap_tracker.take();
+                            Some(drag.target_bounds)
+                        } else {
+                            None
+                        };
+
+                        if let Some((dr1, dc1, dr2, dc2)) = final_target {
+                            pending_xlsx_cut.set(None);
+                            let (sr1, sc1, sr2, sc2) = drag.source_bounds;
+                            let src_a1 = format_zero_based_range_a1(sr1, sc1, sr2, sc2);
+                            let dst_a1 = format_zero_based_range_a1(dr1, dc1, dr2, dc2);
+                            b_commit.send(OfficeUiCommand::SelectAnchor {
+                                anchor: format!("{sheet_name}!{dst_a1}"),
+                                label: dst_a1.clone(),
+                                formula_or_raw: None,
+                                editable: true,
+                            });
+                            b_commit.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::XlsxFillRange {
+                                    sheet_index,
+                                    source_range_a1: src_a1,
+                                    target_range_a1: dst_a1,
+                                },
+                            ]));
+                        }
+                    })
+                    .on_responder_terminate(move |_: &ResponderEvent| {
+                        active_fill_drag.set(None);
+                    })
+                    .child(
+                        view()
+                            .size(px(8.0))
+                            .bg(move || {
+                                OfficeTheme::from_snapshot(&effective_snap.get())
+                                    .base
+                                    .primary
+                            })
+                            .border_1()
+                            .border_color(move || {
+                                OfficeTheme::from_snapshot(&effective_snap.get())
+                                    .base
+                                    .canvas_bg
+                            }),
+                    )
+            },
+        ));
+
     view()
         .relative()
         .w_full()
@@ -3097,6 +3651,7 @@ fn mount_persistent_data_table(
         })
         .child(table_el)
         .child(cut_range_overlay)
+        .child(fill_handle_overlay)
         .child(in_cell_editor_overlay)
         .child(header_resize_overlay)
         .child(active_resize_guide_overlay)
@@ -3670,5 +4225,54 @@ mod tests {
         .expect("clipped B2:C3 cut overlay");
         assert_eq!(clipped.left, 140.0);
         assert_eq!(clipped.width, 120.0);
+    }
+
+    #[test]
+    fn fill_handle_drag_double_click_shortcut_fill_and_autosum_match_excel_conventions() {
+        let widths = [100.0_f32, 80.0, 90.0, 110.0];
+        // Dragging downward by 60 px (`row_h = 27`) from `B2` (`(1, 1, 1, 1)`) adds 2 rows -> `B2:B4`.
+        assert_eq!(
+            compute_fill_handle_drag_target((1, 1, 1, 1), (8.0, 60.0), 0, 27.0, &widths),
+            (1, 1, 3, 1)
+        );
+        // Dragging rightward by 150 px (`col C = 90`, `col D = 110`) from `B2` adds 2 cols -> `B2:D2`.
+        assert_eq!(
+            compute_fill_handle_drag_target((1, 1, 1, 1), (150.0, 6.0), 0, 27.0, &widths),
+            (1, 1, 1, 3)
+        );
+
+        // Double-click Fill Handle scans contiguous left/right neighbor rows (`A2..A6`).
+        assert_eq!(
+            compute_fill_handle_double_click_row(
+                (1, 1, 1, 1),
+                |r, c| c == 0 && (1..=5).contains(&r),
+                20
+            ),
+            Some(5)
+        );
+
+        // `Ctrl+D` and `Ctrl+R` handle both multi-row/col selections and single-cell copy-from-neighbor.
+        assert_eq!(
+            plan_xlsx_shortcut_fill(Some("Sheet1!B2:D6"), false),
+            Some(("B2:D2".to_owned(), "B2:D6".to_owned()))
+        );
+        assert_eq!(
+            plan_xlsx_shortcut_fill(Some("Sheet1!B3"), false),
+            Some(("B2".to_owned(), "B2:B3".to_owned()))
+        );
+        assert_eq!(
+            plan_xlsx_shortcut_fill(Some("Sheet1!C2:C4"), true),
+            Some(("B2:B4".to_owned(), "B2:C4".to_owned()))
+        );
+
+        // `Alt+=` AutoSum inspects contiguous numeric cells above or places `=SUM(...)` below a selected column range.
+        assert_eq!(
+            plan_xlsx_autosum(Some("Sheet1!B5"), |r, c| c == 1 && (1..=3).contains(&r)),
+            Some(("B5".to_owned(), "=SUM(B2:B4)".to_owned()))
+        );
+        assert_eq!(
+            plan_xlsx_autosum(Some("Sheet1!C2:C6"), |_, _| true),
+            Some(("C7".to_owned(), "=SUM(C2:C6)".to_owned()))
+        );
     }
 }
