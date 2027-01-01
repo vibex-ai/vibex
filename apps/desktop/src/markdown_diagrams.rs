@@ -42,6 +42,122 @@ impl DiagramMarkdownPlugin {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandaloneDiagramEngine {
+    Mermaid,
+    PlantUml,
+}
+
+impl StandaloneDiagramEngine {
+    pub(crate) fn for_path(path: &str) -> Option<Self> {
+        match std::path::Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("mmd" | "mermaid") => Some(Self::Mermaid),
+            Some("puml" | "plantuml") => Some(Self::PlantUml),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Mermaid => "Mermaid",
+            Self::PlantUml => "PlantUML",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct StandaloneDiagramRender {
+    pub(crate) engine: StandaloneDiagramEngine,
+    pub(crate) kind_label: &'static str,
+    pub(crate) svg: Arc<str>,
+    pub(crate) image: Arc<RenderImage>,
+    pub(crate) logical_width: f32,
+    pub(crate) logical_height: f32,
+}
+
+/// Parses and renders a standalone `.mmd`/`.mermaid`/`.puml`/`.plantuml` document
+/// using the current Vibex theme palette and the shared bounded `RenderImage` cache.
+pub(crate) fn render_standalone_diagram(
+    path: &str,
+    source: &str,
+    theme: &gpui_component::Theme,
+) -> Result<StandaloneDiagramRender, String> {
+    let engine = StandaloneDiagramEngine::for_path(path)
+        .ok_or_else(|| "Unsupported diagram extension".to_string())?;
+    let palette = DiagramPalette::from_theme(theme);
+    render_standalone_diagram_with_palette(engine, source, &palette)
+}
+
+fn render_standalone_diagram_with_palette(
+    engine: StandaloneDiagramEngine,
+    source: &str,
+    palette: &DiagramPalette,
+) -> Result<StandaloneDiagramRender, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("Diagram source is empty".to_string());
+    }
+    let diagram = match engine {
+        StandaloneDiagramEngine::Mermaid => parse_mermaid(trimmed).ok_or_else(|| {
+            "Unrecognized Mermaid diagram syntax (supported: flowchart, sequence, class, state, er, pie)"
+                .to_string()
+        })?,
+        StandaloneDiagramEngine::PlantUml => parse_plantuml(trimmed).ok_or_else(|| {
+            "Unrecognized PlantUML diagram syntax (supported: sequence, class, component, state)"
+                .to_string()
+        })?,
+    };
+    let (svg, logical_width, logical_height) = render_diagram_svg(&diagram, palette);
+    let rendered = render_diagram_cached(trimmed, &diagram, palette)
+        .ok_or_else(|| "Failed to rasterize diagram SVG".to_string())?;
+    Ok(StandaloneDiagramRender {
+        engine,
+        kind_label: diagram.kind_label(),
+        svg: Arc::<str>::from(svg),
+        image: rendered.image,
+        logical_width,
+        logical_height,
+    })
+}
+
+/// Rasterizes a generated diagram SVG into a 2x HiDPI PNG byte buffer for export.
+pub(crate) fn rasterize_svg_to_png_bytes(
+    svg: &str,
+    logical_width: f32,
+    logical_height: f32,
+) -> Result<Vec<u8>, String> {
+    let options = resvg::usvg::Options {
+        font_family: "IBM Plex Sans".to_string(),
+        fontdb: diagram_font_database(),
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &options)
+        .map_err(|err| format!("Failed to parse diagram SVG: {err}"))?;
+    let max_scale_w = DIAGRAM_MAX_RASTER_DIM as f32 / logical_width.max(1.0);
+    let max_scale_h = DIAGRAM_MAX_RASTER_DIM as f32 / logical_height.max(1.0);
+    let scale = DIAGRAM_RASTER_SCALE
+        .min(max_scale_w)
+        .min(max_scale_h)
+        .max(0.5);
+    let pixel_w = (logical_width * scale).ceil().max(1.0) as u32;
+    let pixel_h = (logical_height * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pixel_w, pixel_h)
+        .ok_or_else(|| "Failed to allocate PNG raster buffer".to_string())?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    pixmap
+        .encode_png()
+        .map_err(|err| format!("Failed to encode diagram PNG: {err}"))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ParsedDiagramBlock {
     engine: DiagramEngine,
@@ -2356,6 +2472,53 @@ mod tests {
     fn declines_unrecognized_diagram_so_code_block_fallback_applies() {
         assert!(parse_mermaid("unknownDiagramType\n  foo bar").is_none());
         assert!(parse_plantuml("@startuml\n@enduml").is_none());
+    }
+
+    #[test]
+    fn standalone_diagram_renders_svg_image_and_png_bytes() {
+        assert_eq!(
+            StandaloneDiagramEngine::for_path("arch/flow.mmd"),
+            Some(StandaloneDiagramEngine::Mermaid)
+        );
+        assert_eq!(
+            StandaloneDiagramEngine::for_path("arch/flow.MERMAID"),
+            Some(StandaloneDiagramEngine::Mermaid)
+        );
+        assert_eq!(
+            StandaloneDiagramEngine::for_path("seq/api.puml"),
+            Some(StandaloneDiagramEngine::PlantUml)
+        );
+        assert_eq!(
+            StandaloneDiagramEngine::for_path("seq/api.plantuml"),
+            Some(StandaloneDiagramEngine::PlantUml)
+        );
+        assert_eq!(StandaloneDiagramEngine::for_path("README.md"), None);
+
+        let palette = test_palette();
+        let rendered = render_standalone_diagram_with_palette(
+            StandaloneDiagramEngine::Mermaid,
+            "flowchart LR\n  A[Client] --> B[Runtime]",
+            &palette,
+        )
+        .expect("standalone mermaid renders");
+        assert_eq!(rendered.kind_label, "Flowchart");
+        assert!(rendered.svg.contains("Runtime"));
+        let png = rasterize_svg_to_png_bytes(
+            &rendered.svg,
+            rendered.logical_width,
+            rendered.logical_height,
+        )
+        .expect("png export succeeds");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let err = render_standalone_diagram_with_palette(
+            StandaloneDiagramEngine::Mermaid,
+            "notADiagram\n  foo",
+            &palette,
+        )
+        .err()
+        .expect("invalid mermaid returns diagnostic error");
+        assert!(err.contains("Mermaid"));
     }
 
     #[test]

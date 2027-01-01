@@ -13,6 +13,7 @@ phone-control = []
 
 [dependencies]
 alacritty_terminal.workspace = true
+futures-util.workspace = true
 nsh-core.workspace = true
 nsh-base.workspace = true
 nsh-extra.workspace = true
@@ -22,7 +23,12 @@ serde_json.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 vibex-brands = { path = "../vibex-brands" }
+vibex-archive-ui = { path = "../vibex-archive-ui" }
+vibex-data-ui = { path = "../vibex-data-ui" }
+vibex-inspect-ui = { path = "../vibex-inspect-ui" }
 vibex-locale = { path = "../vibex-locale" }
+vibex-media-ui = { path = "../vibex-media-ui" }
+vibex-nsh-ui = { path = "../vibex-nsh-ui" }
 vibex-office-ui = { path = "../vibex-office-ui" }
 vibex-ui = { path = "../vibex-ui", default-features = false }
 

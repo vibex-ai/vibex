@@ -415,6 +415,32 @@ where
     C: nsh_core::prelude::Component<Props = ()> + 'static,
     B: Send + Sync + 'static,
 {
+    mount_nsh_view_with_components::<C, B, T>(
+        app_id,
+        bridge,
+        reduced_motion,
+        borderless,
+        |_| {},
+        window,
+        cx,
+    )
+}
+
+/// Mount an inline NSH root component and register embedder `NativeComponent`
+/// factories on the `AppView` before the root NSH tree loads.
+pub fn mount_nsh_view_with_components<C, B, T>(
+    app_id: &'static str,
+    bridge: Arc<B>,
+    reduced_motion: bool,
+    borderless: bool,
+    register_components: impl FnOnce(&nsh_platform_gpui::AppView),
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> (Entity<nsh_platform_gpui::AppView>, NshHostEnv)
+where
+    C: nsh_core::prelude::Component<Props = ()> + 'static,
+    B: Send + Sync + 'static,
+{
     let env = NshHostEnv::capture(reduced_motion, borderless, cx);
     let nsh_appearance = if env.last_dark {
         nsh_platform_gpui::Appearance::Dark
@@ -435,8 +461,12 @@ where
     let ui_scale = env.last_ui_scale;
     let font_scale = env.last_font_scale;
     let nsh_locale = env.last_nsh_locale;
+    let mut register = Some(register_components);
     let nsh_view = cx.new(|cx| {
         let view = nsh_platform_gpui::AppView::new(options, window, cx);
+        if let Some(register_fn) = register.take() {
+            register_fn(&view);
+        }
         view.on_app_error(move |err| {
             tracing::error!(
                 app_id,

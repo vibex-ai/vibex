@@ -1264,6 +1264,7 @@ impl VibexWorkbench {
                             workspace_id: workspace_id.clone(),
                             path: name.to_string(),
                             max_bytes: Some(2 * PROJECT_CONTEXT_MAX_BYTES as u64),
+                            encoding_override: None,
                         })
                         .await
                     else {

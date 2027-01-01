@@ -110,9 +110,13 @@ vibex-phone = { path = "../../crates/phone" }
 vibex-realtime = { path = "../../crates/realtime" }
 vibex-agent-acp = { path = "../../crates/agent-acp" }
 vibex-app-update = { path = "../../crates/app-update" }
+vibex-archive-viewer = { path = "../../crates/archive-viewer" }
 vibex-config-switch = { path = "../../crates/config-switch", features = ["os-keychain"] }
 vibex-content = { path = "../../crates/content" }
 vibex-core = { path = "../../crates/core" }
+vibex-data-viewer = { path = "../../crates/data-viewer" }
+vibex-media-engine = { path = "../../crates/media-engine" }
+vibex-fs = { path = "../../crates/fs" }
 vibex-desktop-model = { path = "../../crates/desktop-model" }
 vibex-desktop-runtime = { path = "../../crates/desktop-runtime", features = ["os-keychain", "native-audio"] }
 vibex-backend = { path = "../../crates/vibex-backend", features = ["native"] }
@@ -126,7 +130,11 @@ nsh-engine.workspace = true
 nsh-js.workspace = true
 nsh-platform-gpui.workspace = true
 vibex-bot-ui = { path = "../../crates/vibex-bot-ui" }
+vibex-archive-ui = { path = "../../crates/vibex-archive-ui" }
+vibex-data-ui = { path = "../../crates/vibex-data-ui" }
 vibex-forge-ui = { path = "../../crates/vibex-forge-ui" }
+vibex-inspect-ui = { path = "../../crates/vibex-inspect-ui" }
+vibex-media-ui = { path = "../../crates/vibex-media-ui" }
 vibex-nsh-ui = { path = "../../crates/vibex-nsh-ui" }
 vibex-office-ui = { path = "../../crates/vibex-office-ui" }
 vibex-management-ui = { path = "../../crates/vibex-management-ui" }
@@ -141,6 +149,8 @@ libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.25" }
+# Dynamic runtime loader for optional system codecs (e.g. libheif.so.1 for HEIC/AVIF).
+libloading = "0.8"
 # Same version gpui-fast already resolves; needed so the Linux `PlatformWindow`
 # wrapper in `platform::bounded_text` can forward `HasWindowHandle` and
 # `HasDisplayHandle` without adding a new crate to the graph.
@@ -157,6 +167,25 @@ tray-icon = { workspace = true, features = ["ksni"] }
 # Same version gpui-fast already resolves; needed by `bot_live_overlay` for
 # AppKit NSWindow capture-exclusion and click-through flags.
 raw-window-handle = "0.6"
+# Same versions gpui-fast already resolves; used by `modern_image` to decode
+# `.heic`/`.heif`/`.avif` natively through macOS ImageIO with zero C deps.
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = [
+  "NSString",
+  "NSURL",
+  "NSDictionary",
+  "NSValue",
+  "NSObject",
+] }
+objc2-core-foundation = { version = "0.3.2", features = ["CFData", "CFCGTypes"] }
+objc2-core-video = { version = "0.3.2", features = ["CVBase", "CVBuffer", "CVPixelBuffer"] }
+objc2-core-graphics = { version = "0.3.2", features = [
+  "CGBitmapContext",
+  "CGColorSpace",
+  "CGContext",
+  "CGImage",
+] }
+objc2-image-io = { version = "0.3.2", features = ["CGImageSource", "objc2-core-graphics"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Same versions gpui-fast already resolves; needed by `bot_live_overlay` and
@@ -164,8 +193,17 @@ raw-window-handle = "0.6"
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.59", features = [

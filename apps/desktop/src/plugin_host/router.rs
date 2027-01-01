@@ -1168,6 +1168,7 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                         workspace_id,
                         path: rel_path,
                         max_bytes: Some(PLUGIN_WORKSPACE_FILE_MAX_BYTES as u64),
+                        encoding_override: None,
                     })
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;

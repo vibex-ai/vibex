@@ -135,15 +135,20 @@ use crate::actions::{
     ZoomEditorReset,
 };
 use crate::app::{VibexWorkbench, session_search_keyword_highlight, session_search_match_ranges};
+use crate::archive_surface::{ArchiveSurface, ArchiveSurfaceEvent};
 use crate::assets::{BUNDLED_SANS_FAMILY, agent_brand_icon, file_icon, open_tool_brand_icon};
 use crate::browser_surface::{BrowserSurface, BrowserSurfaceEvent, OrphanTextures};
+use crate::data_surface::{DataSurface, DataSurfaceEvent};
 use crate::directory_picker::{DirectoryPickHandler, DirectoryPickerDialog};
 use crate::gpui_ext::{
     PinnedScrollbar as _, ScrollGutter as _, solid_empty_border, tab_strip_drop_cue,
 };
+use crate::hex_surface::{HexSurface, HexSurfaceEvent};
 use crate::hint_layer::{self, hint_notification};
 use crate::image_editor::ImageEditSession;
 use crate::locale;
+use crate::log_stream_surface::{LogStreamSurface, LogStreamSurfaceEvent};
+use crate::media_surface::{MediaSurface, MediaSurfaceEvent};
 use crate::motion::{hover_blend, hover_listener};
 use crate::office_surface::{OfficeSurface, OfficeSurfaceEvent};
 use crate::pdf_surface::PdfSurface;
@@ -213,7 +218,7 @@ const DIFF_GUTTER_WIDTH: f32 = 64.0;
 const DIFF_PREVIEW_LOADING_ROWS: usize = 14;
 const DIFF_PREVIEW_LOADING_WIDTHS: [f32; 6] = [0.70, 0.42, 0.84, 0.58, 0.36, 0.76];
 const FILE_PREVIEW_MAX_BYTES: u64 = 8 * 1024 * 1024;
-const IMAGE_SOURCE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const IMAGE_SOURCE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MARKDOWN_LOCAL_IMAGE_LIMIT: usize = 256;
 const MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const GIT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -1509,6 +1514,20 @@ impl Default for ImageViewerState {
     }
 }
 
+struct DiagramViewerState {
+    zoom: f32,
+    last_valid: Option<crate::markdown_diagrams::StandaloneDiagramRender>,
+}
+
+impl Default for DiagramViewerState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            last_valid: None,
+        }
+    }
+}
+
 struct GotoLineOverlay {
     path: String,
     input: Entity<InputState>,
@@ -1546,9 +1565,13 @@ enum FilePresentation {
         height: u32,
         size_bytes: u64,
     },
-    MediaExternalOnly,
+    Media(Entity<MediaSurface>),
     Pdf(Entity<PdfSurface>),
     Office(Entity<OfficeSurface>),
+    Data(Entity<DataSurface>),
+    Archive(Entity<ArchiveSurface>),
+    Hex(Entity<HexSurface>),
+    LogStream(Entity<LogStreamSurface>),
     Unsupported(String),
     Error {
         code: String,
@@ -2800,9 +2823,11 @@ pub struct CodeWorkbench {
     next_editor_binding_id: u64,
     editor_subscriptions: Vec<Subscription>,
     markdown_view_modes: BTreeMap<String, MarkdownViewMode>,
+    encoding_overrides: BTreeMap<String, FileEncoding>,
     markdown_toc_open: BTreeSet<String>,
     presentations: BTreeMap<String, FilePresentation>,
     image_viewer_states: BTreeMap<String, ImageViewerState>,
+    diagram_viewer_states: BTreeMap<String, DiagramViewerState>,
     diff_view_options: BTreeMap<String, DiffTabViewOptions>,
     image_cache: BoundedImageCache,
     lifecycles: BTreeMap<String, ContentSurfaceLifecycle>,
@@ -2923,6 +2948,13 @@ pub struct CodeWorkbench {
     preview_diff_states: BTreeMap<String, UpstreamDiffStateEntry>,
     office_diff_surfaces: BTreeMap<String, (String, Entity<OfficeSurface>)>,
     office_subscriptions: BTreeMap<String, Subscription>,
+    data_subscriptions: BTreeMap<String, Subscription>,
+    archive_subscriptions: BTreeMap<String, Subscription>,
+    media_subscriptions: BTreeMap<String, Subscription>,
+    hex_subscriptions: BTreeMap<String, Subscription>,
+    log_stream_subscriptions: BTreeMap<String, Subscription>,
+    data_source_paths: BTreeSet<String>,
+    pending_data_source_loads: BTreeSet<String>,
     preview_commit_lists: BTreeMap<String, PatchListState>,
     preview_commit_diff_states: BTreeMap<String, UpstreamDiffStateEntry>,
     preview_commit_focus_requests: BTreeMap<String, u64>,
@@ -3158,9 +3190,11 @@ impl CodeWorkbench {
             next_editor_binding_id: 0,
             editor_subscriptions: Vec::new(),
             markdown_view_modes: BTreeMap::new(),
+            encoding_overrides: BTreeMap::new(),
             markdown_toc_open: BTreeSet::new(),
             presentations: BTreeMap::new(),
             image_viewer_states: BTreeMap::new(),
+            diagram_viewer_states: BTreeMap::new(),
             diff_view_options: BTreeMap::new(),
             image_cache: BoundedImageCache::default(),
             lifecycles: BTreeMap::new(),
@@ -3239,6 +3273,13 @@ impl CodeWorkbench {
             preview_diff_states: BTreeMap::new(),
             office_diff_surfaces: BTreeMap::new(),
             office_subscriptions: BTreeMap::new(),
+            data_subscriptions: BTreeMap::new(),
+            archive_subscriptions: BTreeMap::new(),
+            media_subscriptions: BTreeMap::new(),
+            hex_subscriptions: BTreeMap::new(),
+            log_stream_subscriptions: BTreeMap::new(),
+            data_source_paths: BTreeSet::new(),
+            pending_data_source_loads: BTreeSet::new(),
             preview_commit_lists: BTreeMap::new(),
             preview_commit_diff_states: BTreeMap::new(),
             preview_commit_focus_requests: BTreeMap::new(),
@@ -5024,9 +5065,18 @@ impl CodeWorkbench {
     ) {
         self.presentations.clear();
         self.office_subscriptions.clear();
+        self.data_subscriptions.clear();
+        self.archive_subscriptions.clear();
+        self.media_subscriptions.clear();
+        self.hex_subscriptions.clear();
+        self.log_stream_subscriptions.clear();
+        self.data_source_paths.clear();
+        self.pending_data_source_loads.clear();
         self.markdown_view_modes.clear();
+        self.encoding_overrides.clear();
         self.markdown_toc_open.clear();
         self.image_viewer_states.clear();
+        self.diagram_viewer_states.clear();
         self.diff_view_options.clear();
         self.quick_open = None;
         self.outline_overlay = None;
@@ -5820,14 +5870,23 @@ impl CodeWorkbench {
         self.editor_bindings.clear();
         self.editor_subscriptions.clear();
         self.markdown_view_modes.clear();
+        self.encoding_overrides.clear();
         self.markdown_toc_open.clear();
         self.image_viewer_states.clear();
+        self.diagram_viewer_states.clear();
         self.diff_view_options.clear();
         self.quick_open = None;
         self.outline_overlay = None;
         self.conflict_diff = None;
         self.presentations.clear();
         self.office_subscriptions.clear();
+        self.data_subscriptions.clear();
+        self.archive_subscriptions.clear();
+        self.media_subscriptions.clear();
+        self.hex_subscriptions.clear();
+        self.log_stream_subscriptions.clear();
+        self.data_source_paths.clear();
+        self.pending_data_source_loads.clear();
         self.close_all_lifecycles();
         self.file_tree = FileTreeProjection::default();
         self.git = GitWorkbenchState::default();
@@ -6011,9 +6070,18 @@ impl CodeWorkbench {
         self.pending_workspace = None;
         self.presentations.clear();
         self.office_subscriptions.clear();
+        self.data_subscriptions.clear();
+        self.archive_subscriptions.clear();
+        self.media_subscriptions.clear();
+        self.hex_subscriptions.clear();
+        self.log_stream_subscriptions.clear();
+        self.data_source_paths.clear();
+        self.pending_data_source_loads.clear();
         self.markdown_view_modes.clear();
+        self.encoding_overrides.clear();
         self.markdown_toc_open.clear();
         self.image_viewer_states.clear();
+        self.diagram_viewer_states.clear();
         self.diff_view_options.clear();
         self.quick_open = None;
         self.outline_overlay = None;
@@ -9122,13 +9190,19 @@ impl CodeWorkbench {
         match content_preview_kind_for_path(&path) {
             ContentPreviewKind::Pdf => self.open_pdf(path.clone(), window, cx),
             ContentPreviewKind::Office => self.open_office(path.clone(), cx),
-            ContentPreviewKind::Image => self.load_image(path.clone(), window, cx),
-            ContentPreviewKind::MediaExternalOnly => {
-                self.presentations
-                    .insert(path.clone(), FilePresentation::MediaExternalOnly);
+            ContentPreviewKind::DataTable => {
+                if self.data_source_paths.contains(&path) {
+                    self.load_file(path.clone(), window, cx);
+                } else {
+                    self.open_data(path.clone(), cx);
+                }
             }
+            ContentPreviewKind::Archive => self.open_archive(path.clone(), cx),
+            ContentPreviewKind::Image => self.load_image(path.clone(), window, cx),
+            ContentPreviewKind::MediaExternalOnly => self.open_media(path.clone(), cx),
             ContentPreviewKind::UnsupportedBinary
             | ContentPreviewKind::Markdown
+            | ContentPreviewKind::Diagram
             | ContentPreviewKind::TextEditor => self.load_file(path.clone(), window, cx),
         }
         self.persist(cx);
@@ -9856,7 +9930,10 @@ impl CodeWorkbench {
         };
         reveal.path = path.clone();
         self.pending_file_search_reveal = Some(reveal);
-        if content_preview_kind_for_path(&path) == ContentPreviewKind::Markdown {
+        if matches!(
+            content_preview_kind_for_path(&path),
+            ContentPreviewKind::Markdown | ContentPreviewKind::Diagram
+        ) {
             self.markdown_view_modes
                 .insert(path.clone(), MarkdownViewMode::Source);
         }
@@ -11674,6 +11751,496 @@ impl CodeWorkbench {
         self.file_tasks.insert(format!("office:{path}"), task);
     }
 
+    fn subscribe_data_surface(
+        &mut self,
+        path: &str,
+        surface: &Entity<DataSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        let watched_path = path.to_owned();
+        let sub = cx.subscribe(surface, move |this, _emitter, event, cx| match event {
+            DataSurfaceEvent::QuoteToChat { text } => {
+                cx.emit(CodeWorkbenchEvent::InsertComposerReference {
+                    text: text.clone(),
+                    focus: true,
+                });
+            }
+            DataSurfaceEvent::SwitchToSource { path } => {
+                this.data_subscriptions.remove(path);
+                if let Some(FilePresentation::Data(s)) = this.presentations.remove(path) {
+                    s.update(cx, |surface, cx| surface.release_resources(cx));
+                }
+                this.data_source_paths.insert(path.clone());
+                this.pending_data_source_loads.insert(path.clone());
+                cx.notify();
+            }
+            DataSurfaceEvent::DirtyChanged { .. } => {
+                cx.notify();
+            }
+            DataSurfaceEvent::Saved { workspace_id, .. } => {
+                if let Some(ws_id) = workspace_id.clone() {
+                    cx.emit(CodeWorkbenchEvent::FileSaved {
+                        workspace_id: ws_id,
+                        path: watched_path.clone(),
+                    });
+                }
+                cx.notify();
+            }
+            DataSurfaceEvent::OpenInSystemApp { path } => {
+                this.open_external(path.clone(), None, false, cx);
+            }
+        });
+        self.data_subscriptions.insert(path.to_owned(), sub);
+    }
+
+    fn open_data(&mut self, path: String, cx: &mut Context<Self>) {
+        self.data_source_paths.remove(&path);
+        self.editor_bindings.remove(&path);
+        if !is_local_external_path(&path) {
+            let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+            else {
+                self.presentations.insert(
+                    path,
+                    FilePresentation::Error {
+                        code: "workspace_not_selected".into(),
+                        message: "select a workspace before opening a file".into(),
+                    },
+                );
+                return;
+            };
+            let local_path = self.local_page_path(&path);
+            let request_path = path.clone();
+            let workspace_id = workspace.id.clone();
+            let surface = cx.new(|cx| {
+                DataSurface::new_with_backend(
+                    backend,
+                    Some(workspace_id),
+                    request_path,
+                    local_path,
+                    cx,
+                )
+            });
+            self.subscribe_data_surface(&path, &surface, cx);
+            self.presentations
+                .insert(path, FilePresentation::Data(surface));
+            cx.notify();
+            return;
+        }
+
+        self.presentations
+            .insert(path.clone(), FilePresentation::Loading);
+        let request_path = path.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { local_external_file_path(&request_path) });
+        let task_path = path.clone();
+        let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.presentations.remove(&task_path);
+                match outcome {
+                    Ok(Ok(absolute)) => {
+                        let surface = cx.new(|cx| DataSurface::new_local_external(absolute, cx));
+                        this.subscribe_data_surface(&task_path, &surface, cx);
+                        this.presentations
+                            .insert(task_path, FilePresentation::Data(surface));
+                    }
+                    Ok(Err(error)) => {
+                        this.presentations
+                            .insert(task_path, FilePresentation::backend_error(error));
+                    }
+                    Err(_) => {
+                        this.presentations.insert(
+                            task_path,
+                            FilePresentation::Error {
+                                code: "preview_materialize_failed".into(),
+                                message: "the preview task stopped unexpectedly".into(),
+                            },
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.file_tasks.insert(format!("data:{path}"), task);
+    }
+
+    fn subscribe_archive_surface(
+        &mut self,
+        path: &str,
+        surface: &Entity<ArchiveSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe(surface, move |this, _emitter, event, cx| match event {
+            ArchiveSurfaceEvent::QuoteToChat { text } => {
+                cx.emit(CodeWorkbenchEvent::InsertComposerReference {
+                    text: text.clone(),
+                    focus: true,
+                });
+            }
+            ArchiveSurfaceEvent::OpenInSystemApp { path } => {
+                this.open_external(path.clone(), None, false, cx);
+            }
+            ArchiveSurfaceEvent::Extracted { .. } => {
+                this.refresh_file_tree(cx);
+                cx.notify();
+            }
+        });
+        self.archive_subscriptions.insert(path.to_owned(), sub);
+    }
+
+    fn open_archive(&mut self, path: String, cx: &mut Context<Self>) {
+        self.editor_bindings.remove(&path);
+        if !is_local_external_path(&path) {
+            let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+            else {
+                self.presentations.insert(
+                    path,
+                    FilePresentation::Error {
+                        code: "workspace_not_selected".into(),
+                        message: "select a workspace before opening a file".into(),
+                    },
+                );
+                return;
+            };
+            let local_path = self.local_page_path(&path);
+            let request_path = path.clone();
+            let workspace_id = workspace.id.clone();
+            let surface = cx.new(|cx| {
+                ArchiveSurface::new_with_backend(
+                    backend,
+                    Some(workspace_id),
+                    request_path,
+                    local_path,
+                    cx,
+                )
+            });
+            self.subscribe_archive_surface(&path, &surface, cx);
+            self.presentations
+                .insert(path, FilePresentation::Archive(surface));
+            cx.notify();
+            return;
+        }
+
+        self.presentations
+            .insert(path.clone(), FilePresentation::Loading);
+        let request_path = path.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { local_external_file_path(&request_path) });
+        let task_path = path.clone();
+        let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.presentations.remove(&task_path);
+                match outcome {
+                    Ok(Ok(absolute)) => {
+                        let surface = cx.new(|cx| ArchiveSurface::new_local_external(absolute, cx));
+                        this.subscribe_archive_surface(&task_path, &surface, cx);
+                        this.presentations
+                            .insert(task_path, FilePresentation::Archive(surface));
+                    }
+                    Ok(Err(error)) => {
+                        this.presentations
+                            .insert(task_path, FilePresentation::backend_error(error));
+                    }
+                    Err(_) => {
+                        this.presentations.insert(
+                            task_path,
+                            FilePresentation::Error {
+                                code: "preview_materialize_failed".into(),
+                                message: "the preview task stopped unexpectedly".into(),
+                            },
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.file_tasks.insert(format!("archive:{path}"), task);
+    }
+
+    fn subscribe_media_surface(
+        &mut self,
+        path: &str,
+        surface: &Entity<MediaSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe(surface, move |this, _emitter, event, cx| match event {
+            MediaSurfaceEvent::QuoteToChat { text } => {
+                cx.emit(CodeWorkbenchEvent::InsertComposerReference {
+                    text: text.clone(),
+                    focus: true,
+                });
+            }
+            MediaSurfaceEvent::OpenInSystemApp { path } => {
+                this.open_external(path.clone(), None, false, cx);
+            }
+        });
+        self.media_subscriptions.insert(path.to_owned(), sub);
+    }
+
+    fn subscribe_hex_surface(
+        &mut self,
+        path: &str,
+        surface: &Entity<HexSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe(surface, move |this, _emitter, event, cx| match event {
+            HexSurfaceEvent::QuoteToChat { text } => {
+                cx.emit(CodeWorkbenchEvent::InsertComposerReference {
+                    text: text.clone(),
+                    focus: true,
+                });
+            }
+            HexSurfaceEvent::OpenInSystemApp { path } => {
+                this.open_external(path.clone(), None, false, cx);
+            }
+        });
+        self.hex_subscriptions.insert(path.to_owned(), sub);
+    }
+
+    pub(crate) fn open_hex(&mut self, path: String, cx: &mut Context<Self>) {
+        self.editor_bindings.remove(&path);
+        if !is_local_external_path(&path) {
+            let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+            else {
+                self.presentations.insert(
+                    path,
+                    FilePresentation::Error {
+                        code: "workspace_not_selected".into(),
+                        message: "select a workspace before opening a file".into(),
+                    },
+                );
+                return;
+            };
+            let local_path = self.local_page_path(&path);
+            let request_path = path.clone();
+            let workspace_id = workspace.id.clone();
+            let surface = cx.new(|cx| {
+                HexSurface::new_with_backend(
+                    backend,
+                    Some(workspace_id),
+                    request_path,
+                    local_path,
+                    cx,
+                )
+            });
+            self.subscribe_hex_surface(&path, &surface, cx);
+            self.presentations
+                .insert(path, FilePresentation::Hex(surface));
+            cx.notify();
+            return;
+        }
+
+        self.presentations
+            .insert(path.clone(), FilePresentation::Loading);
+        let request_path = path.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { local_external_file_path(&request_path) });
+        let task_path = path.clone();
+        let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.presentations.remove(&task_path);
+                match outcome {
+                    Ok(Ok(absolute)) => {
+                        let surface = cx.new(|cx| HexSurface::new_local_external(absolute, cx));
+                        this.subscribe_hex_surface(&task_path, &surface, cx);
+                        this.presentations
+                            .insert(task_path, FilePresentation::Hex(surface));
+                    }
+                    Ok(Err(error)) => {
+                        this.presentations
+                            .insert(task_path, FilePresentation::backend_error(error));
+                    }
+                    Err(_) => {
+                        this.presentations.insert(
+                            task_path,
+                            FilePresentation::Error {
+                                code: "preview_materialize_failed".into(),
+                                message: "the preview task stopped unexpectedly".into(),
+                            },
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.file_tasks.insert(path, task);
+        cx.notify();
+    }
+
+    fn subscribe_log_stream_surface(
+        &mut self,
+        path: &str,
+        surface: &Entity<LogStreamSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe(surface, move |this, _emitter, event, cx| match event {
+            LogStreamSurfaceEvent::QuoteToChat { text } => {
+                cx.emit(CodeWorkbenchEvent::InsertComposerReference {
+                    text: text.clone(),
+                    focus: true,
+                });
+            }
+            LogStreamSurfaceEvent::OpenInSystemApp { path } => {
+                this.open_external(path.clone(), None, false, cx);
+            }
+        });
+        self.log_stream_subscriptions.insert(path.to_owned(), sub);
+    }
+
+    fn open_log_stream(&mut self, path: String, cx: &mut Context<Self>) {
+        self.editor_bindings.remove(&path);
+        if !is_local_external_path(&path) {
+            let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+            else {
+                self.presentations.insert(
+                    path,
+                    FilePresentation::Error {
+                        code: "workspace_not_selected".into(),
+                        message: "select a workspace before opening a file".into(),
+                    },
+                );
+                return;
+            };
+            let local_path = self.local_page_path(&path);
+            let request_path = path.clone();
+            let workspace_id = workspace.id.clone();
+            let surface = cx.new(|cx| {
+                LogStreamSurface::new_with_backend(
+                    backend,
+                    Some(workspace_id),
+                    request_path,
+                    local_path,
+                    cx,
+                )
+            });
+            self.subscribe_log_stream_surface(&path, &surface, cx);
+            self.presentations
+                .insert(path, FilePresentation::LogStream(surface));
+            cx.notify();
+            return;
+        }
+
+        self.presentations
+            .insert(path.clone(), FilePresentation::Loading);
+        let request_path = path.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { local_external_file_path(&request_path) });
+        let task_path = path.clone();
+        let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.presentations.remove(&task_path);
+                match outcome {
+                    Ok(Ok(absolute)) => {
+                        let surface =
+                            cx.new(|cx| LogStreamSurface::new_local_external(absolute, cx));
+                        this.subscribe_log_stream_surface(&task_path, &surface, cx);
+                        this.presentations
+                            .insert(task_path, FilePresentation::LogStream(surface));
+                    }
+                    Ok(Err(error)) => {
+                        this.presentations
+                            .insert(task_path, FilePresentation::backend_error(error));
+                    }
+                    Err(_) => {
+                        this.presentations.insert(
+                            task_path,
+                            FilePresentation::Error {
+                                code: "preview_materialize_failed".into(),
+                                message: "the preview task stopped unexpectedly".into(),
+                            },
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.file_tasks.insert(path, task);
+        cx.notify();
+    }
+
+    fn open_media(&mut self, path: String, cx: &mut Context<Self>) {
+        self.editor_bindings.remove(&path);
+        if !is_local_external_path(&path) {
+            let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+            else {
+                self.presentations.insert(
+                    path,
+                    FilePresentation::Error {
+                        code: "workspace_not_selected".into(),
+                        message: "select a workspace before opening a file".into(),
+                    },
+                );
+                return;
+            };
+            let local_path = self.local_page_path(&path);
+            let request_path = path.clone();
+            let workspace_id = workspace.id.clone();
+            let surface = cx.new(|cx| {
+                MediaSurface::new_with_backend(
+                    backend,
+                    Some(workspace_id),
+                    request_path,
+                    local_path,
+                    cx,
+                )
+            });
+            self.subscribe_media_surface(&path, &surface, cx);
+            self.presentations
+                .insert(path, FilePresentation::Media(surface));
+            cx.notify();
+            return;
+        }
+
+        self.presentations
+            .insert(path.clone(), FilePresentation::Loading);
+        let request_path = path.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(cx, async move { local_external_file_path(&request_path) });
+        let task_path = path.clone();
+        let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.presentations.remove(&task_path);
+                match outcome {
+                    Ok(Ok(absolute)) => {
+                        let surface = cx.new(|cx| MediaSurface::new_local_external(absolute, cx));
+                        this.subscribe_media_surface(&task_path, &surface, cx);
+                        this.presentations
+                            .insert(task_path, FilePresentation::Media(surface));
+                    }
+                    Ok(Err(error)) => {
+                        this.presentations
+                            .insert(task_path, FilePresentation::backend_error(error));
+                    }
+                    Err(_) => {
+                        this.presentations.insert(
+                            task_path,
+                            FilePresentation::Error {
+                                code: "preview_materialize_failed".into(),
+                                message: "the preview task stopped unexpectedly".into(),
+                            },
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.file_tasks.insert(format!("media:{path}"), task);
+    }
+
+    fn flush_pending_data_source_loads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_data_source_loads.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.pending_data_source_loads);
+        for path in paths {
+            self.load_file(path, window, cx);
+        }
+    }
+
     fn ensure_editor_binding(
         &mut self,
         path: &str,
@@ -12485,11 +13052,13 @@ impl CodeWorkbench {
             return;
         };
         let request_path = path.clone();
+        let encoding_override = self.encoding_overrides.get(&path).copied();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let request = FileReadRequest {
                 workspace_id,
                 path: request_path,
                 max_bytes: Some(FILE_PREVIEW_MAX_BYTES),
+                encoding_override,
             };
             match backend.file().read_file(request).await {
                 Ok(file) => Ok(Some(file)),
@@ -12686,6 +13255,7 @@ impl CodeWorkbench {
             .insert(path.clone(), FilePresentation::Loading);
         let workspace = self.workspace.clone();
         let workspace_generation = workspace.as_ref().map(|workspace| workspace.generation);
+        let encoding_override = self.encoding_overrides.get(&path).copied();
         let runner = if is_local_external_path(&path) {
             let path = path.clone();
             let workspace_id = workspace
@@ -12693,7 +13263,7 @@ impl CodeWorkbench {
                 .map(|workspace| workspace.id.clone())
                 .unwrap_or_default();
             gpui_tokio::Tokio::spawn(cx, async move {
-                read_local_preview_file(Path::new(&path), workspace_id)
+                read_local_preview_file(Path::new(&path), workspace_id, encoding_override)
             })
         } else {
             let (Some(backend), Some(workspace)) = (self.backend.clone(), workspace) else {
@@ -12703,6 +13273,7 @@ impl CodeWorkbench {
                 workspace_id: workspace.id.clone(),
                 path: path.clone(),
                 max_bytes: Some(FILE_PREVIEW_MAX_BYTES),
+                encoding_override,
             };
             gpui_tokio::Tokio::spawn(cx, async move { backend.file().read_file(request).await })
         };
@@ -12723,7 +13294,16 @@ impl CodeWorkbench {
                         }
                         let preview_kind = content_preview_kind(&file);
                         match preview_kind {
-                            ContentPreviewKind::TextEditor | ContentPreviewKind::Markdown => {
+                            ContentPreviewKind::TextEditor
+                            | ContentPreviewKind::Markdown
+                            | ContentPreviewKind::Diagram => {
+                                if file.size_bytes > vibex_core::LARGE_TEXT_STREAM_THRESHOLD_BYTES
+                                    || (preview_kind == ContentPreviewKind::TextEditor
+                                        && file.truncated)
+                                {
+                                    this.open_log_stream(task_path.clone(), cx);
+                                    return;
+                                }
                                 let markdown = preview_kind == ContentPreviewKind::Markdown;
                                 let content = file.content.clone().unwrap_or_default();
                                 this.editors.insert_read(file);
@@ -12778,9 +13358,44 @@ impl CodeWorkbench {
                                     this.open_office(task_path.clone(), cx);
                                 }
                             }
+                            ContentPreviewKind::DataTable => {
+                                if this.data_source_paths.contains(&task_path)
+                                    && file.content.is_some()
+                                {
+                                    let content = file.content.clone().unwrap_or_default();
+                                    this.editors.insert_read(file);
+                                    let input = this.ensure_editor_binding(&task_path, window, cx);
+                                    let (tab_size, hard_tabs) =
+                                        editor_commands::detect_indentation(&content);
+                                    if let Some(binding) = this.editor_bindings.get_mut(&task_path)
+                                    {
+                                        binding.tab_size = tab_size;
+                                        binding.hard_tabs = hard_tabs;
+                                        binding.agent_edited_notice = false;
+                                        binding.agent_edit_lines.clear(cx);
+                                    }
+                                    input.update(cx, |input, cx| {
+                                        input.set_highlighter(language_for_path(&task_path), cx);
+                                        input.set_tab_size(
+                                            TabSize {
+                                                tab_size,
+                                                hard_tabs,
+                                            },
+                                            cx,
+                                        );
+                                        input.set_value(content.clone(), window, cx);
+                                    });
+                                    this.sync_editor_git_gutter(&task_path, cx);
+                                    this.presentations.remove(&task_path);
+                                } else {
+                                    this.open_data(task_path.clone(), cx);
+                                }
+                            }
+                            ContentPreviewKind::Archive => {
+                                this.open_archive(task_path.clone(), cx);
+                            }
                             ContentPreviewKind::MediaExternalOnly => {
-                                this.presentations
-                                    .insert(task_path.clone(), FilePresentation::MediaExternalOnly);
+                                this.open_media(task_path.clone(), cx);
                             }
                             ContentPreviewKind::UnsupportedBinary => {
                                 this.presentations.insert(
@@ -12959,12 +13574,20 @@ impl CodeWorkbench {
     }
 
     fn load_image(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(format) = image_format_for_path(&path) else {
-            self.presentations.insert(
-                path,
-                FilePresentation::Unsupported("Unsupported image format".into()),
-            );
-            return;
+        let modern_image = crate::modern_image::is_modern_image_path(&path);
+        let format = if modern_image {
+            None
+        } else {
+            match image_format_for_path(&path) {
+                Some(fmt) => Some(fmt),
+                None => {
+                    self.presentations.insert(
+                        path,
+                        FilePresentation::Unsupported("Unsupported image format".into()),
+                    );
+                    return;
+                }
+            }
         };
         self.presentations
             .insert(path.clone(), FilePresentation::Loading);
@@ -12978,13 +13601,18 @@ impl CodeWorkbench {
                 .map(|workspace| workspace.id.clone())
                 .unwrap_or_default();
             gpui_tokio::Tokio::spawn(cx, async move {
-                let metadata = read_local_preview_file(Path::new(&local_path), workspace_id)?;
+                let metadata = read_local_preview_file(Path::new(&local_path), workspace_id, None)?;
                 let bytes = read_local_file_bytes(Path::new(&local_path), IMAGE_SOURCE_MAX_BYTES)?;
                 let raw_bytes = Arc::new(bytes.clone());
-                let image = Image::from_bytes(format, bytes);
-                let rendered = image.to_image_data(svg_renderer).map_err(|error| {
-                    BackendError::failed("image_decode_failed", error.to_string())
-                })?;
+                let rendered = if let Some(format) = format {
+                    let image = Image::from_bytes(format, bytes);
+                    image.to_image_data(svg_renderer).map_err(|error| {
+                        BackendError::failed("image_decode_failed", error.to_string())
+                    })?
+                } else {
+                    let rgba = crate::modern_image::decode_modern_image_rgba(&local_path, &bytes)?;
+                    crate::modern_image::rgba_to_render_image(rgba)
+                };
                 Ok::<_, BackendError>((metadata, raw_bytes, rendered))
             })
         } else {
@@ -12996,19 +13624,25 @@ impl CodeWorkbench {
                 workspace_id: workspace_id.clone(),
                 path: path.clone(),
                 max_bytes: Some(1),
+                encoding_override: None,
             };
             let byte_path = path.clone();
             gpui_tokio::Tokio::spawn(cx, async move {
                 let metadata = backend.file().read_file(request).await?;
                 let bytes = backend
                     .file()
-                    .read_file_bytes(workspace_id, byte_path, IMAGE_SOURCE_MAX_BYTES)
+                    .read_file_bytes(workspace_id, byte_path.clone(), IMAGE_SOURCE_MAX_BYTES)
                     .await?;
                 let raw_bytes = Arc::new(bytes.clone());
-                let image = Image::from_bytes(format, bytes);
-                let rendered = image.to_image_data(svg_renderer).map_err(|error| {
-                    BackendError::failed("image_decode_failed", error.to_string())
-                })?;
+                let rendered = if let Some(format) = format {
+                    let image = Image::from_bytes(format, bytes);
+                    image.to_image_data(svg_renderer).map_err(|error| {
+                        BackendError::failed("image_decode_failed", error.to_string())
+                    })?
+                } else {
+                    let rgba = crate::modern_image::decode_modern_image_rgba(&byte_path, &bytes)?;
+                    crate::modern_image::rgba_to_render_image(rgba)
+                };
                 Ok::<_, BackendError>((metadata, raw_bytes, rendered))
             })
         };
@@ -13278,12 +13912,39 @@ impl CodeWorkbench {
             if force || !self.editors.buffers.contains_key(path) {
                 self.editor_bindings.remove(path);
                 self.office_subscriptions.remove(path);
-                if let Some(FilePresentation::Office(surface)) = self.presentations.remove(path) {
-                    surface.update(cx, |s, cx| s.release_resources(cx));
+                self.data_subscriptions.remove(path);
+                self.archive_subscriptions.remove(path);
+                self.media_subscriptions.remove(path);
+                self.hex_subscriptions.remove(path);
+                self.log_stream_subscriptions.remove(path);
+                self.data_source_paths.remove(path);
+                self.pending_data_source_loads.remove(path);
+                match self.presentations.remove(path) {
+                    Some(FilePresentation::Office(surface)) => {
+                        surface.update(cx, |s, cx| s.release_resources(cx));
+                    }
+                    Some(FilePresentation::Data(surface)) => {
+                        surface.update(cx, |s, cx| s.release_resources(cx));
+                    }
+                    Some(FilePresentation::Archive(surface)) => {
+                        surface.update(cx, |s, cx| s.release_resources(cx));
+                    }
+                    Some(FilePresentation::Media(surface)) => {
+                        surface.update(cx, |s, cx| s.release_resources(cx));
+                    }
+                    Some(FilePresentation::Hex(surface)) => {
+                        surface.update(cx, |s, cx| s.release_resources(cx));
+                    }
+                    Some(FilePresentation::LogStream(surface)) => {
+                        surface.update(cx, |s, cx| s.release_resources(cx));
+                    }
+                    _ => {}
                 }
                 self.markdown_view_modes.remove(path);
+                self.encoding_overrides.remove(path);
                 self.markdown_toc_open.remove(path);
                 self.image_viewer_states.remove(path);
+                self.diagram_viewer_states.remove(path);
                 if self
                     .markdown_find
                     .as_ref()
@@ -13455,6 +14116,7 @@ impl CodeWorkbench {
         }
         if prev == MarkdownViewMode::Source
             && mode != MarkdownViewMode::Source
+            && content_preview_kind_for_path(&path) == ContentPreviewKind::Markdown
             && let Some(source) = self
                 .editors
                 .buffers
@@ -13464,6 +14126,102 @@ impl CodeWorkbench {
             self.start_markdown_scan(path, source, cx);
         }
         cx.notify();
+    }
+
+    fn export_diagram_svg(&mut self, path: String, svg: Arc<str>, cx: &mut Context<Self>) {
+        let stem = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("diagram");
+        let suggested = format!("{stem}.svg");
+        let start_dir = self.local_workspace_root.clone();
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_file_name(&suggested)
+                .add_filter("SVG", &["svg"]);
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(picked) = dialog.save_file().await else {
+                return;
+            };
+            let target = picked.path().to_path_buf();
+            let write_result = std::fs::write(&target, svg.as_bytes());
+            let _ = entity.update(cx, |this, cx| {
+                match write_result {
+                    Ok(()) => {
+                        this.pending_note = Some(
+                            locale::text(
+                                "Exported diagram SVG",
+                                "已导出图表 SVG",
+                                "已匯出圖表 SVG",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        this.pending_error = Some(format!("Failed to export SVG: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn export_diagram_png(
+        &mut self,
+        path: String,
+        svg: Arc<str>,
+        logical_w: f32,
+        logical_h: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let stem = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("diagram");
+        let suggested = format!("{stem}.png");
+        let start_dir = self.local_workspace_root.clone();
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_file_name(&suggested)
+                .add_filter("PNG", &["png"]);
+            if let Some(dir) = start_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(picked) = dialog.save_file().await else {
+                return;
+            };
+            let target = picked.path().to_path_buf();
+            let export_result =
+                crate::markdown_diagrams::rasterize_svg_to_png_bytes(&svg, logical_w, logical_h)
+                    .and_then(|png| {
+                        std::fs::write(&target, png)
+                            .map_err(|err| format!("Failed to write PNG: {err}"))
+                    });
+            let _ = entity.update(cx, |this, cx| {
+                match export_result {
+                    Ok(()) => {
+                        this.pending_note = Some(
+                            locale::text(
+                                "Exported diagram PNG",
+                                "已导出图表 PNG",
+                                "已匯出圖表 PNG",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        this.pending_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_markdown_toc(&mut self, path: String, cx: &mut Context<Self>) {
@@ -13690,6 +14448,7 @@ impl CodeWorkbench {
             workspace_id: workspace.id.clone(),
             path: path.clone(),
             max_bytes: Some(FILE_PREVIEW_MAX_BYTES),
+            encoding_override: self.encoding_overrides.get(&path).copied(),
         };
         let workspace_generation = workspace.generation;
         let runner =
@@ -13753,6 +14512,13 @@ impl CodeWorkbench {
             let surface = surface.clone();
             surface.update(cx, |s, cx| {
                 s.save_now(false, cx);
+            });
+            return;
+        }
+        if let Some(FilePresentation::Data(surface)) = self.presentations.get(&path) {
+            let surface = surface.clone();
+            surface.update(cx, |s, cx| {
+                s.save_document(cx);
             });
             return;
         }
@@ -14189,11 +14955,19 @@ impl CodeWorkbench {
             .into_iter()
             .map(|(path, mode)| (replace_path_prefix(&path, source, destination), mode))
             .collect();
+        self.encoding_overrides = std::mem::take(&mut self.encoding_overrides)
+            .into_iter()
+            .map(|(path, enc)| (replace_path_prefix(&path, source, destination), enc))
+            .collect();
         self.markdown_toc_open = std::mem::take(&mut self.markdown_toc_open)
             .into_iter()
             .map(|path| replace_path_prefix(&path, source, destination))
             .collect();
         self.image_viewer_states = std::mem::take(&mut self.image_viewer_states)
+            .into_iter()
+            .map(|(path, state)| (replace_path_prefix(&path, source, destination), state))
+            .collect();
+        self.diagram_viewer_states = std::mem::take(&mut self.diagram_viewer_states)
             .into_iter()
             .map(|(path, state)| (replace_path_prefix(&path, source, destination), state))
             .collect();
@@ -15796,6 +16570,29 @@ impl CodeWorkbench {
         }
     }
 
+    pub(crate) fn reopen_file_with_encoding(
+        &mut self,
+        path: String,
+        encoding: FileEncoding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editors.buffers.get(&path).is_some_and(|b| b.dirty) {
+            self.pending_error = Some(
+                locale::text(
+                    "Save or discard unsaved changes before reopening with another encoding",
+                    "以其他编码重新打开前，请先保存或放弃未保存的修改",
+                    "以其他編碼重新開啟前，請先儲存或放棄未儲存的修改",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.encoding_overrides.insert(path.clone(), encoding);
+        self.load_file(path, window, cx);
+    }
+
     pub(crate) fn set_editor_line_ending(
         &mut self,
         path: String,
@@ -15948,6 +16745,7 @@ impl CodeWorkbench {
         };
         let req_path = path.clone();
         let workspace_id = workspace.id.clone();
+        let encoding_override = self.encoding_overrides.get(&path).copied();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .file()
@@ -15955,6 +16753,7 @@ impl CodeWorkbench {
                     workspace_id,
                     path: req_path,
                     max_bytes: Some(FILE_PREVIEW_MAX_BYTES),
+                    encoding_override,
                 })
                 .await
         });
@@ -17063,6 +17862,7 @@ impl CodeWorkbench {
             workspace_id: workspace.id,
             path: normalized.clone(),
             max_bytes: Some(FILE_PREVIEW_MAX_BYTES),
+            encoding_override: None,
         };
         let runner =
             gpui_tokio::Tokio::spawn(cx, async move { backend.file().read_file(request).await });
@@ -20513,6 +21313,10 @@ impl CodeWorkbench {
                     self.presentations.get(path),
                     Some(FilePresentation::Office(surface)) if surface.read(cx).is_dirty()
                 )
+                || matches!(
+                    self.presentations.get(path),
+                    Some(FilePresentation::Data(surface)) if surface.read(cx).is_dirty()
+                )
         });
         let select_id = tab.id.clone();
         let keyboard_select_id = tab.id.clone();
@@ -22771,6 +23575,427 @@ impl CodeWorkbench {
                 .child(body)
                 .into_any_element();
         }
+        if content_preview_kind_for_path(&path) == ContentPreviewKind::Diagram
+            && md_mode != MarkdownViewMode::Source
+            && let Some(buffer) = self.editors.buffers.get(&path).cloned()
+        {
+            let render_outcome = crate::markdown_diagrams::render_standalone_diagram(
+                &path,
+                &buffer.content,
+                cx.theme(),
+            );
+            let diagram_state = self.diagram_viewer_states.entry(path.clone()).or_default();
+            let (active_render, parse_error) = match render_outcome {
+                Ok(rendered) => {
+                    diagram_state.last_valid = Some(rendered.clone());
+                    (Some(rendered), None)
+                }
+                Err(err) => (diagram_state.last_valid.clone(), Some(err)),
+            };
+            let zoom = diagram_state.zoom;
+            let diag_external = is_local_external_path(&path);
+            let (diag_parent, diag_breadcrumbs) = Self::breadcrumb_segments(&path, diag_external);
+            let badge_label = active_render
+                .as_ref()
+                .map(|r| format!("{} · {}", r.engine.label(), r.kind_label))
+                .or_else(|| {
+                    crate::markdown_diagrams::StandaloneDiagramEngine::for_path(&path)
+                        .map(|e| e.label().to_string())
+                })
+                .unwrap_or_else(|| "Diagram".to_string());
+            let zoom_out_path = path.clone();
+            let zoom_in_path = path.clone();
+            let zoom_reset_path = path.clone();
+            let split_path = path.clone();
+            let preview_only_path = path.clone();
+            let edit_path = path.clone();
+            let locate_path = path.clone();
+            let export_entity = cx.weak_entity();
+            let export_path = path.clone();
+            let export_render = active_render.clone();
+            let copy_svg_payload = active_render.as_ref().map(|r| r.svg.clone());
+            let radius = cx.theme().semantic_tokens().radius.md;
+
+            let diagram_canvas = v_flex()
+                .flex_1()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .bg(cx.theme().background)
+                .when_some(parse_error, |this, err| {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .flex_none()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(cx.theme().warning.opacity(0.45))
+                            .bg(cx.theme().warning.opacity(0.10))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().warning_foreground)
+                                    .child(err),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .id(format!("diagram-canvas:{path}"))
+                        .flex_1()
+                        .size_full()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_scroll()
+                        .p_6()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(match active_render {
+                            Some(rendered) => {
+                                let w = (rendered.logical_width * zoom).max(1.0);
+                                let h = (rendered.logical_height * zoom).max(1.0);
+                                div()
+                                    .rounded(radius)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().muted.opacity(0.22))
+                                    .p_4()
+                                    .child(
+                                        img(rendered.image)
+                                            .w(px(w))
+                                            .h(px(h))
+                                            .object_fit(gpui::ObjectFit::Contain),
+                                    )
+                                    .into_any_element()
+                            }
+                            None => v_flex()
+                                .max_w(px(420.0))
+                                .items_center()
+                                .gap_2()
+                                .p_4()
+                                .rounded(radius)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().muted.opacity(0.22))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground)
+                                        .child(locale::text(
+                                            "Unable to render diagram preview",
+                                            "暂时无法渲染图表预览",
+                                            "暫時無法渲染圖表預覽",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(locale::text(
+                                            "Switch to Split or Source view to inspect and edit the diagram syntax.",
+                                            "切换到分屏或源码模式查看并编辑图表语法。",
+                                            "切換到分割或原始碼模式檢視並編輯圖表語法。",
+                                        )),
+                                )
+                                .into_any_element(),
+                        }),
+                );
+
+            let diagram_body = if md_mode == MarkdownViewMode::Split
+                && let Some(binding) = self.editor_bindings.get(&path).cloned()
+            {
+                let editable = !diag_external && buffer.editable();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        h_resizable(format!("diagram-split:{path}"))
+                            .child(
+                                resizable_panel()
+                                    .size_range(px(220.0)..gpui::Pixels::MAX)
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .min_h_0()
+                                            .font_family(self.code_font_family.clone())
+                                            .text_size(px(f32::from(self.code_font_size)))
+                                            .font_weight(code_font_weight(cx))
+                                            .child({
+                                                let cm_input = binding.input.clone();
+                                                let cm_blame = self.editor_blame_enabled;
+                                                let cm_has_diags = self
+                                                    .editor_diagnostics_cache
+                                                    .get(&path)
+                                                    .is_some_and(|items| !items.is_empty());
+                                                Editor::new(&binding.input)
+                                                    .appearance(false)
+                                                    .h_full()
+                                                    .readonly(!editable)
+                                                    .context_menu(move |menu, _, cx| {
+                                                        build_editor_native_context_menu(
+                                                            menu,
+                                                            cm_input
+                                                                .read(cx)
+                                                                .context_menu_capabilities(),
+                                                            editable,
+                                                            diag_external,
+                                                            cm_blame,
+                                                            cm_has_diags,
+                                                        )
+                                                    })
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size_range(px(220.0)..gpui::Pixels::MAX)
+                                    .child(diagram_canvas),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                diagram_canvas.into_any_element()
+            };
+
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                .child(
+                    h_flex()
+                        .h(px(30.0))
+                        .flex_none()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .bg(cx.theme().muted.opacity(0.18))
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .items_center()
+                                .gap_2()
+                                .when(!diag_breadcrumbs.is_empty(), |this| {
+                                    this.child(self.render_editor_breadcrumbs(
+                                        &format!("diagram:{path}"),
+                                        diag_breadcrumbs,
+                                        cx,
+                                    ))
+                                })
+                                .when(diag_external && !diag_parent.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(diag_parent.clone()),
+                                    )
+                                })
+                                .child(preview_badge(&badge_label, cx)),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new(format!("diagram-zoom-out:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::Minus)
+                                        .tooltip(locale::text("Zoom out", "缩小", "縮小"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let st = this
+                                                .diagram_viewer_states
+                                                .entry(zoom_out_path.clone())
+                                                .or_default();
+                                            st.zoom = (st.zoom / 1.25).clamp(0.5, 3.0);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("diagram-zoom-reset:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .text_xs()
+                                        .label(format!("{}%", (zoom * 100.0).round() as i32))
+                                        .tooltip(locale::text("Reset zoom", "重置缩放", "重設縮放"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let st = this
+                                                .diagram_viewer_states
+                                                .entry(zoom_reset_path.clone())
+                                                .or_default();
+                                            st.zoom = 1.0;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("diagram-zoom-in:{path}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::Plus)
+                                        .tooltip(locale::text("Zoom in", "放大", "放大"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let st = this
+                                                .diagram_viewer_states
+                                                .entry(zoom_in_path.clone())
+                                                .or_default();
+                                            st.zoom = (st.zoom * 1.25).clamp(0.5, 3.0);
+                                            cx.notify();
+                                        })),
+                                )
+                                .when_some(copy_svg_payload, |this, svg| {
+                                    this.child(
+                                        Button::new(format!("diagram-copy-svg:{path}"))
+                                            .small()
+                                            .ghost()
+                                            .compact()
+                                            .icon(IconName::Copy)
+                                            .tooltip(locale::text(
+                                                "Copy SVG",
+                                                "复制 SVG",
+                                                "複製 SVG",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        svg.to_string(),
+                                                    ),
+                                                );
+                                                this.pending_note = Some(
+                                                    locale::text(
+                                                        "Copied diagram SVG",
+                                                        "已复制图表 SVG",
+                                                        "已複製圖表 SVG",
+                                                    )
+                                                    .to_string(),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when_some(export_render, |this, render_for_export| {
+                                    this.child(
+                                        Button::new(format!("diagram-export:{path}"))
+                                            .small()
+                                            .ghost()
+                                            .compact()
+                                            .icon(Icon::default().path("icons/vibex/download.svg"))
+                                            .tooltip(locale::text("Export", "导出", "匯出"))
+                                            .dropdown_menu(move |menu, _, _| {
+                                                let e_svg = export_entity.clone();
+                                                let p_svg = export_path.clone();
+                                                let svg_only = render_for_export.svg.clone();
+                                                let e_png = export_entity.clone();
+                                                let p_png = export_path.clone();
+                                                let svg_for_png = render_for_export.svg.clone();
+                                                let lw = render_for_export.logical_width;
+                                                let lh = render_for_export.logical_height;
+                                                menu.item(
+                                                    PopupMenuItem::new(locale::text(
+                                                        "Export SVG",
+                                                        "导出 SVG",
+                                                        "匯出 SVG",
+                                                    ))
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = e_svg.update(cx, |this, cx| {
+                                                            this.export_diagram_svg(
+                                                                p_svg.clone(),
+                                                                svg_only.clone(),
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(locale::text(
+                                                        "Export PNG",
+                                                        "导出 PNG",
+                                                        "匯出 PNG",
+                                                    ))
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = e_png.update(cx, |this, cx| {
+                                                            this.export_diagram_png(
+                                                                p_png.clone(),
+                                                                svg_for_png.clone(),
+                                                                lw,
+                                                                lh,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new(format!("split-diagram:{path}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .selected(md_mode == MarkdownViewMode::Split)
+                                        .icon(Icon::default().path("icons/vibex/columns-2.svg"))
+                                        .disabled(diag_external)
+                                        .tooltip(locale::text(
+                                            "Split edit & preview",
+                                            "分屏实时预览",
+                                            "分割即時預覽",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let next = if this.markdown_view_mode(&split_path)
+                                                == MarkdownViewMode::Split
+                                            {
+                                                MarkdownViewMode::Preview
+                                            } else {
+                                                MarkdownViewMode::Split
+                                            };
+                                            this.set_markdown_view_mode(
+                                                preview_only_path.clone(),
+                                                next,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("edit-diagram:{path}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .icon(Icon::default().path("icons/vibex/pencil.svg"))
+                                        .disabled(diag_external)
+                                        .tooltip(locale::text(
+                                            "Edit diagram source",
+                                            "编辑图表源码",
+                                            "編輯圖表原始碼",
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_markdown_source(edit_path.clone(), cx)
+                                        })),
+                                )
+                                .when(!diag_external, |this| {
+                                    this.child(reveal_in_files_button(
+                                        format!("diagram-reveal:{path}"),
+                                        locate_path,
+                                        cx,
+                                    ))
+                                }),
+                        ),
+                )
+                .child(diagram_body)
+                .into_any_element();
+        }
         if let Some(binding) = self.editor_bindings.get(&path).cloned() {
             let buffer = self.editors.buffers.get(&path).cloned();
             let save_path = path.clone();
@@ -23072,8 +24297,52 @@ impl CodeWorkbench {
                                 })
                                 .when(
                                     content_preview_kind_for_path(&path)
-                                        == ContentPreviewKind::Markdown,
+                                        == ContentPreviewKind::DataTable,
                                     |this| {
+                                        let table_path = path.clone();
+                                        this.child(
+                                            Button::new(format!("data-table-view:{path}"))
+                                                .small()
+                                                .ghost()
+                                                .compact()
+                                                .icon(IconName::Eye)
+                                                .label(locale::text("Table", "表格", "表格"))
+                                                .tooltip(locale::text(
+                                                    "Open structured table view",
+                                                    "打开结构化表格视图",
+                                                    "開啟結構化表格檢視",
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this
+                                                        .editors
+                                                        .buffers
+                                                        .get(&table_path)
+                                                        .is_some_and(|b| b.dirty)
+                                                    {
+                                                        this.pending_error = Some(
+                                                            locale::text(
+                                                                "Save or discard unsaved changes before switching to Table view",
+                                                                "切换到表格视图前请先保存或放弃未保存的修改",
+                                                                "切換到表格檢視前請先儲存或放棄未儲存的修改",
+                                                            )
+                                                            .to_string(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    this.open_data(table_path.clone(), cx);
+                                                })),
+                                        )
+                                    },
+                                )
+                                .when(
+                                    matches!(
+                                        content_preview_kind_for_path(&path),
+                                        ContentPreviewKind::Markdown | ContentPreviewKind::Diagram
+                                    ),
+                                    |this| {
+                                        let is_diagram = content_preview_kind_for_path(&path)
+                                            == ContentPreviewKind::Diagram;
                                         this.child(
                                             Button::new(format!("split-markdown-src:{path}"))
                                                 .small()
@@ -23102,11 +24371,19 @@ impl CodeWorkbench {
                                                 .ghost()
                                                 .compact()
                                                 .icon(IconName::Eye)
-                                                .tooltip(locale::text(
-                                                    "Preview Markdown",
-                                                    "预览 Markdown",
-                                                    "預覽 Markdown",
-                                                ))
+                                                .tooltip(if is_diagram {
+                                                    locale::text(
+                                                        "Preview diagram",
+                                                        "预览图表",
+                                                        "預覽圖表",
+                                                    )
+                                                } else {
+                                                    locale::text(
+                                                        "Preview Markdown",
+                                                        "预览 Markdown",
+                                                        "預覽 Markdown",
+                                                    )
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.toggle_markdown_source(
                                                         markdown_path.clone(),
@@ -23400,20 +24677,10 @@ impl CodeWorkbench {
                 let size_bytes = *size_bytes;
                 self.render_image_viewer(path, image, raw_bytes, width, height, size_bytes, cx)
             }
-            Some(FilePresentation::MediaExternalOnly) => self.render_native_boundary(
-                IconName::ExternalLink,
-                locale::text(
-                    "Media opens externally",
-                    "媒体将在外部打开",
-                    "媒體將在外部開啟",
-                ),
-                locale::text(
-                    "Native GPUI v1 preserves the current browser-media capability boundary",
-                    "原生 GPUI v1 当前通过外部浏览器打开媒体",
-                    "原生 GPUI v1 目前透過外部瀏覽器開啟媒體",
-                ),
-                cx,
-            ),
+            Some(FilePresentation::Media(surface)) => surface
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
             Some(FilePresentation::Pdf(surface)) => surface
                 .clone()
                 .cached(StyleRefinement::default().size_full())
@@ -23422,18 +24689,43 @@ impl CodeWorkbench {
                 .clone()
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
-            Some(FilePresentation::Unsupported(message)) => self.render_native_boundary(
-                IconName::TriangleAlert,
-                locale::text("Unsupported file", "不支持的文件", "不支援的檔案"),
-                locale::localize_error_message(message),
-                cx,
-            ),
-            Some(FilePresentation::Error { code, message }) => self.render_native_boundary(
-                IconName::TriangleAlert,
-                locale::text("File preview failed", "文件预览失败", "檔案預覽失敗"),
-                locale::localize_error_message(&format!("{code}: {message}")),
-                cx,
-            ),
+            Some(FilePresentation::Data(surface)) => surface
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            Some(FilePresentation::Archive(surface)) => surface
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            Some(FilePresentation::Hex(surface)) => surface
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            Some(FilePresentation::LogStream(surface)) => surface
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            Some(FilePresentation::Unsupported(message)) => {
+                self.render_binary_boundary(path.clone(), message.clone(), cx)
+            }
+            Some(FilePresentation::Error { code, message }) => {
+                let title = if code == "image_codec_unavailable" {
+                    locale::text(
+                        "System image codec unavailable",
+                        "系统图像解码器不可用",
+                        "系統影像解碼器不可用",
+                    )
+                } else {
+                    locale::text("File preview failed", "文件预览失败", "檔案預覽失敗")
+                };
+                self.render_native_boundary_for_path(
+                    IconName::TriangleAlert,
+                    title,
+                    locale::localize_error_message(&format!("{code}: {message}")),
+                    Some(path.clone()),
+                    cx,
+                )
+            }
             Some(FilePresentation::Markdown { .. }) | None => self.render_empty(
                 locale::text(
                     "File preview is not loaded",
@@ -24150,28 +25442,69 @@ impl CodeWorkbench {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .label(encoding)
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for enc in [
-                                    FileEncoding::Utf8,
-                                    FileEncoding::Utf8Bom,
-                                    FileEncoding::Utf16Le,
-                                    FileEncoding::Utf16Be,
-                                    FileEncoding::Latin1,
-                                ] {
-                                    let se_i = se.clone();
-                                    let p_i = p.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(editor_encoding_label(enc))
-                                            .checked(encoding_val == enc)
-                                            .disabled(!editable)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = se_i.update(cx, |this, cx| {
-                                                    this.set_editor_encoding(p_i.clone(), enc, cx)
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
+                            .dropdown_menu(move |menu, window, cx| {
+                                let se_reopen = se.clone();
+                                let p_reopen = p.clone();
+                                let se_save = se.clone();
+                                let p_save = p.clone();
+                                menu.submenu_with_icon(
+                                    None,
+                                    locale::text(
+                                        "Reopen with encoding",
+                                        "以编码重新打开",
+                                        "以編碼重新開啟",
+                                    ),
+                                    window,
+                                    cx,
+                                    move |mut submenu, _, _| {
+                                        for &enc in TEXT_ENCODING_CHOICES {
+                                            let se_i = se_reopen.clone();
+                                            let p_i = p_reopen.clone();
+                                            submenu = submenu.item(
+                                                PopupMenuItem::new(editor_encoding_label(enc))
+                                                    .checked(encoding_val == enc)
+                                                    .on_click(move |_, window, cx| {
+                                                        let _ = se_i.update(cx, |this, cx| {
+                                                            this.reopen_file_with_encoding(
+                                                                p_i.clone(),
+                                                                enc,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        submenu
+                                    },
+                                )
+                                .submenu_with_icon(
+                                    None,
+                                    locale::text("Save with encoding", "以编码保存", "以編碼儲存"),
+                                    window,
+                                    cx,
+                                    move |mut submenu, _, _| {
+                                        for &enc in TEXT_ENCODING_CHOICES {
+                                            let se_i = se_save.clone();
+                                            let p_i = p_save.clone();
+                                            submenu = submenu.item(
+                                                PopupMenuItem::new(editor_encoding_label(enc))
+                                                    .checked(encoding_val == enc)
+                                                    .disabled(!editable)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = se_i.update(cx, |this, cx| {
+                                                            this.set_editor_encoding(
+                                                                p_i.clone(),
+                                                                enc,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        submenu
+                                    },
+                                )
                             })
                     })
                     .child({
@@ -24275,7 +25608,9 @@ impl CodeWorkbench {
             .as_ref()
             .is_some_and(ImageEditSession::can_redo);
         let is_svg = path.to_ascii_lowercase().ends_with(".svg");
+        let is_modern_image = crate::modern_image::is_modern_image_path(&path);
         let can_edit_raster = !is_svg
+            && !is_modern_image
             && !is_local_external_path(&path)
             && (self.local_workspace_root.is_some()
                 || self.backend.as_ref().is_some_and(|backend| {
@@ -24318,6 +25653,15 @@ impl CodeWorkbench {
                         let rgba = dyn_img.to_rgba8();
                         let rotated = rotate_rgba_quarter_turns(&rgba, turns);
                         rgba_image_to_render_image(rotated)
+                    })
+                    .or_else(|| {
+                        let size = base_image.size(0);
+                        let w = u32::try_from(size.width.0).ok()?;
+                        let h = u32::try_from(size.height.0).ok()?;
+                        let bgra = base_image.as_bytes(0)?.to_vec();
+                        let img = image::RgbaImage::from_raw(w, h, bgra)?;
+                        let rotated = rotate_rgba_quarter_turns(&img, turns);
+                        Some(Arc::new(RenderImage::new(vec![image::Frame::new(rotated)])))
                     })
                     .unwrap_or_else(|| base_image.clone());
                 state.rotated_cache = Some((turns, rotated.clone()));
@@ -27850,6 +29194,85 @@ impl CodeWorkbench {
         message: impl Into<SharedString>,
         cx: &Context<Self>,
     ) -> AnyElement {
+        self.render_native_boundary_for_path(icon, title, message, None, cx)
+    }
+
+    fn render_binary_boundary(
+        &self,
+        path: String,
+        message: String,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let can_open_external =
+            self.local_workspace_root.is_some() || is_local_external_path(&path);
+        let hex_path = path.clone();
+        let ext_path = path.clone();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_4()
+            .text_center()
+            .child(Icon::new(IconName::File))
+            .child(div().text_sm().font_medium().child(locale::text(
+                "Binary file",
+                "二进制文件",
+                "二進位檔案",
+            )))
+            .child(
+                div()
+                    .max_w(px(460.0))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(locale::localize_error_message(&message)),
+            )
+            .child(
+                h_flex()
+                    .pt_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Button::new(format!("boundary-open-hex:{path}"))
+                            .small()
+                            .primary()
+                            .label(locale::text("Open in Hex", "用 Hex 打开", "以 Hex 開啟"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_hex(hex_path.clone(), cx);
+                            })),
+                    )
+                    .when(can_open_external, |this| {
+                        this.child(
+                            Button::new(format!("boundary-open-external:{path}"))
+                                .small()
+                                .secondary()
+                                .icon(IconName::ExternalLink)
+                                .label(locale::text(
+                                    "Open in system app",
+                                    "在系统应用中打开",
+                                    "在系統應用中開啟",
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_external(ext_path.clone(), None, false, cx);
+                                })),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_native_boundary_for_path(
+        &self,
+        icon: IconName,
+        title: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+        open_path: Option<String>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let can_open_external = open_path
+            .as_deref()
+            .is_some_and(|p| self.local_workspace_root.is_some() || is_local_external_path(p));
         v_flex()
             .size_full()
             .items_center()
@@ -27866,6 +29289,24 @@ impl CodeWorkbench {
                     .text_color(cx.theme().muted_foreground)
                     .child(message.into()),
             )
+            .when_some(open_path.filter(|_| can_open_external), |this, path| {
+                this.child(
+                    div().pt_2().child(
+                        Button::new(format!("boundary-open-external:{path}"))
+                            .small()
+                            .secondary()
+                            .icon(IconName::ExternalLink)
+                            .label(locale::text(
+                                "Open in system app",
+                                "在系统应用中打开",
+                                "在系統應用中開啟",
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_external(path.clone(), None, false, cx)
+                            })),
+                    ),
+                )
+            })
             .into_any_element()
     }
 }
@@ -27883,6 +29324,7 @@ impl Render for CodeWorkbench {
         self.drain_browser_texture_orphans(window);
         self.schedule_restore_hydration(window, cx);
         self.flush_pending_editor_refresh(window, cx);
+        self.flush_pending_data_source_loads(window, cx);
         self.present_pending_error(window, cx);
         self.present_pending_note(window, cx);
         self.present_pending_warning(window, cx);
@@ -29183,6 +30625,7 @@ impl CodeRightRail {
                         workspace_id: workspace.id.clone(),
                         path: path.clone(),
                         max_bytes: None,
+                        encoding_override: None,
                     })
                     .await
                     .map_err(|e| format!("{path}: {}", e.message))?;
@@ -38989,6 +40432,7 @@ fn read_local_file_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Backe
 fn read_local_preview_file(
     path: &Path,
     workspace_id: WorkspaceId,
+    encoding_override: Option<FileEncoding>,
 ) -> Result<FileReadResponse, BackendError> {
     let metadata = std::fs::metadata(path).map_err(|error| {
         BackendError::failed(
@@ -39007,9 +40451,24 @@ fn read_local_preview_file(
     let mut preview_kind = match content_kind {
         ContentPreviewKind::Markdown => FilePreviewKind::Markdown,
         ContentPreviewKind::Image => FilePreviewKind::Image,
-        ContentPreviewKind::TextEditor => FilePreviewKind::Text,
+        ContentPreviewKind::TextEditor | ContentPreviewKind::Diagram => FilePreviewKind::Text,
+        ContentPreviewKind::DataTable => {
+            if matches!(
+                Path::new(&path_string)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("csv" | "tsv")
+            ) {
+                FilePreviewKind::Text
+            } else {
+                FilePreviewKind::Binary
+            }
+        }
         ContentPreviewKind::Pdf
         | ContentPreviewKind::Office
+        | ContentPreviewKind::Archive
         | ContentPreviewKind::MediaExternalOnly
         | ContentPreviewKind::UnsupportedBinary => FilePreviewKind::Binary,
     };
@@ -39018,40 +40477,11 @@ fn read_local_preview_file(
     let bytes = &bytes[..bytes.len().min(FILE_PREVIEW_MAX_BYTES as usize)];
     let (content, mut encoding, mut line_ending) =
         if preview_kind == FilePreviewKind::Text || preview_kind == FilePreviewKind::Markdown {
-            let (content, encoding) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-                (decode_utf8_prefix(rest, truncated), FileEncoding::Utf8Bom)
-            } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-                let units = rest
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&pair| u16::from_le_bytes(pair))
-                    .collect::<Vec<_>>();
-                (
-                    Some(String::from_utf16_lossy(&units)),
-                    FileEncoding::Utf16Le,
-                )
-            } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-                let units = rest
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&pair| u16::from_be_bytes(pair))
-                    .collect::<Vec<_>>();
-                (
-                    Some(String::from_utf16_lossy(&units)),
-                    FileEncoding::Utf16Be,
-                )
-            } else if let Some(text) = decode_utf8_prefix(bytes, truncated) {
-                (Some(text), FileEncoding::Utf8)
-            } else if !bytes.contains(&0) {
-                (
-                    Some(bytes.iter().map(|&byte| char::from(byte)).collect()),
-                    FileEncoding::Latin1,
-                )
-            } else {
-                (None, FileEncoding::Binary)
-            };
+            let (content, encoding) =
+                match vibex_fs::decode_text_bytes(bytes, truncated, encoding_override) {
+                    Some((text, detected)) => (Some(text), detected),
+                    None => (None, FileEncoding::Binary),
+                };
             let line_ending = content
                 .as_deref()
                 .map(local_line_ending)
@@ -39093,23 +40523,6 @@ fn read_local_preview_file(
         line_ending,
         content_revision,
     })
-}
-
-fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<String> {
-    if !truncated {
-        return std::str::from_utf8(bytes).ok().map(str::to_string);
-    }
-    let mut end = bytes.len();
-    loop {
-        if end == 0 && !bytes.is_empty() {
-            return None;
-        }
-        match std::str::from_utf8(&bytes[..end]) {
-            Ok(content) => return Some(content.to_string()),
-            Err(_) if end > 0 => end -= 1,
-            Err(_) => return None,
-        }
-    }
 }
 
 fn read_local_file_prefix(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BackendError> {
@@ -39861,11 +41274,15 @@ fn surface_kind(target: &PreviewTarget) -> ContentSurfaceKind {
     match target {
         PreviewTarget::File { path } => match content_preview_kind_for_path(path) {
             ContentPreviewKind::TextEditor => ContentSurfaceKind::Text,
-            ContentPreviewKind::Markdown => ContentSurfaceKind::Markdown,
+            ContentPreviewKind::Markdown | ContentPreviewKind::Diagram => {
+                ContentSurfaceKind::Markdown
+            }
             ContentPreviewKind::Image => ContentSurfaceKind::Image,
             ContentPreviewKind::MediaExternalOnly => ContentSurfaceKind::Media,
             ContentPreviewKind::Pdf => ContentSurfaceKind::Pdf,
-            ContentPreviewKind::Office => ContentSurfaceKind::Office,
+            ContentPreviewKind::Office
+            | ContentPreviewKind::DataTable
+            | ContentPreviewKind::Archive => ContentSurfaceKind::Office,
             ContentPreviewKind::UnsupportedBinary => ContentSurfaceKind::Text,
         },
         PreviewTarget::Terminal { .. } => ContentSurfaceKind::Terminal,
@@ -39912,12 +41329,30 @@ fn editor_status(buffer: &vibex_desktop_model::EditorBufferModel) -> String {
     }
 }
 
+const TEXT_ENCODING_CHOICES: &[FileEncoding] = &[
+    FileEncoding::Utf8,
+    FileEncoding::Utf8Bom,
+    FileEncoding::Utf16Le,
+    FileEncoding::Utf16Be,
+    FileEncoding::Gb18030,
+    FileEncoding::Big5,
+    FileEncoding::ShiftJis,
+    FileEncoding::EucKr,
+    FileEncoding::Windows1252,
+    FileEncoding::Latin1,
+];
+
 fn editor_encoding_label(encoding: FileEncoding) -> &'static str {
     match encoding {
         FileEncoding::Utf8 => "UTF-8",
         FileEncoding::Utf8Bom => "UTF-8 BOM",
         FileEncoding::Utf16Le => "UTF-16 LE",
         FileEncoding::Utf16Be => "UTF-16 BE",
+        FileEncoding::Gb18030 => "GB18030",
+        FileEncoding::Big5 => "Big5",
+        FileEncoding::ShiftJis => "Shift-JIS",
+        FileEncoding::EucKr => "EUC-KR",
+        FileEncoding::Windows1252 => "Windows-1252",
         FileEncoding::Latin1 => "Latin-1",
         FileEncoding::Binary => "Binary",
     }
@@ -42754,8 +44189,8 @@ mod tests {
     fn local_external_text_files_use_the_read_only_preview_contract() {
         let file = tempfile::NamedTempFile::new().expect("temporary external file");
         std::fs::write(file.path(), "one\r\ntwo\r\n").expect("write temporary external file");
-        let response =
-            read_local_preview_file(file.path(), WorkspaceId::new()).expect("read local preview");
+        let response = read_local_preview_file(file.path(), WorkspaceId::new(), None)
+            .expect("read local preview");
         assert_eq!(
             response.path,
             file.path().to_string_lossy().replace('\\', "/")
@@ -42767,11 +44202,38 @@ mod tests {
     }
 
     #[test]
+    fn local_external_gb18030_files_decode_automatically_and_support_override() {
+        let file = tempfile::NamedTempFile::new().expect("temporary external gb18030 file");
+        let text = "中文日志预览：服务已启动完成。\n";
+        // GB18030 bytes for the Chinese text above (via vibex_fs encoding contract)
+        let gb_bytes: Vec<u8> = [
+            0xD6, 0xD0, 0xCE, 0xC4, 0xC8, 0xD5, 0xD6, 0xBE, 0xD4, 0xA4, 0xC0, 0xC0, 0xA3, 0xBA,
+            0xB7, 0xFE, 0xCE, 0xF1, 0xD2, 0xD1, 0xC6, 0xF4, 0xB6, 0xAF, 0xCD, 0xEA, 0xB3, 0xC9,
+            0xA1, 0xA3, 0x0A,
+        ]
+        .to_vec();
+        std::fs::write(file.path(), &gb_bytes).expect("write gb18030 file");
+        let auto_resp = read_local_preview_file(file.path(), WorkspaceId::new(), None)
+            .expect("read gb18030 local preview");
+        assert_eq!(auto_resp.encoding, FileEncoding::Gb18030);
+        assert_eq!(auto_resp.content.as_deref(), Some(text));
+
+        let override_resp = read_local_preview_file(
+            file.path(),
+            WorkspaceId::new(),
+            Some(FileEncoding::Windows1252),
+        )
+        .expect("reopen with override");
+        assert_eq!(override_resp.encoding, FileEncoding::Windows1252);
+        assert_ne!(override_resp.content.as_deref(), Some(text));
+    }
+
+    #[test]
     fn local_external_unknown_binary_files_are_not_offered_as_text() {
         let file = tempfile::NamedTempFile::new().expect("temporary external file");
         std::fs::write(file.path(), [0, 159, 146, 150]).expect("write binary file");
-        let response =
-            read_local_preview_file(file.path(), WorkspaceId::new()).expect("read local preview");
+        let response = read_local_preview_file(file.path(), WorkspaceId::new(), None)
+            .expect("read local preview");
         assert_eq!(response.preview_kind, FilePreviewKind::Binary);
         assert_eq!(response.encoding, FileEncoding::Binary);
         assert!(response.content.is_none());
@@ -47458,6 +48920,14 @@ mod tests {
     fn editor_status_metadata_formats_are_stable() {
         assert_eq!(editor_encoding_label(FileEncoding::Utf8), "UTF-8");
         assert_eq!(editor_encoding_label(FileEncoding::Utf8Bom), "UTF-8 BOM");
+        assert_eq!(editor_encoding_label(FileEncoding::Gb18030), "GB18030");
+        assert_eq!(editor_encoding_label(FileEncoding::Big5), "Big5");
+        assert_eq!(editor_encoding_label(FileEncoding::ShiftJis), "Shift-JIS");
+        assert_eq!(editor_encoding_label(FileEncoding::EucKr), "EUC-KR");
+        assert_eq!(
+            editor_encoding_label(FileEncoding::Windows1252),
+            "Windows-1252"
+        );
         assert_eq!(editor_encoding_label(FileEncoding::Binary), "Binary");
         assert_eq!(editor_line_ending_label(FileLineEnding::None), "No EOL");
         assert_eq!(editor_line_ending_label(FileLineEnding::Lf), "LF");

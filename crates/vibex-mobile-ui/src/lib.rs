@@ -45,6 +45,7 @@ macro_rules! icon {
 pub mod copy;
 pub mod layout;
 pub mod motion;
+pub mod pdf_viewer;
 pub mod screens;
 pub mod theme;
 pub mod ui;

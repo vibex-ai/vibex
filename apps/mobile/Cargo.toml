@@ -39,6 +39,10 @@ futures-util.workspace = true
 # One pairing address attempt is bounded; `background` work is a Tokio task.
 tokio = { workspace = true, features = ["time"] }
 url.workspace = true
+vibex-archive-ui = { path = "../../crates/vibex-archive-ui" }
+vibex-data-ui = { path = "../../crates/vibex-data-ui" }
+vibex-inspect-ui = { path = "../../crates/vibex-inspect-ui" }
+vibex-media-ui = { path = "../../crates/vibex-media-ui" }
 vibex-mobile-ui = { path = "../../crates/vibex-mobile-ui", default-features = false }
 vibex-nsh-ui = { path = "../../crates/vibex-nsh-ui" }
 vibex-office-ui = { path = "../../crates/vibex-office-ui" }

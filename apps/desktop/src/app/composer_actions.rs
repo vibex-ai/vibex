@@ -1605,6 +1605,7 @@ impl VibexWorkbench {
                     workspace_id,
                     path: rel_path.clone(),
                     max_bytes: Some(crate::file_hover_preview::FILE_HOVER_MAX_READ_BYTES),
+                    encoding_override: None,
                 };
                 match backend.file().read_file(request).await {
                     Ok(response) => Ok(

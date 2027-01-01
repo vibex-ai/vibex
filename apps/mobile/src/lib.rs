@@ -17,17 +17,23 @@
 //! camera and local-network discovery are platform seams the host fills in
 //! next.
 
+mod archive_viewer;
 mod bot;
 mod bot_avatar;
+mod data_viewer;
 mod discovery;
 mod forge;
+mod hex_viewer;
 mod host;
 mod live_activity;
+mod log_stream_viewer;
 mod management;
+mod media_viewer;
 mod migration;
 mod notification_setup;
 mod office_viewer;
 mod pairing;
+mod pdf_viewer;
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 mod phone_control;
 mod platform;

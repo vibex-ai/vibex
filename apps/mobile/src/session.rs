@@ -18828,6 +18828,170 @@ impl SessionService {
                 }));
                 return;
             }
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::Pdf
+            {
+                let pdf_backend: Arc<dyn vibex_backend::PdfBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::pdf_viewer::spawn_mobile_pdf_controller(
+                    pdf_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "pdf".to_owned(),
+                    kind: FilePreviewKindView::Pdf(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::DataTable
+            {
+                let data_backend: Arc<dyn vibex_backend::DataBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::data_viewer::spawn_mobile_data_controller(
+                    data_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "data".to_owned(),
+                    kind: FilePreviewKindView::Data(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::Archive
+            {
+                let archive_backend: Arc<dyn vibex_backend::ArchiveBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::archive_viewer::spawn_mobile_archive_controller(
+                    archive_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "archive".to_owned(),
+                    kind: FilePreviewKindView::Archive(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
+            if vibex_desktop_model::content_preview_kind_for_path(&path)
+                == vibex_desktop_model::ContentPreviewKind::MediaExternalOnly
+            {
+                let media_backend: Arc<dyn vibex_backend::MediaBackend> = service.web.clone();
+                let title = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let quote_service = service.clone();
+                let slot = crate::media_viewer::spawn_mobile_media_controller(
+                    media_backend,
+                    read_workspace,
+                    path,
+                    title.clone(),
+                    run,
+                    Rc::clone(&service.file_read_run),
+                    Rc::clone(&service.alive),
+                    Rc::new(move |snippet| {
+                        let current = quote_service.draft.get_untracked();
+                        let next = if current.trim().is_empty() {
+                            snippet
+                        } else {
+                            format!("{}\n{}", current.trim_end(), snippet)
+                        };
+                        quote_service.draft.set(next);
+                        quote_service.files_open.set(false);
+                    }),
+                );
+                service.files_preview.set(Some(FilePreview {
+                    title,
+                    body: String::new(),
+                    truncated: false,
+                    language: "media".to_owned(),
+                    kind: FilePreviewKindView::Media(slot),
+                    image_uri: None,
+                    line,
+                }));
+                return;
+            }
             let cache_key = (workspace.as_str().to_owned(), path.clone());
             if let Some(mut cached) = service
                 .file_preview_cache
@@ -18851,6 +19015,7 @@ impl SessionService {
                             workspace_id: read_workspace,
                             path,
                             max_bytes: Some(512 * 1024),
+                            encoding_override: None,
                         })
                         .await
                 })
@@ -18860,6 +19025,74 @@ impl SessionService {
             }
             match result {
                 Ok(Ok(file)) => {
+                    if file.preview_kind == FilePreviewKind::Binary {
+                        let quote_service = service.clone();
+                        let slot = crate::hex_viewer::spawn_mobile_hex_controller(
+                            Arc::clone(&service.file_backend),
+                            workspace,
+                            file.path.clone(),
+                            file.name.clone(),
+                            run,
+                            Rc::clone(&service.file_read_run),
+                            Rc::clone(&service.alive),
+                            Rc::new(move |anchor: String| {
+                                let existing = quote_service.draft.get_untracked();
+                                let next = if existing.trim().is_empty() {
+                                    format!("{anchor} ")
+                                } else {
+                                    format!("{existing}\n{anchor} ")
+                                };
+                                quote_service.draft.set(next);
+                                quote_service.files_open.set(false);
+                            }),
+                        );
+                        service.files_preview.set(Some(FilePreview {
+                            title: file.name,
+                            body: String::new(),
+                            truncated: false,
+                            language: "hex".to_owned(),
+                            kind: FilePreviewKindView::Hex(slot),
+                            image_uri: None,
+                            line,
+                        }));
+                        return;
+                    }
+                    if file.preview_kind == FilePreviewKind::Text
+                        && (file.size_bytes > vibex_core::LARGE_TEXT_STREAM_THRESHOLD_BYTES
+                            || file.truncated)
+                    {
+                        let quote_service = service.clone();
+                        let slot = crate::log_stream_viewer::spawn_mobile_log_stream_controller(
+                            Arc::clone(&service.file_backend),
+                            workspace,
+                            file.path.clone(),
+                            file.name.clone(),
+                            line,
+                            run,
+                            Rc::clone(&service.file_read_run),
+                            Rc::clone(&service.alive),
+                            Rc::new(move |anchor: String| {
+                                let existing = quote_service.draft.get_untracked();
+                                let next = if existing.trim().is_empty() {
+                                    format!("{anchor} ")
+                                } else {
+                                    format!("{existing}\n{anchor} ")
+                                };
+                                quote_service.draft.set(next);
+                                quote_service.files_open.set(false);
+                            }),
+                        );
+                        service.files_preview.set(Some(FilePreview {
+                            title: file.name,
+                            body: String::new(),
+                            truncated: false,
+                            language: "log".to_owned(),
+                            kind: FilePreviewKindView::LogStream(slot),
+                            image_uri: None,
+                            line,
+                        }));
+                        return;
+                    }
                     let kind = match file.preview_kind {
                         FilePreviewKind::Markdown => FilePreviewKindView::Markdown,
                         FilePreviewKind::Image => FilePreviewKindView::Image,
@@ -23238,6 +23471,11 @@ fn image_mime(name: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "heic" | "heif" => "image/heic",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
         _ => "image/jpeg",
     }
 }
