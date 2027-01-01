@@ -1204,4 +1204,98 @@ fn non_paraid_docx_table_indexing_alignment_row_ops_and_xlsx_clear_range_work() 
             .map(|c| c.display_value.as_str()),
         Some("120")
     );
+
+    // Same-sheet cut-and-move (`XlsxMoveRange`) clears vacated source cells, moves
+    // overlapping or disjoint blocks, rewrites dependent formulas (`=SUM(C3:C4)` -> `=SUM(E5:E6)`),
+    // and undoes in a single step.
+    let with_sum = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: redone_snap.doc_version,
+            operations: vec![OfficeEditOperation::XlsxSetCellInput {
+                sheet_index: 0,
+                cell_a1: "A5".to_owned(),
+                input: "=SUM(C3:C4)".to_owned(),
+            }],
+        })
+        .unwrap();
+    assert!(with_sum.applied);
+    let moved_same = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: with_sum.doc_version,
+            operations: vec![OfficeEditOperation::XlsxMoveRange {
+                source_sheet_index: 0,
+                source_range_a1: "Sheet1!B2:D4".to_owned(),
+                target_sheet_index: 0,
+                target_cell_a1: "D4".to_owned(),
+            }],
+        })
+        .unwrap();
+    assert!(moved_same.applied);
+    let vp_moved = wb.read_xlsx_viewport(0, 0, 0, 10, 8, None).unwrap();
+    assert!(!vp_moved.cells.iter().any(|c| c.a1 == "B2"));
+    assert!(!vp_moved.cells.iter().any(|c| c.a1 == "C3"));
+    assert_eq!(
+        vp_moved
+            .cells
+            .iter()
+            .find(|c| c.a1 == "D4")
+            .map(|c| c.display_value.as_str()),
+        Some("Item")
+    );
+    assert_eq!(
+        vp_moved
+            .cells
+            .iter()
+            .find(|c| c.a1 == "F6")
+            .map(|c| c.display_value.as_str()),
+        Some("120")
+    );
+    let a5_sum = vp_moved.cells.iter().find(|c| c.a1 == "A5").unwrap();
+    assert_eq!(a5_sum.display_value, "20");
+    assert_eq!(a5_sum.formula.as_deref(), Some("=SUM(E5:E6)"));
+
+    // Cross-sheet cut-and-move atomically moves cells to Sheet2 and clears Sheet1 in 1 Undo step.
+    let added_sheet = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: moved_same.doc_version,
+            operations: vec![OfficeEditOperation::XlsxAddSheet {
+                name: Some("Archive".to_owned()),
+            }],
+        })
+        .unwrap();
+    assert!(added_sheet.applied);
+    let moved_cross = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: added_sheet.doc_version,
+            operations: vec![OfficeEditOperation::XlsxMoveRange {
+                source_sheet_index: 0,
+                source_range_a1: "D4:E6".to_owned(),
+                target_sheet_index: 1,
+                target_cell_a1: "A1".to_owned(),
+            }],
+        })
+        .unwrap();
+    assert!(moved_cross.applied);
+    let vp_s0 = wb.read_xlsx_viewport(0, 0, 0, 10, 8, None).unwrap();
+    assert!(!vp_s0.cells.iter().any(|c| c.a1 == "D4"));
+    let vp_s1 = wb.read_xlsx_viewport(1, 0, 0, 10, 8, None).unwrap();
+    assert_eq!(
+        vp_s1
+            .cells
+            .iter()
+            .find(|c| c.a1 == "B2")
+            .map(|c| c.display_value.as_str()),
+        Some("12")
+    );
+    let undone_cross = wb.step_history(false).unwrap();
+    assert!(undone_cross.can_redo);
+    let vp_s0_restored = wb.read_xlsx_viewport(0, 0, 0, 10, 8, None).unwrap();
+    assert_eq!(
+        vp_s0_restored
+            .cells
+            .iter()
+            .find(|c| c.a1 == "D4")
+            .map(|c| c.display_value.as_str()),
+        Some("Item")
+    );
 }

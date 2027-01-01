@@ -765,6 +765,134 @@ pub fn plan_xlsx_paste_target(
     })
 }
 
+/// Active deferred Excel-style `Ctrl/Cmd+X` cut range awaiting `Ctrl/Cmd+V` move
+/// (or `Escape` cancellation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingXlsxCut {
+    pub session_id: Option<vibex_core::OfficeSessionId>,
+    pub sheet_index: usize,
+    pub sheet_name: String,
+    pub range_a1: String,
+    pub bounds: (u32, u32, u32, u32),
+    pub clipboard_text: String,
+}
+
+/// Destination top-left cell A1, full moved destination range A1, and zero-based
+/// `(r1, c1, r2, c2)` bounds for an Excel-style cut-and-paste move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedXlsxCutMove {
+    pub target_cell_a1: String,
+    pub target_range_a1: String,
+    pub bounds: (u32, u32, u32, u32),
+}
+
+/// Plans the destination top-left cell and full moved A1 range when moving a
+/// pending cut block (`source_bounds = (src_r1, src_c1, src_r2, src_c2)`) onto
+/// `selection_anchor`.
+pub fn plan_xlsx_cut_move_target(
+    selection_anchor: Option<&str>,
+    source_bounds: (u32, u32, u32, u32),
+) -> Option<PlannedXlsxCutMove> {
+    let (src_r1, src_c1, src_r2, src_c2) = source_bounds;
+    let rows = src_r2.saturating_sub(src_r1) + 1;
+    let cols = src_c2.saturating_sub(src_c1) + 1;
+    let (dst_r1, dst_c1) = selection_anchor
+        .map(parse_primary_cell_from_anchor)
+        .unwrap_or((0, 0));
+    let dst_r2 = dst_r1
+        .checked_add(rows - 1)
+        .filter(|&r| r <= XLSX_MAX_ROW_INDEX)?;
+    let dst_c2 = dst_c1
+        .checked_add(cols - 1)
+        .filter(|&c| c <= XLSX_MAX_COL_INDEX)?;
+    let target_cell_a1 = format!("{}{}", col_index_to_letters(dst_c1), dst_r1 + 1);
+    let target_range_a1 = if dst_r1 == dst_r2 && dst_c1 == dst_c2 {
+        target_cell_a1.clone()
+    } else {
+        format!(
+            "{target_cell_a1}:{}{}",
+            col_index_to_letters(dst_c2),
+            dst_r2 + 1
+        )
+    };
+    Some(PlannedXlsxCutMove {
+        target_cell_a1,
+        target_range_a1,
+        bounds: (dst_r1, dst_c1, dst_r2, dst_c2),
+    })
+}
+
+/// Computes the body-clipped rectangle of a multi-cell worksheet range
+/// `(r1, c1, r2, c2)` (used to render the Excel-style dashed cut border across
+/// frozen and scrolling columns).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_range_overlay_rect(
+    bounds: (u32, u32, u32, u32),
+    col_start: u32,
+    row_h: f32,
+    lead_width: f32,
+    frozen_local_cols: usize,
+    widths: &[f32],
+    scroll_x: f32,
+    scroll_y: f32,
+    table_w: f32,
+    table_h: f32,
+) -> Option<CellEditorRect> {
+    if widths.is_empty() {
+        return None;
+    }
+    let (r1, c1, r2, c2) = bounds;
+    let col_end = col_start.saturating_add(widths.len() as u32);
+    if c2 < col_start || c1 >= col_end {
+        return None;
+    }
+    let lc1 = (c1.max(col_start) - col_start) as usize;
+    let lc2 = (c2.min(col_end - 1) - col_start) as usize;
+    let fixed_n = frozen_local_cols.min(widths.len());
+    let fixed_w: f32 = widths[..fixed_n].iter().copied().sum();
+    let min_scroll_x = lead_width + fixed_w;
+
+    let (raw_x1, raw_x2) = if lc2 < fixed_n {
+        let x1 = lead_width + widths[..lc1].iter().copied().sum::<f32>();
+        let x2 = lead_width + widths[..=lc2].iter().copied().sum::<f32>();
+        (x1, x2)
+    } else if lc1 >= fixed_n {
+        let x1 = (min_scroll_x + widths[fixed_n..lc1].iter().copied().sum::<f32>() - scroll_x)
+            .max(min_scroll_x);
+        let x2 = min_scroll_x + widths[fixed_n..=lc2].iter().copied().sum::<f32>() - scroll_x;
+        (x1, x2)
+    } else {
+        let x1 = lead_width + widths[..lc1].iter().copied().sum::<f32>();
+        let x2 = (min_scroll_x + widths[fixed_n..=lc2].iter().copied().sum::<f32>() - scroll_x)
+            .max(min_scroll_x);
+        (x1, x2)
+    };
+
+    let x2 = if table_w > 0.0 {
+        raw_x2.min(table_w)
+    } else {
+        raw_x2
+    };
+    let raw_y1 = (r1 as f32) * row_h - scroll_y;
+    let raw_y2 = ((r2 + 1) as f32) * row_h - scroll_y;
+    let y1 = raw_y1.max(0.0);
+    let y2 = if table_h > HEADER_HEIGHT_PX {
+        raw_y2.min(table_h - HEADER_HEIGHT_PX)
+    } else {
+        raw_y2
+    };
+    if x2 - raw_x1 <= 2.0 || y2 - y1 <= 2.0 {
+        return None;
+    }
+
+    Some(CellEditorRect {
+        left: raw_x1,
+        body_top: y1,
+        width: x2 - raw_x1,
+        height: y2 - y1,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveCellEdit {
     edit_serial: u64,
@@ -930,6 +1058,7 @@ pub fn render_persistent_xlsx_stage(
     name_box_draft: Signal<String>,
     formula_editing: Signal<bool>,
     formula_draft: Signal<String>,
+    pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -981,6 +1110,7 @@ pub fn render_persistent_xlsx_stage(
                 formula_editing,
                 formula_draft,
                 active_cell_edit,
+                pending_xlsx_cut,
                 edit_serial_counter,
                 ai_popover_open,
                 note_popover_open,
@@ -1009,6 +1139,7 @@ pub fn render_persistent_xlsx_stage(
                                 formula_editing,
                                 formula_draft,
                                 active_cell_edit,
+                                pending_xlsx_cut,
                                 edit_serial_counter,
                                 Arc::clone(&b_table),
                             )
@@ -1042,6 +1173,7 @@ fn render_formula_subheader(
     formula_editing: Signal<bool>,
     formula_draft: Signal<String>,
     active_cell_edit: Signal<Option<ActiveCellEdit>>,
+    pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
     edit_serial_counter: Signal<u64>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
@@ -1146,6 +1278,7 @@ fn render_formula_subheader(
             let cell_a1 = primary_cell_a1;
             let s_name = sheet_name;
             move |val: String, dr: u32, dc: u32| {
+                pending_xlsx_cut.set(None);
                 let _ = commit_active_cell_edit(
                     active_cell_edit,
                     formula_editing,
@@ -1330,6 +1463,26 @@ fn render_formula_subheader(
         .items_center()
         .gap(px(4.0))
         .flex_shrink_0();
+    if let Some(cut) = pending_xlsx_cut.get() {
+        let cut_target = if cut.sheet_index == snap.active_sheet_index {
+            cut.range_a1
+        } else {
+            format!("{}!{}", cut.sheet_name, cut.range_a1)
+        };
+        let pill_label = locale.tr_fmt(
+            "Cut {range} · Esc",
+            "已剪切 {range} · Esc",
+            "已剪下 {range} · Esc",
+            &[("range", cut_target)],
+        );
+        trailing_quick = trailing_quick.child(mini_bar_btn(
+            &pill_label,
+            Some(icons::x_mark()),
+            true,
+            theme,
+            move || pending_xlsx_cut.set(None),
+        ));
+    }
     if let Some(sel) = snap.selection.as_ref()
         && !snap.compact_mode
     {
@@ -1659,12 +1812,14 @@ fn resolve_selected_cell_edit(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mount_persistent_data_table(
     effective_snap: Memo<Arc<OfficeUiSnapshot>>,
     prepared: Memo<Option<PreparedViewportGrid>>,
     formula_editing: Signal<bool>,
     formula_draft: Signal<String>,
     active_cell_edit: Signal<Option<ActiveCellEdit>>,
+    pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
     edit_serial_counter: Signal<u64>,
     bridge: Arc<OfficeBridge>,
 ) -> impl IntoElement {
@@ -1703,6 +1858,28 @@ fn mount_persistent_data_table(
                 };
                 optimistic_primary_cell.set(Some((snap.active_sheet_index, r, c)));
             }
+        });
+    }
+
+    // While a pending Excel `Ctrl/Cmd+X` cut rectangle is active (and no in-cell
+    // editor is open), pressing `Escape` cancels the pending cut first without
+    // clearing the user's current cell selection.
+    {
+        effect(move || {
+            if pending_xlsx_cut.get().is_none() || formula_editing.get() {
+                return;
+            }
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::NotEditing,
+                    over_focused: nsh_core::keymap::OverFocused::Always,
+                    ..KeyOptions::default()
+                },
+                move |_| {
+                    pending_xlsx_cut.set(None);
+                },
+            );
         });
     }
 
@@ -2069,6 +2246,7 @@ fn mount_persistent_data_table(
                 });
             }
             if let Some((commit_sheet, commit_a1, commit_val)) = pending_commit {
+                pending_xlsx_cut.set(None);
                 b_sel.send(OfficeUiCommand::ApplyEdits(vec![
                     OfficeEditOperation::XlsxSetCellInput {
                         sheet_index: commit_sheet,
@@ -2130,6 +2308,7 @@ fn mount_persistent_data_table(
                             } else {
                                 let prev_draft = formula_draft.get_untracked();
                                 if prev_draft != existing.initial_value {
+                                    pending_xlsx_cut.set(None);
                                     b_dbl.send(OfficeUiCommand::ApplyEdits(vec![
                                         OfficeEditOperation::XlsxSetCellInput {
                                             sheet_index: existing.sheet_index,
@@ -2750,6 +2929,7 @@ fn mount_persistent_data_table(
                                     api.focus();
                                 }
                             } else if k == "Tab" {
+                                pending_xlsx_cut.set(None);
                                 let val = formula_draft.get_untracked();
                                 let stepped = commit_active_cell_edit(
                                     active_cell_edit,
@@ -2772,6 +2952,7 @@ fn mount_persistent_data_table(
                             }
                         })
                         .on_submit(move |v: &str| {
+                            pending_xlsx_cut.set(None);
                             let stepped = commit_active_cell_edit(
                                 active_cell_edit,
                                 formula_editing,
@@ -2794,6 +2975,80 @@ fn mount_persistent_data_table(
                 )
                 .into_element()
         }));
+
+    // Excel-style `2 px` dashed accent frame rendered directly over an active
+    // `Ctrl/Cmd+X` cut rectangle on the active sheet until pasted or cancelled.
+    let cut_overlay_rect_memo = computed(move || {
+        let cut = pending_xlsx_cut.get()?;
+        let (sheet_index, col_start, row_h) = prepared.with(|g| {
+            let p = g.as_ref()?;
+            Some((p.sheet_index, p.col_start, p.row_h))
+        })?;
+        if cut.sheet_index != sheet_index {
+            return None;
+        }
+        let lead = lead_width_memo.get();
+        let frozen_local = frozen_local_memo.get();
+        let sx = scroll_x.get();
+        let sy = scroll_y.get();
+        let tw = table_total_w.get();
+        let th = table_total_h.get();
+        live_col_widths.with(|widths| {
+            compute_range_overlay_rect(
+                cut.bounds,
+                col_start,
+                row_h,
+                lead,
+                frozen_local,
+                widths,
+                sx,
+                sy,
+                tw,
+                th,
+            )
+        })
+    });
+
+    let cut_range_overlay = view()
+        .absolute()
+        .top(px(HEADER_HEIGHT_PX))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .overflow_hidden()
+        .pointer_events(PointerEvents::None)
+        .child(when(
+            move || cut_overlay_rect_memo.get().is_some(),
+            move || {
+                view()
+                    .absolute()
+                    .left(move || {
+                        Length::from(px(cut_overlay_rect_memo.get().map_or(0.0, |r| r.left)))
+                    })
+                    .top(move || {
+                        Length::from(px(cut_overlay_rect_memo.get().map_or(0.0, |r| r.body_top)))
+                    })
+                    .w(move || {
+                        Length::from(px(cut_overlay_rect_memo.get().map_or(0.0, |r| r.width)))
+                    })
+                    .h(move || {
+                        Length::from(px(cut_overlay_rect_memo.get().map_or(0.0, |r| r.height)))
+                    })
+                    .bg(move || {
+                        let primary = OfficeTheme::from_snapshot(&effective_snap.get())
+                            .base
+                            .primary;
+                        vibex_nsh_ui::with_alpha(primary, 0.07)
+                    })
+                    .border_2()
+                    .border_dashed()
+                    .border_color(move || {
+                        OfficeTheme::from_snapshot(&effective_snap.get())
+                            .base
+                            .primary
+                    })
+            },
+        ));
 
     view()
         .relative()
@@ -2841,6 +3096,7 @@ fn mount_persistent_data_table(
             }
         })
         .child(table_el)
+        .child(cut_range_overlay)
         .child(in_cell_editor_overlay)
         .child(header_resize_overlay)
         .child(active_resize_guide_overlay)
@@ -3361,5 +3617,58 @@ mod tests {
         assert_eq!(non_mult.range_a1, "B2:C4");
         assert_eq!(non_mult.bounds, (1, 1, 3, 2));
         assert_eq!(non_mult.inputs, block_3x2);
+    }
+
+    #[test]
+    fn cut_move_planner_and_dashed_range_overlay_geometry_track_selection_and_scroll() {
+        // Cutting `B2:D4` (`(1, 1, 3, 3)`, 3x3) and pasting onto `E6:G9` anchors at `E6` -> `E6:G8`.
+        let moved =
+            plan_xlsx_cut_move_target(Some("Orders!E6:G9"), (1, 1, 3, 3)).expect("cut move");
+        assert_eq!(moved.target_cell_a1, "E6");
+        assert_eq!(moved.target_range_a1, "E6:G8");
+        assert_eq!(moved.bounds, (5, 4, 7, 6));
+
+        let widths = [100.0_f32, 80.0, 90.0, 110.0];
+        // Cut range `B2:C3` (`(1, 1, 2, 2)`) with `lead = 40.0`, `row_h = 27.0`, unscrolled:
+        // `left = 40 + 100 = 140`, `width = 80 + 90 = 170`, `body_top = 27`, `height = 54`.
+        let rect = compute_range_overlay_rect(
+            (1, 1, 2, 2),
+            0,
+            27.0,
+            40.0,
+            1,
+            &widths,
+            0.0,
+            0.0,
+            800.0,
+            500.0,
+        )
+        .expect("B2:C3 cut overlay");
+        assert_eq!(
+            rect,
+            CellEditorRect {
+                left: 140.0,
+                body_top: 27.0,
+                width: 170.0,
+                height: 54.0,
+            }
+        );
+
+        // Scrolling right by 50 px with frozen col A (`frozen_local_cols = 1`) clips `B2:C3`'s left edge cleanly against frozen col A (`140.0`).
+        let clipped = compute_range_overlay_rect(
+            (1, 1, 2, 2),
+            0,
+            27.0,
+            40.0,
+            1,
+            &widths,
+            50.0,
+            0.0,
+            800.0,
+            500.0,
+        )
+        .expect("clipped B2:C3 cut overlay");
+        assert_eq!(clipped.left, 140.0);
+        assert_eq!(clipped.width, 120.0);
     }
 }

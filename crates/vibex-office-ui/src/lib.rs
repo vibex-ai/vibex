@@ -72,7 +72,7 @@ use crate::{
     review_drawer::render_review_drawer,
     status_bar::{active_xlsx_range_a1, render_bottom_floating_dock, render_dock_popover_overlay},
     toolbar::render_toolbar,
-    xlsx_grid::render_persistent_xlsx_stage,
+    xlsx_grid::{PendingXlsxCut, render_persistent_xlsx_stage},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +228,7 @@ fn mount_office_workbench_tree(
     let name_box_draft = signal(String::new());
     let formula_editing = signal(false);
     let formula_draft = signal(String::new());
+    let pending_xlsx_cut = signal(None::<PendingXlsxCut>);
     let notes_editing = signal(false);
     let notes_draft = signal(String::new());
     let sheet_renaming = signal(None::<usize>);
@@ -253,6 +254,18 @@ fn mount_office_workbench_tree(
 
     let stage_key = computed(move || StageMountKey::from_snapshot(&effective_snap.get()));
 
+    {
+        let last_doc_session = std::rc::Rc::new(std::cell::RefCell::new(None));
+        effect(move || {
+            let sid = effective_snap.with(|s| s.document.as_ref().map(|d| d.session_id.clone()));
+            let mut prev = last_doc_session.borrow_mut();
+            if *prev != sid {
+                *prev = sid;
+                pending_xlsx_cut.set(None);
+            }
+        });
+    }
+
     let any_text_editor_active = move || {
         inline_edit_open.get_untracked()
             || formula_editing.get_untracked()
@@ -270,16 +283,23 @@ fn mount_office_workbench_tree(
     }
     {
         let b = Arc::clone(&bridge);
-        on_key("mod+z", move |_| b.send(OfficeUiCommand::Undo));
+        on_key("mod+z", move |_| {
+            pending_xlsx_cut.set(None);
+            b.send(OfficeUiCommand::Undo);
+        });
     }
     {
         let b = Arc::clone(&bridge);
-        on_key("shift+mod+z", move |_| b.send(OfficeUiCommand::Redo));
+        on_key("shift+mod+z", move |_| {
+            pending_xlsx_cut.set(None);
+            b.send(OfficeUiCommand::Redo);
+        });
     }
     for redo_key in ["ctrl+y", "mod+y"] {
         let b = Arc::clone(&bridge);
         on_key(redo_key, move |_| {
             if !any_text_editor_active() {
+                pending_xlsx_cut.set(None);
                 b.send(OfficeUiCommand::Redo);
             }
         });
@@ -296,10 +316,67 @@ fn mount_office_workbench_tree(
                 if any_text_editor_active() {
                     return;
                 }
+                pending_xlsx_cut.set(None);
                 if let Some(copied) =
                     snapshot.with_untracked(|s| extract_clipboard_text_from_selection(s))
                     && !copied.is_empty()
                 {
+                    spawn(async move {
+                        let _ = set_clipboard_text(&copied).await;
+                    });
+                }
+            },
+        );
+    }
+    {
+        on_key_with(
+            "mod+x",
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                repeat: false,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if any_text_editor_active() || snapshot.with_untracked(|s| s.find_open) {
+                    return;
+                }
+                let staged_cut = snapshot.with_untracked(|s| {
+                    let doc = s.document.as_ref()?;
+                    if doc.engine != OfficeEngineFamily::Xlsx
+                        || !doc.access_mode.allows_in_place_save()
+                        || s.effective_interaction_mode() != OfficeInteractionMode::Edit
+                    {
+                        return None;
+                    }
+                    let sel = s.selection.as_ref()?;
+                    let bounds = parse_a1_range_zero_based(&sel.anchor)?;
+                    let range_a1 = active_xlsx_range_a1(s);
+                    let sheet_index = s.active_sheet_index;
+                    let sheet_name = s
+                        .xlsx_viewport
+                        .as_ref()
+                        .map(|v| v.sheet_name.clone())
+                        .or_else(|| match &doc.summary {
+                            OfficeFormatSummary::Xlsx(x) => {
+                                x.sheets.get(sheet_index).map(|sh| sh.name.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "Sheet1".to_owned());
+                    let clipboard_text =
+                        extract_clipboard_text_from_selection(s).unwrap_or_default();
+                    Some(PendingXlsxCut {
+                        session_id: Some(doc.session_id.clone()),
+                        sheet_index,
+                        sheet_name,
+                        range_a1,
+                        bounds,
+                        clipboard_text,
+                    })
+                });
+                if let Some(cut) = staged_cut {
+                    let copied = cut.clipboard_text.clone();
+                    pending_xlsx_cut.set(Some(cut));
                     spawn(async move {
                         let _ = set_clipboard_text(&copied).await;
                     });
@@ -328,9 +405,94 @@ fn mount_office_workbench_tree(
                 if !can_paste_xlsx {
                     return;
                 }
+                let active_cut = pending_xlsx_cut.get_untracked();
                 let b_paste = Arc::clone(&b);
                 spawn(async move {
                     let raw = clipboard_text().await;
+
+                    // 1. Excel-style deferred Cut & Move (`Ctrl/Cmd+X` -> `Ctrl/Cmd+V`):
+                    //    executes an atomic `XlsxMoveRange` (clearing the vacated source range,
+                    //    preserving formatting, rewriting dependent formulas on the same sheet,
+                    //    and undoing in 1 step) if the clipboard still holds our cut payload.
+                    if let Some(cut) = active_cut {
+                        let cut_move = snapshot.with_untracked(|s| {
+                            let doc = s.document.as_ref()?;
+                            if doc.engine != OfficeEngineFamily::Xlsx
+                                || !doc.access_mode.allows_in_place_save()
+                                || s.effective_interaction_mode() != OfficeInteractionMode::Edit
+                            {
+                                return None;
+                            }
+                            if cut.session_id.as_ref() != Some(&doc.session_id)
+                                || raw != cut.clipboard_text
+                            {
+                                return None;
+                            }
+                            let target_sheet_index = s.active_sheet_index;
+                            let target_sheet_name = s
+                                .xlsx_viewport
+                                .as_ref()
+                                .map(|v| v.sheet_name.clone())
+                                .or_else(|| match &doc.summary {
+                                    OfficeFormatSummary::Xlsx(x) => {
+                                        x.sheets.get(target_sheet_index).map(|sh| sh.name.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| "Sheet1".to_owned());
+                            let sel_anchor = s.selection.as_ref().map(|sel| sel.anchor.as_str());
+                            let mv = crate::xlsx_grid::plan_xlsx_cut_move_target(
+                                sel_anchor, cut.bounds,
+                            )?;
+                            let (r1, c1, _r2, _c2) = mv.bounds;
+                            let viewport_shift = s.xlsx_viewport.as_ref().and_then(|vp| {
+                                if r1 < vp.row_start || c1 < vp.col_start {
+                                    Some((
+                                        r1.min(vp.row_start),
+                                        c1.min(vp.col_start),
+                                        vp.row_count,
+                                        vp.col_count,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            });
+                            Some((target_sheet_index, target_sheet_name, mv, viewport_shift))
+                        });
+
+                        pending_xlsx_cut.set(None);
+                        if let Some((target_sheet_index, target_sheet_name, mv, viewport_shift)) =
+                            cut_move
+                        {
+                            let anchor = format!("{target_sheet_name}!{}", mv.target_range_a1);
+                            b_paste.send(OfficeUiCommand::SelectAnchor {
+                                anchor,
+                                label: mv.target_range_a1,
+                                formula_or_raw: None,
+                                editable: true,
+                            });
+                            if let Some((r_start, c_start, r_count, c_count)) = viewport_shift {
+                                b_paste.send(OfficeUiCommand::SheetViewportChanged {
+                                    sheet_index: target_sheet_index,
+                                    row_start: r_start,
+                                    col_start: c_start,
+                                    row_count: r_count,
+                                    col_count: c_count,
+                                });
+                            }
+                            b_paste.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::XlsxMoveRange {
+                                    source_sheet_index: cut.sheet_index,
+                                    source_range_a1: cut.range_a1,
+                                    target_sheet_index,
+                                    target_cell_a1: mv.target_cell_a1,
+                                },
+                            ]));
+                            return;
+                        }
+                    }
+
+                    // 2. Standard tabular / TSV / Markdown pipe-table paste:
                     let Some(matrix) = crate::xlsx_grid::parse_clipboard_tabular_matrix(&raw)
                     else {
                         return;
@@ -521,6 +683,7 @@ fn mount_office_workbench_tree(
                 match doc.engine {
                     OfficeEngineFamily::Xlsx => {
                         if s.selection.is_some() {
+                            pending_xlsx_cut.set(None);
                             let range_a1 = active_xlsx_range_a1(s);
                             b.send(OfficeUiCommand::ApplyEdits(vec![
                                 OfficeEditOperation::XlsxClearRange {
@@ -722,6 +885,8 @@ fn mount_office_workbench_tree(
                 ));
             } else if snapshot.with_untracked(|s| s.find_open) {
                 b.send(OfficeUiCommand::SetFindOpen(false));
+            } else if pending_xlsx_cut.get_untracked().is_some() {
+                pending_xlsx_cut.set(None);
             } else if snapshot.with_untracked(|s| s.selection.is_some()) {
                 b.send(OfficeUiCommand::ClearSelection);
             } else if snapshot.with_untracked(|s| s.review_drawer_open) {
@@ -836,6 +1001,7 @@ fn mount_office_workbench_tree(
                         name_box_draft,
                         formula_editing,
                         formula_draft,
+                        pending_xlsx_cut,
                         notes_editing,
                         notes_draft,
                         ai_popover_open,
@@ -1007,6 +1173,7 @@ fn render_persistent_stage_by_key(
     name_box_draft: Signal<String>,
     formula_editing: Signal<bool>,
     formula_draft: Signal<String>,
+    pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
     notes_editing: Signal<bool>,
     notes_draft: Signal<String>,
     ai_popover_open: Signal<bool>,
@@ -1036,6 +1203,7 @@ fn render_persistent_stage_by_key(
             name_box_draft,
             formula_editing,
             formula_draft,
+            pending_xlsx_cut,
             ai_popover_open,
             note_popover_open,
             bridge,

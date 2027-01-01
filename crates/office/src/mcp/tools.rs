@@ -104,7 +104,7 @@ pub fn tools_list_payload() -> Value {
                     "properties": {
                         "session_id": { "type": "string" },
                         "expect_version": { "type": "string" },
-                        "operations": { "type": "array", "description": "Tagged OfficeEditOperation objects (`op`: docx_replace_paragraph_text, docx_replace_paragraph_by_id, docx_insert_paragraph, docx_set_paragraph_style, docx_set_content_control_text, docx_set_checkbox, xlsx_set_cell_input, xlsx_set_range_inputs, xlsx_set_range_number_format, xlsx_set_freeze_panes, xlsx_add_sheet, xlsx_rename_sheet, xlsx_delete_sheet, xlsx_merge_cells, xlsx_unmerge_cells, pptx_set_slide_notes, pptx_replace_shape_text, pptx_insert_slide, pptx_duplicate_slide, pptx_delete_slide, pptx_add_text_box, pptx_add_comment).", "items": { "type": "object" } }
+                        "operations": { "type": "array", "description": "Tagged OfficeEditOperation objects (`op`: docx_replace_paragraph_text, docx_replace_paragraph_by_id, docx_insert_paragraph, docx_set_paragraph_style, docx_set_content_control_text, docx_set_checkbox, xlsx_set_cell_input, xlsx_set_range_inputs, xlsx_move_range, xlsx_set_range_number_format, xlsx_set_freeze_panes, xlsx_add_sheet, xlsx_rename_sheet, xlsx_delete_sheet, xlsx_merge_cells, xlsx_unmerge_cells, pptx_set_slide_notes, pptx_replace_shape_text, pptx_insert_slide, pptx_duplicate_slide, pptx_delete_slide, pptx_add_text_box, pptx_add_comment).", "items": { "type": "object" } }
                     },
                     "required": ["session_id", "expect_version", "operations"]
                 }
@@ -118,7 +118,7 @@ pub fn tools_list_payload() -> Value {
                         "session_id": { "type": "string" },
                         "expect_version": { "type": "string" },
                         "note": { "type": "string", "description": "Short rationale shown to the user in the proposal review drawer." },
-                        "operations": { "type": "array", "description": "Tagged OfficeEditOperation objects (`op`: docx_replace_paragraph_text, docx_replace_paragraph_by_id, docx_insert_paragraph, docx_set_paragraph_style, docx_set_content_control_text, docx_set_checkbox, xlsx_set_cell_input, xlsx_set_range_inputs, xlsx_set_range_number_format, xlsx_set_freeze_panes, xlsx_add_sheet, xlsx_rename_sheet, xlsx_delete_sheet, xlsx_merge_cells, xlsx_unmerge_cells, pptx_set_slide_notes, pptx_replace_shape_text, pptx_insert_slide, pptx_duplicate_slide, pptx_delete_slide, pptx_add_text_box, pptx_add_comment).", "items": { "type": "object" } }
+                        "operations": { "type": "array", "description": "Tagged OfficeEditOperation objects (`op`: docx_replace_paragraph_text, docx_replace_paragraph_by_id, docx_insert_paragraph, docx_set_paragraph_style, docx_set_content_control_text, docx_set_checkbox, xlsx_set_cell_input, xlsx_set_range_inputs, xlsx_move_range, xlsx_set_range_number_format, xlsx_set_freeze_panes, xlsx_add_sheet, xlsx_rename_sheet, xlsx_delete_sheet, xlsx_merge_cells, xlsx_unmerge_cells, pptx_set_slide_notes, pptx_replace_shape_text, pptx_insert_slide, pptx_duplicate_slide, pptx_delete_slide, pptx_add_text_box, pptx_add_comment).", "items": { "type": "object" } }
                     },
                     "required": ["session_id", "expect_version", "operations"]
                 }

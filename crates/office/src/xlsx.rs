@@ -504,6 +504,17 @@ impl XlsxEngineSession {
                         }
                     }
                 }
+                OfficeEditOperation::XlsxMoveRange {
+                    source_sheet_index,
+                    source_range_a1,
+                    target_sheet_index,
+                    target_cell_a1,
+                } => self.move_xlsx_range(
+                    *source_sheet_index,
+                    source_range_a1,
+                    *target_sheet_index,
+                    target_cell_a1,
+                ),
                 OfficeEditOperation::XlsxClearRange {
                     sheet_index,
                     range_a1,
@@ -931,9 +942,17 @@ impl XlsxEngineSession {
         anchor: String,
         step_value: serde_json::Value,
     ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        self.run_xlsx_batch_steps(anchor, vec![step_value])
+    }
+
+    fn run_xlsx_batch_steps(
+        &mut self,
+        anchor: String,
+        steps: Vec<serde_json::Value>,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
         let req_val = json!({
             "expectVersion": self.doc_version(),
-            "steps": [step_value],
+            "steps": steps,
         });
         let req: XlsxBatchEditRequest = serde_json::from_value(req_val).map_err(|e| {
             Box::new((
@@ -955,6 +974,154 @@ impl XlsxEngineSession {
                 VibexError::capability(office_codes::EDIT_REFUSED, refusal.failure.message),
             ))),
         }
+    }
+
+    fn move_xlsx_range(
+        &mut self,
+        source_sheet_index: usize,
+        source_range_a1: &str,
+        target_sheet_index: usize,
+        target_cell_a1: &str,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean_src = strip_sheet_prefix(source_range_a1);
+        let clean_dst_cell = strip_sheet_prefix(target_cell_a1)
+            .split(':')
+            .next()
+            .unwrap_or("A1");
+        let src_anchor = format!("sheet-{}:{clean_src}", source_sheet_index + 1);
+        let dst_anchor = format!("sheet-{}:{clean_dst_cell}", target_sheet_index + 1);
+
+        let src_range = CellRange::parse_a1(clean_src).map_err(|_| {
+            Box::new((
+                src_anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid source A1 range for move",
+                ),
+            ))
+        })?;
+        let dst_start = CellRef::parse_a1(clean_dst_cell).map_err(|_| {
+            Box::new((
+                dst_anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid target A1 cell coordinate for move",
+                ),
+            ))
+        })?;
+
+        let r1 = src_range.start.row.min(src_range.end.row);
+        let r2 = src_range.start.row.max(src_range.end.row);
+        let c1 = src_range.start.col.min(src_range.end.col);
+        let c2 = src_range.start.col.max(src_range.end.col);
+        let rows = r2 - r1 + 1;
+        let cols = c2 - c1 + 1;
+        let total_cells = (rows as usize).saturating_mul(cols as usize);
+        if total_cells > 10_000 {
+            return Err(Box::new((
+                src_anchor,
+                VibexError::validation(
+                    office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                    "Move range exceeds the 10,000-cell interactive budget",
+                ),
+            )));
+        }
+
+        let Some(dst_r2) = dst_start
+            .row
+            .checked_add(rows - 1)
+            .filter(|&r| r <= 1_048_575)
+        else {
+            return Err(Box::new((
+                dst_anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Target move range exceeds worksheet row bounds",
+                ),
+            )));
+        };
+        let Some(dst_c2) = dst_start.col.checked_add(cols - 1).filter(|&c| c <= 16_383) else {
+            return Err(Box::new((
+                dst_anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Target move range exceeds worksheet column bounds",
+                ),
+            )));
+        };
+
+        if source_sheet_index == target_sheet_index {
+            if dst_start.row == r1 && dst_start.col == c1 {
+                return Ok((0, 0));
+            }
+            let sheet_id_str = self.resolve_sheet_batch_id(source_sheet_index, &src_anchor)?;
+            return self.run_xlsx_batch_step(
+                dst_anchor,
+                json!({
+                    "op": "moveRange",
+                    "source": {
+                        "sheetId": sheet_id_str,
+                        "range": { "kind": "a1", "a1": clean_src },
+                    },
+                    "target": {
+                        "sheetId": sheet_id_str,
+                        "range": { "kind": "a1", "a1": clean_dst_cell },
+                    },
+                }),
+            );
+        }
+
+        // Cross-sheet cut & paste: read raw cell inputs from `source_sheet_index` and
+        // execute target write + source clear together inside a single atomic 2-step batch.
+        let src_sheet_str = self.resolve_sheet_batch_id(source_sheet_index, &src_anchor)?;
+        let dst_sheet_str = self.resolve_sheet_batch_id(target_sheet_index, &dst_anchor)?;
+        let src_sheet_id = SheetId(source_sheet_index as u32);
+        let mut moved_inputs = Vec::with_capacity(rows as usize);
+        let mut clear_inputs = Vec::with_capacity(rows as usize);
+        for r in r1..=r2 {
+            let mut moved_row = Vec::with_capacity(cols as usize);
+            let mut clear_row = Vec::with_capacity(cols as usize);
+            for c in c1..=c2 {
+                let val = self
+                    .workbook
+                    .cell(src_sheet_id, CellRef::new(r, c))
+                    .map(|edit| edit.input)
+                    .unwrap_or_default();
+                moved_row.push(val);
+                clear_row.push(String::new());
+            }
+            moved_inputs.push(moved_row);
+            clear_inputs.push(clear_row);
+        }
+
+        let dst_start_a1 = format_a1(dst_start.row, dst_start.col);
+        let dst_range_a1 = if dst_start.row == dst_r2 && dst_start.col == dst_c2 {
+            dst_start_a1
+        } else {
+            format!("{dst_start_a1}:{}", format_a1(dst_r2, dst_c2))
+        };
+
+        self.run_xlsx_batch_steps(
+            dst_anchor,
+            vec![
+                json!({
+                    "op": "setCellInputs",
+                    "target": {
+                        "sheetId": dst_sheet_str,
+                        "range": { "kind": "a1", "a1": dst_range_a1 },
+                    },
+                    "inputs": moved_inputs,
+                }),
+                json!({
+                    "op": "setCellInputs",
+                    "target": {
+                        "sheetId": src_sheet_str,
+                        "range": { "kind": "a1", "a1": clean_src },
+                    },
+                    "inputs": clear_inputs,
+                }),
+            ],
+        )
     }
 
     fn sort_xlsx_range(
