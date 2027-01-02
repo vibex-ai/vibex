@@ -3913,7 +3913,7 @@ fn sidebar_folder_rows_start_a_session_that_lands_in_the_folder() {
         "h_flex()\n                                        .id(rt.scoped_raw_id(format!(\n                                            \"sidebar-folder-actions-{folder_id}\"\n                                        )))"
     ));
     assert!(folder.contains("sidebar-folder-new-{folder_id}"));
-    assert!(folder.contains("IconName::Plus"));
+    assert!(folder.contains("AnimatedIconKind::Plus"));
     assert!(folder.contains("this.open_new_session_in_folder("));
     assert!(folder.contains("sidebar_new_session_for_folder_label("));
     // The glyph is the whole control, so it carries the tooltip text as its

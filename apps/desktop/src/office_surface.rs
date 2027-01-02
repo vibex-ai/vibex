@@ -3835,8 +3835,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_office_service_rejects_oversized_dirs_and_fifos_while_allowing_regular_symlinks()
-    {
+    fn standalone_office_service_rejects_oversized_dirs_symlinks_and_fifos() {
         let dir = tempfile::tempdir().expect("tempdir");
         let svc = vibex_office::OfficeService::default();
 
@@ -3855,6 +3854,16 @@ mod tests {
         })
         .expect("save blank docx");
         let _ = svc.close_session(created.session_id);
+
+        // Regular Office file opens cleanly.
+        let opened = svc
+            .open_session(OpenOfficeSessionRequest {
+                workspace_id: None,
+                path: valid_docx.to_string_lossy().into_owned(),
+                instantiate_from_template: false,
+            })
+            .expect("valid regular docx must open");
+        let _ = svc.close_session(opened.session_id);
 
         // Oversized (> OFFICE_MAX_OOXML_SOURCE_BYTES) regular file is rejected before slurping.
         let huge = dir.path().join("huge.xlsx");
@@ -3887,17 +3896,17 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
-            // Symlink to a valid regular Office file opens cleanly.
+            // Symbolic links fail closed in `OfficeService` path confinement.
             let link_doc = dir.path().join("linked.docx");
             symlink(&valid_docx, &link_doc).expect("symlink regular");
-            let opened = svc
+            let link_err = svc
                 .open_session(OpenOfficeSessionRequest {
                     workspace_id: None,
                     path: link_doc.to_string_lossy().into_owned(),
                     instantiate_from_template: false,
                 })
-                .expect("symlink to valid docx must open");
-            let _ = svc.close_session(opened.session_id);
+                .expect_err("symlink to docx must fail closed");
+            assert_eq!(link_err.code, "office_symlink_rejected");
 
             // FIFO and symlink to FIFO are rejected immediately without blocking.
             let fifo_doc = dir.path().join("pipe.xlsx");
@@ -3914,6 +3923,16 @@ mod tests {
                 })
                 .is_err()
             );
+            let fifo_link = dir.path().join("pipe-link.pptx");
+            symlink(&fifo_doc, &fifo_link).expect("symlink fifo");
+            let fifo_link_err = svc
+                .open_session(OpenOfficeSessionRequest {
+                    workspace_id: None,
+                    path: fifo_link.to_string_lossy().into_owned(),
+                    instantiate_from_template: false,
+                })
+                .expect_err("symlink to fifo must fail closed");
+            assert_eq!(fifo_link_err.code, "office_symlink_rejected");
         }
     }
 }

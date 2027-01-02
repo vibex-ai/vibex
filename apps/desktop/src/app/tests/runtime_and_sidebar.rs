@@ -7752,7 +7752,7 @@ fn settings_dialog_keeps_navigation_outside_the_page_scroll_viewport() {
     assert!(root_ui.contains("SettingsCommand::CloseDialog"));
     // Sidebar owns its own scroll region, and the main page viewport scrolls independently.
     assert!(root_ui.contains(".child(nav_groups)"));
-    assert!(root_ui.contains("scroll().size_full().child("));
+    assert!(root_ui.contains("scroll().size_full().smooth_wheel(true).child("));
 }
 
 #[gpui::test]
@@ -10182,7 +10182,9 @@ fn stage_pages_preserve_bot_sidebar_mode_across_all_left_navigation_layouts(
         }
     }
 
+    cx.executor().allow_parking();
     cx.update(gpui_component::init);
+    cx.update(gpui_tokio::init);
     let (probe, cx) = cx.add_window_view(|window, cx| {
         let mut ui_state = DesktopUiStateV1::default();
         ui_state.appearance.locale = LocaleMode::En;

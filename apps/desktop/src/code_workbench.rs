@@ -21162,6 +21162,9 @@ impl CodeWorkbench {
                 let label = entry.label.clone();
                 let label_for_tab = entry.plugin_name.is_some().then(|| entry.label.clone());
                 let is_side_chat = tool_id == "side-chat";
+                if is_side_chat && !show_side_chat {
+                    continue;
+                }
                 let row_enabled = if is_side_chat {
                     entry.enabled && self.parent.is_some()
                 } else {
@@ -23609,8 +23612,192 @@ impl CodeWorkbench {
     ///
     /// The bar is the panel's own, like the Markdown preview's and the
     /// browser's. The editor keeps the hits in its search session while the
+    #[inline(never)]
+    fn render_editor_find_option_buttons(
+        &self,
+        find: &EditorFindState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let case_path = find.path.clone();
+        let word_path = find.path.clone();
+        let regex_path = find.path.clone();
+        let selection_path = find.path.clone();
+        let case_sensitive = find.case_sensitive;
+        let whole_word = find.whole_word;
+        let regex = find.regex;
+        let in_selection = find.in_selection;
+        let replace_open = find.replace_open;
+        h_flex()
+            .flex_none()
+            .gap_1p5()
+            .items_center()
+            .child(
+                Button::new("editor-find-case")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .selected(case_sensitive)
+                    .label("Aa")
+                    .tooltip(locale::text("Match case", "区分大小写", "區分大小寫"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_editor_find_case_sensitive(&case_path, cx)
+                    })),
+            )
+            .child(
+                Button::new("editor-find-word")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .selected(whole_word)
+                    .label("ab")
+                    .tooltip(locale::text("Match whole word", "全词匹配", "全詞相符"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_editor_find_whole_word(&word_path, cx)
+                    })),
+            )
+            .child(
+                Button::new("editor-find-regex")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .selected(regex)
+                    .label(".*")
+                    .tooltip(locale::text(
+                        "Use regular expression",
+                        "使用正则表达式",
+                        "使用正規表示式",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_editor_find_regex(&regex_path, cx)
+                    })),
+            )
+            .child(
+                Button::new("editor-find-selection")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .selected(in_selection)
+                    .icon(Icon::default().path("icons/vibex/list-checks.svg"))
+                    .tooltip(locale::text(
+                        "Find in selection",
+                        "在选区内查找",
+                        "在選區內尋找",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_editor_find_in_selection(&selection_path, cx)
+                    })),
+            )
+            .child(
+                Button::new("editor-find-replace-toggle")
+                    .icon(Icon::new(IconName::Replace))
+                    .ghost()
+                    .xsmall()
+                    .selected(replace_open)
+                    .tooltip(locale::text("Replace", "替换", "取代"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(find) = this.editor_find.as_mut() {
+                            find.replace_open = !find.replace_open;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_editor_find_nav_buttons(
+        &self,
+        path: &str,
+        has_matches: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let step_back_path = path.to_string();
+        let step_path = path.to_string();
+        h_flex()
+            .flex_none()
+            .gap_1p5()
+            .items_center()
+            .child(
+                Button::new("editor-find-previous")
+                    .icon(Icon::new(IconName::ArrowUp))
+                    .ghost()
+                    .xsmall()
+                    .disabled(!has_matches)
+                    .tooltip(locale::text("Previous match", "上一个匹配", "上一個相符"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.step_editor_find(&step_back_path, -1, cx)
+                    })),
+            )
+            .child(
+                Button::new("editor-find-next")
+                    .icon(Icon::new(IconName::ArrowDown))
+                    .ghost()
+                    .xsmall()
+                    .disabled(!has_matches)
+                    .tooltip(locale::text("Next match", "下一个匹配", "下一個相符"))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.step_editor_find(&step_path, 1, cx)),
+                    ),
+            )
+            .child(
+                Button::new("editor-find-close")
+                    .icon(Icon::new(IconName::Close))
+                    .ghost()
+                    .xsmall()
+                    .tooltip(locale::text("Close find", "关闭查找", "關閉尋找"))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.close_editor_find(window, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_editor_replace_row(
+        &self,
+        replace_input: &Entity<InputState>,
+        path: &str,
+        has_matches: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let replace_path = path.to_string();
+        let replace_all_path = path.to_string();
+        h_flex()
+            .w_full()
+            .gap_1p5()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(replace_input).small()),
+            )
+            .child(
+                Button::new("editor-find-replace-one")
+                    .xsmall()
+                    .secondary()
+                    .label(locale::text("Replace", "替换", "取代"))
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.replace_editor_find_match(&replace_path, true, window, cx)
+                    })),
+            )
+            .child(
+                Button::new("editor-find-replace-all")
+                    .xsmall()
+                    .secondary()
+                    .label(locale::text("Replace All", "全部替换", "全部取代"))
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.replace_all_editor_find_matches(&replace_all_path, window, cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
     /// count and the steps live here, so the number on screen is the number of
     /// highlighted matches rather than a second count that could disagree.
+    #[inline(never)]
     fn render_editor_find_bar(&self, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let find = self.editor_find.as_ref().filter(|find| find.path == path)?;
         let query_text = find.query_input.read(cx).value().to_string();
@@ -23661,21 +23848,14 @@ impl CodeWorkbench {
                 )
             }
         };
-        let step_path = find.path.clone();
-        let step_back_path = find.path.clone();
-        let replace_path = find.path.clone();
-        let replace_all_path = find.path.clone();
-        let case_path = find.path.clone();
-        let word_path = find.path.clone();
-        let regex_path = find.path.clone();
-        let selection_path = find.path.clone();
         let replace_open = find.replace_open;
-        let case_sensitive = find.case_sensitive;
-        let whole_word = find.whole_word;
-        let regex = find.regex;
-        let in_selection = find.in_selection;
         let has_error = find.advanced_error.is_some()
             || (!find.uses_advanced() && find.input.read(cx).search_session().matcher.is_invalid());
+        let option_buttons = self.render_editor_find_option_buttons(find, cx);
+        let nav_buttons = self.render_editor_find_nav_buttons(&find.path, has_matches, cx);
+        let replace_row = replace_open.then(|| {
+            self.render_editor_replace_row(&find.replace_input, &find.path, has_matches, cx)
+        });
         let bar = v_flex()
             .id("editor-find")
             .debug_selector(|| "editor-find".to_string())
@@ -23698,76 +23878,7 @@ impl CodeWorkbench {
                             .min_w_0()
                             .child(Input::new(&find.query_input).small()),
                     )
-                    .child(
-                        Button::new("editor-find-case")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .selected(case_sensitive)
-                            .label("Aa")
-                            .tooltip(locale::text("Match case", "区分大小写", "區分大小寫"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_editor_find_case_sensitive(&case_path, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("editor-find-word")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .selected(whole_word)
-                            .label("ab")
-                            .tooltip(locale::text("Match whole word", "全词匹配", "全詞相符"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_editor_find_whole_word(&word_path, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("editor-find-regex")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .selected(regex)
-                            .label(".*")
-                            .tooltip(locale::text(
-                                "Use regular expression",
-                                "使用正则表达式",
-                                "使用正規表示式",
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_editor_find_regex(&regex_path, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("editor-find-selection")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .selected(in_selection)
-                            .icon(Icon::default().path("icons/vibex/list-checks.svg"))
-                            .tooltip(locale::text(
-                                "Find in selection",
-                                "在选区内查找",
-                                "在選區內尋找",
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_editor_find_in_selection(&selection_path, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("editor-find-replace-toggle")
-                            .icon(Icon::new(IconName::Replace))
-                            .ghost()
-                            .xsmall()
-                            .selected(replace_open)
-                            .tooltip(locale::text("Replace", "替换", "取代"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(find) = this.editor_find.as_mut() {
-                                    find.replace_open = !find.replace_open;
-                                }
-                                cx.notify();
-                            })),
-                    )
+                    .child(option_buttons)
                     .child(
                         div()
                             .flex_none()
@@ -23781,77 +23892,9 @@ impl CodeWorkbench {
                             })
                             .child(counter),
                     )
-                    .child(
-                        Button::new("editor-find-previous")
-                            .icon(Icon::new(IconName::ArrowUp))
-                            .ghost()
-                            .xsmall()
-                            .disabled(!has_matches)
-                            .tooltip(locale::text("Previous match", "上一个匹配", "上一個相符"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.step_editor_find(&step_back_path, -1, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("editor-find-next")
-                            .icon(Icon::new(IconName::ArrowDown))
-                            .ghost()
-                            .xsmall()
-                            .disabled(!has_matches)
-                            .tooltip(locale::text("Next match", "下一个匹配", "下一個相符"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.step_editor_find(&step_path, 1, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("editor-find-close")
-                            .icon(Icon::new(IconName::Close))
-                            .ghost()
-                            .xsmall()
-                            .tooltip(locale::text("Close find", "关闭查找", "關閉尋找"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_editor_find(window, cx)
-                            })),
-                    ),
+                    .child(nav_buttons),
             )
-            .when(replace_open, |this| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&find.replace_input).small()),
-                        )
-                        .child(
-                            Button::new("editor-find-replace-one")
-                                .xsmall()
-                                .secondary()
-                                .label(locale::text("Replace", "替换", "取代"))
-                                .disabled(!has_matches)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.replace_editor_find_match(&replace_path, true, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("editor-find-replace-all")
-                                .xsmall()
-                                .secondary()
-                                .label(locale::text("Replace All", "全部替换", "全部取代"))
-                                .disabled(!has_matches)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.replace_all_editor_find_matches(
-                                        &replace_all_path,
-                                        window,
-                                        cx,
-                                    )
-                                })),
-                        ),
-                )
-            });
+            .when_some(replace_row, |this, row| this.child(row));
         Some(bar.into_any_element())
     }
 
@@ -23924,507 +23967,493 @@ impl CodeWorkbench {
         )
     }
 
-    fn render_file_content(
+    #[inline(never)]
+    fn render_markdown_file_content(
         &mut self,
         path: String,
-        _window: &mut Window,
+        md_mode: MarkdownViewMode,
+        source: Arc<str>,
+        images: Arc<BTreeMap<String, Arc<Image>>>,
+        links: Arc<Vec<String>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let markdown = self.presentations.get(&path).and_then(|presentation| {
-            if let FilePresentation::Markdown {
-                source,
-                images,
-                links,
-                ..
-            } = presentation
-            {
-                Some((source.clone(), images.clone(), links.clone()))
-            } else {
-                None
-            }
-        });
-        let md_mode = self.markdown_view_mode(&path);
-        if let Some((source, images, links)) = markdown
-            && md_mode != MarkdownViewMode::Source
-        {
-            let edit_path = path.clone();
-            let split_path = path.clone();
-            let preview_only_path = path.clone();
-            let toc_path = path.clone();
-            let toc_open = self.markdown_toc_open.contains(&path);
-            let live_source = self
+        let edit_path = path.clone();
+        let split_path = path.clone();
+        let preview_only_path = path.clone();
+        let toc_path = path.clone();
+        let toc_open = self.markdown_toc_open.contains(&path);
+        let live_source = self
+            .editors
+            .buffers
+            .get(&path)
+            .filter(|b| b.dirty || (md_mode == MarkdownViewMode::Split && !b.content.is_empty()))
+            .map(|b| Arc::<str>::from(b.content.as_str()))
+            .unwrap_or(source);
+        let workspace_links = links.iter().take(32).cloned().collect::<Vec<_>>();
+        let state = self.markdown_preview_state(&path, &live_source, cx);
+        self.feed_markdown_preview(&path, cx);
+        // The frame that feeds the preview is also the frame that paints
+        // the bar's hits over the part of the document it now holds.
+        self.refresh_markdown_find(&path, &state, cx);
+        let markdown_entity = cx.weak_entity();
+        let task_toggle_entity = cx.weak_entity();
+        let task_toggle_path = path.clone();
+        let task_toggle_editable = !is_local_external_path(&path)
+            && self
                 .editors
                 .buffers
                 .get(&path)
-                .filter(|b| {
-                    b.dirty || (md_mode == MarkdownViewMode::Split && !b.content.is_empty())
-                })
-                .map(|b| Arc::<str>::from(b.content.as_str()))
-                .unwrap_or(source);
-            let workspace_links = links.iter().take(32).cloned().collect::<Vec<_>>();
-            let state = self.markdown_preview_state(&path, &live_source, cx);
-            self.feed_markdown_preview(&path, cx);
-            // The frame that feeds the preview is also the frame that paints
-            // the bar's hits over the part of the document it now holds.
-            self.refresh_markdown_find(&path, &state, cx);
-            let markdown_entity = cx.weak_entity();
-            let task_toggle_entity = cx.weak_entity();
-            let task_toggle_path = path.clone();
-            let task_toggle_editable = !is_local_external_path(&path)
+                .is_some_and(|buffer| buffer.editable());
+        let locate_path = path.clone();
+        let base_path = base_path_for_file(&path);
+        let image_base_path = base_path.clone();
+        let headings = if toc_open {
+            outline::extract_markdown_headings(&live_source)
+        } else {
+            Vec::new()
+        };
+        let mut markdown_view = TextView::new(&state)
+            // The view scrolls the document itself, and a scrolling text
+            // view lays out and paints the blocks on screen rather than the
+            // whole file. A fit-content view repaints every block of the
+            // document on every frame, which turns a large file into a
+            // slideshow.
+            .scrollable(true)
+            .selectable(true)
+            .text_sm()
+            .line_height(px(22.0))
+            .pl_4()
+            .pr_5()
+            .py_4()
+            .link_tooltip(crate::markdown::link_tooltip)
+            .code_block_actions(crate::markdown::code_block_actions)
+            .table_actions(crate::markdown::table_actions)
+            .markdown_extensions(crate::markdown::document_markdown_extensions_for_path(
+                &path,
+            ))
+            .image_source(move |raw_uri| {
+                let uri = raw_uri.as_ref();
+                if let Some(image) = images.get(uri) {
+                    return ImageSource::Image(image.clone());
+                }
+                if let Some(stripped) = uri.strip_prefix("./")
+                    && let Some(image) = images.get(stripped)
+                {
+                    return ImageSource::Image(image.clone());
+                }
+                if let Some(resolved) = resolve_workspace_path(&image_base_path, uri)
+                    && let Some(image) = images.get(&resolved)
+                {
+                    return ImageSource::Image(image.clone());
+                }
+                if uri.starts_with("data:") {
+                    return if is_within_data_image_budget(uri) {
+                        // GPUI Kit 1.2.0 decodes and caches unchanged `data:` URIs
+                        // returned from `image_source` natively.
+                        raw_uri.clone().into()
+                    } else {
+                        ImageSource::Resource(Resource::Embedded(SharedString::default()))
+                    };
+                }
+                ImageSource::Resource(Resource::Uri(uri.into()))
+            })
+            .on_link_click(move |url, _, window, cx| {
+                let _ = markdown_entity.update(cx, |this, cx| {
+                    this.open_markdown_link(url, &base_path, window, cx)
+                });
+            });
+        if task_toggle_editable {
+            markdown_view = markdown_view.on_task_toggle(move |event, window, cx| {
+                let _ = task_toggle_entity.update(cx, |this, cx| {
+                    this.toggle_markdown_task(&task_toggle_path, event, window, cx)
+                });
+            });
+        }
+        if let Some(style) = text_view_style(MarkdownPresentation::Document, cx) {
+            markdown_view = markdown_view.style(style);
+        }
+        let preview_pane = div()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .flex_1()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .when(toc_open, |this| {
+                let toc_jump_path = path.clone();
+                this.child(
+                    v_flex()
+                        .id(format!("markdown-toc:{path}"))
+                        .w(px(210.0))
+                        .flex_none()
+                        .h_full()
+                        .overflow_y_scroll()
+                        .border_r_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted.opacity(0.14))
+                        .p_2()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().muted_foreground)
+                                .px_1()
+                                .pb_1()
+                                .child(locale::text("Outline", "大纲", "大綱")),
+                        )
+                        .when(headings.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .px_1()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(locale::text("No headings", "无标题", "無標題")),
+                            )
+                        })
+                        .children(headings.into_iter().enumerate().map(|(idx, heading)| {
+                            let jump_path = toc_jump_path.clone();
+                            let line = heading.line;
+                            div()
+                                .id(SharedString::from(format!("md-toc-item:{idx}")))
+                                .w_full()
+                                .truncate()
+                                .rounded(px(4.0))
+                                .px_1p5()
+                                .py_0p5()
+                                .pl(px(6.0 + (heading.depth as f32) * 10.0))
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(cx.theme().foreground)
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reveal_markdown_source_line(&jump_path, line, cx);
+                                    if this.markdown_view_mode(&jump_path)
+                                        == MarkdownViewMode::Split
+                                        && let Some(binding) =
+                                            this.editor_bindings.get(&jump_path).cloned()
+                                    {
+                                        let zero_based = line.saturating_sub(1) as u32;
+                                        if let Some(preview) =
+                                            this.markdown_previews.get_mut(&jump_path)
+                                        {
+                                            preview.last_synced_editor_line = Some(zero_based);
+                                        }
+                                        binding.input.update(cx, |state, cx| {
+                                            state.set_cursor_position(
+                                                Position::new(zero_based, 0),
+                                                window,
+                                                cx,
+                                            );
+                                            state.focus(window, cx);
+                                        });
+                                    }
+                                }))
+                                .child(heading.name)
+                        })),
+                )
+            })
+            .child({
+                let sync_path = path.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .h_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if event.click_count >= 2
+                                && this.markdown_view_mode(&sync_path) == MarkdownViewMode::Split
+                            {
+                                this.sync_editor_from_markdown_point(
+                                    &sync_path,
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+                    .child(markdown_view)
+            });
+
+        let body = if md_mode == MarkdownViewMode::Split
+            && let Some(binding) = self.editor_bindings.get(&path).cloned()
+        {
+            let editable = !is_local_external_path(&path)
                 && self
                     .editors
                     .buffers
                     .get(&path)
                     .is_some_and(|buffer| buffer.editable());
-            let locate_path = path.clone();
-            let base_path = base_path_for_file(&path);
-            let image_base_path = base_path.clone();
-            let headings = if toc_open {
-                outline::extract_markdown_headings(&live_source)
-            } else {
-                Vec::new()
-            };
-            let mut markdown_view = TextView::new(&state)
-                // The view scrolls the document itself, and a scrolling text
-                // view lays out and paints the blocks on screen rather than the
-                // whole file. A fit-content view repaints every block of the
-                // document on every frame, which turns a large file into a
-                // slideshow.
-                .scrollable(true)
-                .selectable(true)
-                .text_sm()
-                .line_height(px(22.0))
-                .pl_4()
-                .pr_5()
-                .py_4()
-                .link_tooltip(crate::markdown::link_tooltip)
-                .code_block_actions(crate::markdown::code_block_actions)
-                .table_actions(crate::markdown::table_actions)
-                .markdown_extensions(crate::markdown::document_markdown_extensions_for_path(
-                    &path,
-                ))
-                .image_source(move |raw_uri| {
-                    let uri = raw_uri.as_ref();
-                    if let Some(image) = images.get(uri) {
-                        return ImageSource::Image(image.clone());
-                    }
-                    if let Some(stripped) = uri.strip_prefix("./")
-                        && let Some(image) = images.get(stripped)
-                    {
-                        return ImageSource::Image(image.clone());
-                    }
-                    if let Some(resolved) = resolve_workspace_path(&image_base_path, uri)
-                        && let Some(image) = images.get(&resolved)
-                    {
-                        return ImageSource::Image(image.clone());
-                    }
-                    if uri.starts_with("data:") {
-                        return if is_within_data_image_budget(uri) {
-                            // GPUI Kit 1.2.0 decodes and caches unchanged `data:` URIs
-                            // returned from `image_source` natively.
-                            raw_uri.clone().into()
-                        } else {
-                            ImageSource::Resource(Resource::Embedded(SharedString::default()))
-                        };
-                    }
-                    ImageSource::Resource(Resource::Uri(uri.into()))
-                })
-                .on_link_click(move |url, _, window, cx| {
-                    let _ = markdown_entity.update(cx, |this, cx| {
-                        this.open_markdown_link(url, &base_path, window, cx)
-                    });
-                });
-            if task_toggle_editable {
-                markdown_view = markdown_view.on_task_toggle(move |event, window, cx| {
-                    let _ = task_toggle_entity.update(cx, |this, cx| {
-                        this.toggle_markdown_task(&task_toggle_path, event, window, cx)
-                    });
-                });
-            }
-            if let Some(style) = text_view_style(MarkdownPresentation::Document, cx) {
-                markdown_view = markdown_view.style(style);
-            }
-            let preview_pane = div()
-                .flex()
-                .flex_row()
-                .items_stretch()
+            let paste_entity = cx.weak_entity();
+            let paste_path = path.clone();
+            div()
                 .flex_1()
-                .size_full()
                 .min_h_0()
-                .min_w_0()
-                .when(toc_open, |this| {
-                    let toc_jump_path = path.clone();
-                    this.child(
-                        v_flex()
-                            .id(format!("markdown-toc:{path}"))
-                            .w(px(210.0))
-                            .flex_none()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().muted.opacity(0.14))
-                            .p_2()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .px_1()
-                                    .pb_1()
-                                    .child(locale::text("Outline", "大纲", "大綱")),
-                            )
-                            .when(headings.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .px_1()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(locale::text("No headings", "无标题", "無標題")),
-                                )
-                            })
-                            .children(headings.into_iter().enumerate().map(|(idx, heading)| {
-                                let jump_path = toc_jump_path.clone();
-                                let line = heading.line;
-                                div()
-                                    .id(SharedString::from(format!("md-toc-item:{idx}")))
-                                    .w_full()
-                                    .truncate()
-                                    .rounded(px(4.0))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .pl(px(6.0 + (heading.depth as f32) * 10.0))
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .text_color(cx.theme().foreground)
-                                    .hover(|s| s.bg(cx.theme().list_hover))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.reveal_markdown_source_line(&jump_path, line, cx);
-                                        if this.markdown_view_mode(&jump_path)
-                                            == MarkdownViewMode::Split
-                                            && let Some(binding) =
-                                                this.editor_bindings.get(&jump_path).cloned()
-                                        {
-                                            let zero_based = line.saturating_sub(1) as u32;
-                                            if let Some(preview) =
-                                                this.markdown_previews.get_mut(&jump_path)
-                                            {
-                                                preview.last_synced_editor_line = Some(zero_based);
-                                            }
-                                            binding.input.update(cx, |state, cx| {
-                                                state.set_cursor_position(
-                                                    Position::new(zero_based, 0),
-                                                    window,
-                                                    cx,
-                                                );
-                                                state.focus(window, cx);
-                                            });
-                                        }
-                                    }))
-                                    .child(heading.name)
-                            })),
-                    )
-                })
-                .child({
-                    let sync_path = path.clone();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .h_full()
-                        .min_h_0()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                if event.click_count >= 2
-                                    && this.markdown_view_mode(&sync_path)
-                                        == MarkdownViewMode::Split
-                                {
-                                    this.sync_editor_from_markdown_point(
-                                        &sync_path,
-                                        event.position,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }),
-                        )
-                        .child(markdown_view)
-                });
-
-            let body = if md_mode == MarkdownViewMode::Split
-                && let Some(binding) = self.editor_bindings.get(&path).cloned()
-            {
-                let editable = !is_local_external_path(&path)
-                    && self
-                        .editors
-                        .buffers
-                        .get(&path)
-                        .is_some_and(|buffer| buffer.editable());
-                let paste_entity = cx.weak_entity();
-                let paste_path = path.clone();
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        h_resizable(format!("markdown-split:{path}"))
-                            .child(
-                                resizable_panel()
-                                    .size_range(px(220.0)..gpui::Pixels::MAX)
-                                    .child(
-                                        div()
-                                            .size_full()
-                                            .min_h_0()
-                                            .font_family(self.code_font_family.clone())
-                                            .text_size(px(f32::from(self.code_font_size)))
-                                            .font_weight(code_font_weight(cx))
-                                            .child({
-                                                let cm_input = binding.input.clone();
-                                                let cm_blame = self.editor_blame_enabled;
-                                                let cm_external = is_local_external_path(&path);
-                                                let cm_has_diags = self
-                                                    .editor_diagnostics_cache
-                                                    .get(&path)
-                                                    .is_some_and(|items| !items.is_empty());
-                                                Editor::new(&binding.input)
-                                                    .appearance(false)
-                                                    .h_full()
-                                                    .readonly(!editable)
-                                                    .context_menu(move |menu, _, cx| {
-                                                        build_editor_native_context_menu(
-                                                            menu,
-                                                            cm_input
-                                                                .read(cx)
-                                                                .context_menu_capabilities(),
-                                                            editable,
-                                                            cm_external,
-                                                            cm_blame,
-                                                            cm_has_diags,
-                                                        )
-                                                    })
-                                                    .on_paste(move |clipboard, window, cx| {
-                                                        paste_entity
-                                                            .update(cx, |this, cx| {
-                                                                this.handle_markdown_editor_paste(
-                                                                    &paste_path,
-                                                                    clipboard,
-                                                                    window,
-                                                                    cx,
-                                                                )
-                                                            })
-                                                            .unwrap_or(false)
-                                                    })
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                resizable_panel()
-                                    .size_range(px(220.0)..gpui::Pixels::MAX)
-                                    .child(preview_pane),
-                            ),
-                    )
-                    .into_any_element()
-            } else {
-                preview_pane.into_any_element()
-            };
-
-            let md_external_file = is_local_external_path(&path);
-            let (md_parent_path, md_breadcrumb_segments) =
-                Self::breadcrumb_segments(&path, md_external_file);
-
-            return v_flex()
-                .size_full()
-                .min_h_0()
+                .w_full()
                 .child(
-                    h_flex()
-                        .h(px(30.0))
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_2()
-                        .bg(cx.theme().muted.opacity(0.18))
-                        .border_b_1()
-                        .border_color(cx.theme().border)
+                    h_resizable(format!("markdown-split:{path}"))
                         .child(
-                            h_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .items_center()
-                                .gap_2()
-                                .when(!md_breadcrumb_segments.is_empty(), |this| {
-                                    this.child(self.render_editor_breadcrumbs(
-                                        &format!("md:{path}"),
-                                        md_breadcrumb_segments,
-                                        cx,
-                                    ))
-                                })
-                                .when(md_external_file && !md_parent_path.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(md_parent_path.clone()),
-                                    )
-                                })
-                                .child(preview_badge(locale::text("Preview", "预览", "預覽"), cx)),
+                            resizable_panel()
+                                .size_range(px(220.0)..gpui::Pixels::MAX)
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .min_h_0()
+                                        .font_family(self.code_font_family.clone())
+                                        .text_size(px(f32::from(self.code_font_size)))
+                                        .font_weight(code_font_weight(cx))
+                                        .child({
+                                            let cm_input = binding.input.clone();
+                                            let cm_blame = self.editor_blame_enabled;
+                                            let cm_external = is_local_external_path(&path);
+                                            let cm_has_diags = self
+                                                .editor_diagnostics_cache
+                                                .get(&path)
+                                                .is_some_and(|items| !items.is_empty());
+                                            Editor::new(&binding.input)
+                                                .appearance(false)
+                                                .h_full()
+                                                .readonly(!editable)
+                                                .context_menu(move |menu, _, cx| {
+                                                    build_editor_native_context_menu(
+                                                        menu,
+                                                        cm_input
+                                                            .read(cx)
+                                                            .context_menu_capabilities(),
+                                                        editable,
+                                                        cm_external,
+                                                        cm_blame,
+                                                        cm_has_diags,
+                                                    )
+                                                })
+                                                .on_paste(move |clipboard, window, cx| {
+                                                    paste_entity
+                                                        .update(cx, |this, cx| {
+                                                            this.handle_markdown_editor_paste(
+                                                                &paste_path,
+                                                                clipboard,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        })
+                                                        .unwrap_or(false)
+                                                })
+                                        }),
+                                ),
                         )
                         .child(
-                            h_flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new(format!("toc-markdown:{path}"))
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .selected(toc_open)
-                                        .icon(Icon::default().path("icons/vibex/list-checks.svg"))
-                                        .tooltip(locale::text(
-                                            "Toggle outline",
-                                            "切换目录大纲",
-                                            "切換目錄大綱",
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_markdown_toc(toc_path.clone(), cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new(format!("split-markdown:{path}"))
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .selected(md_mode == MarkdownViewMode::Split)
-                                        .icon(Icon::default().path("icons/vibex/columns-2.svg"))
-                                        .disabled(is_local_external_path(&path))
-                                        .tooltip(locale::text(
-                                            "Split edit & preview",
-                                            "分屏实时预览",
-                                            "分割即時預覽",
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let next = if this.markdown_view_mode(&split_path)
-                                                == MarkdownViewMode::Split
-                                            {
-                                                MarkdownViewMode::Preview
-                                            } else {
-                                                MarkdownViewMode::Split
-                                            };
-                                            this.set_markdown_view_mode(
-                                                preview_only_path.clone(),
-                                                next,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new(format!("edit-markdown:{path}"))
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .icon(Icon::default().path("icons/vibex/pencil.svg"))
-                                        .disabled(is_local_external_path(&path))
-                                        .tooltip(locale::text(
-                                            "Edit Markdown source",
-                                            "编辑 Markdown 源文件",
-                                            "編輯 Markdown 原始檔",
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_markdown_source(edit_path.clone(), cx)
-                                        })),
-                                )
-                                .when(!is_local_external_path(&path), |this| {
-                                    this.child(reveal_in_files_button(
-                                        format!("markdown-reveal:{path}"),
-                                        locate_path,
-                                        cx,
-                                    ))
-                                }),
+                            resizable_panel()
+                                .size_range(px(220.0)..gpui::Pixels::MAX)
+                                .child(preview_pane),
                         ),
                 )
-                .when(!workspace_links.is_empty(), |this| {
-                    this.child(
-                        h_flex()
-                            .h(px(34.0))
-                            .flex_none()
-                            .gap_1()
-                            .px_2()
-                            .overflow_x_scrollbar()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .children(workspace_links.into_iter().map(|link_path| {
-                                let open_path = link_path.clone();
-                                Button::new(format!("open-markdown-link:{path}:{link_path}"))
-                                    .small()
-                                    .secondary()
-                                    .icon(IconName::File)
-                                    .label(link_path)
-                                    .tooltip(locale::text(
-                                        "Open workspace link in Editor",
-                                        "在编辑器中打开工作区链接",
-                                        "在編輯器中開啟工作區連結",
-                                    ))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_editor_tab(open_path.clone(), false, window, cx)
-                                    }))
-                            })),
-                    )
-                })
-                .when_some(self.render_markdown_find_bar(&path, cx), |this, bar| {
-                    this.child(bar)
-                })
-                .child(body)
-                .into_any_element();
-        }
-        if content_preview_kind_for_path(&path) == ContentPreviewKind::Diagram
-            && md_mode != MarkdownViewMode::Source
-            && let Some(buffer) = self.editors.buffers.get(&path).cloned()
-        {
-            let render_outcome = crate::markdown_diagrams::render_standalone_diagram(
-                &path,
-                &buffer.content,
-                cx.theme(),
-            );
-            let diagram_state = self.diagram_viewer_states.entry(path.clone()).or_default();
-            let (active_render, parse_error) = match render_outcome {
-                Ok(rendered) => {
-                    diagram_state.last_valid = Some(rendered.clone());
-                    (Some(rendered), None)
-                }
-                Err(err) => (diagram_state.last_valid.clone(), Some(err)),
-            };
-            let zoom = diagram_state.zoom;
-            let diag_external = is_local_external_path(&path);
-            let (diag_parent, diag_breadcrumbs) = Self::breadcrumb_segments(&path, diag_external);
-            let badge_label = active_render
-                .as_ref()
-                .map(|r| format!("{} · {}", r.engine.label(), r.kind_label))
-                .or_else(|| {
-                    crate::markdown_diagrams::StandaloneDiagramEngine::for_path(&path)
-                        .map(|e| e.label().to_string())
-                })
-                .unwrap_or_else(|| "Diagram".to_string());
-            let zoom_out_path = path.clone();
-            let zoom_in_path = path.clone();
-            let zoom_reset_path = path.clone();
-            let split_path = path.clone();
-            let preview_only_path = path.clone();
-            let edit_path = path.clone();
-            let locate_path = path.clone();
-            let export_entity = cx.weak_entity();
-            let export_path = path.clone();
-            let export_render = active_render.clone();
-            let copy_svg_payload = active_render.as_ref().map(|r| r.svg.clone());
-            let radius = cx.theme().semantic_tokens().radius.md;
+                .into_any_element()
+        } else {
+            preview_pane.into_any_element()
+        };
 
-            let diagram_canvas = v_flex()
+        let md_external_file = is_local_external_path(&path);
+        let (md_parent_path, md_breadcrumb_segments) =
+            Self::breadcrumb_segments(&path, md_external_file);
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .h(px(30.0))
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .bg(cx.theme().muted.opacity(0.18))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .when(!md_breadcrumb_segments.is_empty(), |this| {
+                                this.child(self.render_editor_breadcrumbs(
+                                    &format!("md:{path}"),
+                                    md_breadcrumb_segments,
+                                    cx,
+                                ))
+                            })
+                            .when(md_external_file && !md_parent_path.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(md_parent_path.clone()),
+                                )
+                            })
+                            .child(preview_badge(locale::text("Preview", "预览", "預覽"), cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(format!("toc-markdown:{path}"))
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .selected(toc_open)
+                                    .icon(Icon::default().path("icons/vibex/list-checks.svg"))
+                                    .tooltip(locale::text(
+                                        "Toggle outline",
+                                        "切换目录大纲",
+                                        "切換目錄大綱",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_markdown_toc(toc_path.clone(), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("split-markdown:{path}"))
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .selected(md_mode == MarkdownViewMode::Split)
+                                    .icon(Icon::default().path("icons/vibex/columns-2.svg"))
+                                    .disabled(is_local_external_path(&path))
+                                    .tooltip(locale::text(
+                                        "Split edit & preview",
+                                        "分屏实时预览",
+                                        "分割即時預覽",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = if this.markdown_view_mode(&split_path)
+                                            == MarkdownViewMode::Split
+                                        {
+                                            MarkdownViewMode::Preview
+                                        } else {
+                                            MarkdownViewMode::Split
+                                        };
+                                        this.set_markdown_view_mode(
+                                            preview_only_path.clone(),
+                                            next,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("edit-markdown:{path}"))
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .icon(Icon::default().path("icons/vibex/pencil.svg"))
+                                    .disabled(is_local_external_path(&path))
+                                    .tooltip(locale::text(
+                                        "Edit Markdown source",
+                                        "编辑 Markdown 源文件",
+                                        "編輯 Markdown 原始檔",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_markdown_source(edit_path.clone(), cx)
+                                    })),
+                            )
+                            .when(!is_local_external_path(&path), |this| {
+                                this.child(reveal_in_files_button(
+                                    format!("markdown-reveal:{path}"),
+                                    locate_path,
+                                    cx,
+                                ))
+                            }),
+                    ),
+            )
+            .when(!workspace_links.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .h(px(34.0))
+                        .flex_none()
+                        .gap_1()
+                        .px_2()
+                        .overflow_x_scrollbar()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .children(workspace_links.into_iter().map(|link_path| {
+                            let open_path = link_path.clone();
+                            Button::new(format!("open-markdown-link:{path}:{link_path}"))
+                                .small()
+                                .secondary()
+                                .icon(IconName::File)
+                                .label(link_path)
+                                .tooltip(locale::text(
+                                    "Open workspace link in Editor",
+                                    "在编辑器中打开工作区链接",
+                                    "在編輯器中開啟工作區連結",
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_editor_tab(open_path.clone(), false, window, cx)
+                                }))
+                        })),
+                )
+            })
+            .when_some(self.render_markdown_find_bar(&path, cx), |this, bar| {
+                this.child(bar)
+            })
+            .child(body)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_diagram_file_content(
+        &mut self,
+        path: String,
+        md_mode: MarkdownViewMode,
+        buffer: vibex_desktop_model::EditorBufferModel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let render_outcome =
+            crate::markdown_diagrams::render_standalone_diagram(&path, &buffer.content, cx.theme());
+        let diagram_state = self.diagram_viewer_states.entry(path.clone()).or_default();
+        let (active_render, parse_error) = match render_outcome {
+            Ok(rendered) => {
+                diagram_state.last_valid = Some(rendered.clone());
+                (Some(rendered), None)
+            }
+            Err(err) => (diagram_state.last_valid.clone(), Some(err)),
+        };
+        let zoom = diagram_state.zoom;
+        let diag_external = is_local_external_path(&path);
+        let (diag_parent, diag_breadcrumbs) = Self::breadcrumb_segments(&path, diag_external);
+        let badge_label = active_render
+            .as_ref()
+            .map(|r| format!("{} · {}", r.engine.label(), r.kind_label))
+            .or_else(|| {
+                crate::markdown_diagrams::StandaloneDiagramEngine::for_path(&path)
+                    .map(|e| e.label().to_string())
+            })
+            .unwrap_or_else(|| "Diagram".to_string());
+        let zoom_out_path = path.clone();
+        let zoom_in_path = path.clone();
+        let zoom_reset_path = path.clone();
+        let split_path = path.clone();
+        let preview_only_path = path.clone();
+        let edit_path = path.clone();
+        let locate_path = path.clone();
+        let export_entity = cx.weak_entity();
+        let export_path = path.clone();
+        let export_render = active_render.clone();
+        let copy_svg_payload = active_render.as_ref().map(|r| r.svg.clone());
+        let radius = cx.theme().semantic_tokens().radius.md;
+
+        let diagram_canvas = v_flex()
                 .flex_1()
                 .size_full()
                 .min_h_0()
@@ -24514,957 +24543,988 @@ impl CodeWorkbench {
                         }),
                 );
 
-            let diagram_body = if md_mode == MarkdownViewMode::Split
-                && let Some(binding) = self.editor_bindings.get(&path).cloned()
-            {
-                let editable = !diag_external && buffer.editable();
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        h_resizable(format!("diagram-split:{path}"))
-                            .child(
-                                resizable_panel()
-                                    .size_range(px(220.0)..gpui::Pixels::MAX)
-                                    .child(
-                                        div()
-                                            .size_full()
-                                            .min_h_0()
-                                            .font_family(self.code_font_family.clone())
-                                            .text_size(px(f32::from(self.code_font_size)))
-                                            .font_weight(code_font_weight(cx))
-                                            .child({
-                                                let cm_input = binding.input.clone();
-                                                let cm_blame = self.editor_blame_enabled;
-                                                let cm_has_diags = self
-                                                    .editor_diagnostics_cache
-                                                    .get(&path)
-                                                    .is_some_and(|items| !items.is_empty());
-                                                Editor::new(&binding.input)
-                                                    .appearance(false)
-                                                    .h_full()
-                                                    .readonly(!editable)
-                                                    .context_menu(move |menu, _, cx| {
-                                                        build_editor_native_context_menu(
-                                                            menu,
-                                                            cm_input
-                                                                .read(cx)
-                                                                .context_menu_capabilities(),
-                                                            editable,
-                                                            diag_external,
-                                                            cm_blame,
-                                                            cm_has_diags,
-                                                        )
-                                                    })
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                resizable_panel()
-                                    .size_range(px(220.0)..gpui::Pixels::MAX)
-                                    .child(diagram_canvas),
-                            ),
-                    )
-                    .into_any_element()
-            } else {
-                diagram_canvas.into_any_element()
-            };
-
-            return v_flex()
-                .size_full()
+        let diagram_body = if md_mode == MarkdownViewMode::Split
+            && let Some(binding) = self.editor_bindings.get(&path).cloned()
+        {
+            let editable = !diag_external && buffer.editable();
+            div()
+                .flex_1()
                 .min_h_0()
+                .w_full()
                 .child(
-                    h_flex()
-                        .h(px(30.0))
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_2()
-                        .bg(cx.theme().muted.opacity(0.18))
-                        .border_b_1()
-                        .border_color(cx.theme().border)
+                    h_resizable(format!("diagram-split:{path}"))
                         .child(
-                            h_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .items_center()
-                                .gap_2()
-                                .when(!diag_breadcrumbs.is_empty(), |this| {
-                                    this.child(self.render_editor_breadcrumbs(
-                                        &format!("diagram:{path}"),
-                                        diag_breadcrumbs,
-                                        cx,
-                                    ))
-                                })
-                                .when(diag_external && !diag_parent.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(diag_parent.clone()),
-                                    )
-                                })
-                                .child(preview_badge(&badge_label, cx)),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new(format!("diagram-zoom-out:{path}"))
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .icon(IconName::Minus)
-                                        .tooltip(locale::text("Zoom out", "缩小", "縮小"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let st = this
-                                                .diagram_viewer_states
-                                                .entry(zoom_out_path.clone())
-                                                .or_default();
-                                            st.zoom = (st.zoom / 1.25).clamp(0.5, 3.0);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(format!("diagram-zoom-reset:{path}"))
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .text_xs()
-                                        .label(format!("{}%", (zoom * 100.0).round() as i32))
-                                        .tooltip(locale::text("Reset zoom", "重置缩放", "重設縮放"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let st = this
-                                                .diagram_viewer_states
-                                                .entry(zoom_reset_path.clone())
-                                                .or_default();
-                                            st.zoom = 1.0;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(format!("diagram-zoom-in:{path}"))
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .icon(IconName::Plus)
-                                        .tooltip(locale::text("Zoom in", "放大", "放大"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let st = this
-                                                .diagram_viewer_states
-                                                .entry(zoom_in_path.clone())
-                                                .or_default();
-                                            st.zoom = (st.zoom * 1.25).clamp(0.5, 3.0);
-                                            cx.notify();
-                                        })),
-                                )
-                                .when_some(copy_svg_payload, |this, svg| {
-                                    this.child(
-                                        Button::new(format!("diagram-copy-svg:{path}"))
-                                            .small()
-                                            .ghost()
-                                            .compact()
-                                            .icon(IconName::Copy)
-                                            .tooltip(locale::text(
-                                                "Copy SVG",
-                                                "复制 SVG",
-                                                "複製 SVG",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(
-                                                    gpui::ClipboardItem::new_string(
-                                                        svg.to_string(),
-                                                    ),
-                                                );
-                                                this.pending_note = Some(
-                                                    locale::text(
-                                                        "Copied diagram SVG",
-                                                        "已复制图表 SVG",
-                                                        "已複製圖表 SVG",
-                                                    )
-                                                    .to_string(),
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
-                                .when_some(export_render, |this, render_for_export| {
-                                    this.child(
-                                        Button::new(format!("diagram-export:{path}"))
-                                            .small()
-                                            .ghost()
-                                            .compact()
-                                            .icon(Icon::default().path("icons/vibex/download.svg"))
-                                            .tooltip(locale::text("Export", "导出", "匯出"))
-                                            .dropdown_menu(move |menu, _, _| {
-                                                let e_svg = export_entity.clone();
-                                                let p_svg = export_path.clone();
-                                                let svg_only = render_for_export.svg.clone();
-                                                let e_png = export_entity.clone();
-                                                let p_png = export_path.clone();
-                                                let svg_for_png = render_for_export.svg.clone();
-                                                let lw = render_for_export.logical_width;
-                                                let lh = render_for_export.logical_height;
-                                                menu.item(
-                                                    PopupMenuItem::new(locale::text(
-                                                        "Export SVG",
-                                                        "导出 SVG",
-                                                        "匯出 SVG",
-                                                    ))
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = e_svg.update(cx, |this, cx| {
-                                                            this.export_diagram_svg(
-                                                                p_svg.clone(),
-                                                                svg_only.clone(),
-                                                                cx,
-                                                            )
-                                                        });
-                                                    }),
-                                                )
-                                                .item(
-                                                    PopupMenuItem::new(locale::text(
-                                                        "Export PNG",
-                                                        "导出 PNG",
-                                                        "匯出 PNG",
-                                                    ))
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = e_png.update(cx, |this, cx| {
-                                                            this.export_diagram_png(
-                                                                p_png.clone(),
-                                                                svg_for_png.clone(),
-                                                                lw,
-                                                                lh,
-                                                                cx,
-                                                            )
-                                                        });
-                                                    }),
-                                                )
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    Button::new(format!("split-diagram:{path}"))
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .selected(md_mode == MarkdownViewMode::Split)
-                                        .icon(Icon::default().path("icons/vibex/columns-2.svg"))
-                                        .disabled(diag_external)
-                                        .tooltip(locale::text(
-                                            "Split edit & preview",
-                                            "分屏实时预览",
-                                            "分割即時預覽",
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let next = if this.markdown_view_mode(&split_path)
-                                                == MarkdownViewMode::Split
-                                            {
-                                                MarkdownViewMode::Preview
-                                            } else {
-                                                MarkdownViewMode::Split
-                                            };
-                                            this.set_markdown_view_mode(
-                                                preview_only_path.clone(),
-                                                next,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new(format!("edit-diagram:{path}"))
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .icon(Icon::default().path("icons/vibex/pencil.svg"))
-                                        .disabled(diag_external)
-                                        .tooltip(locale::text(
-                                            "Edit diagram source",
-                                            "编辑图表源码",
-                                            "編輯圖表原始碼",
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_markdown_source(edit_path.clone(), cx)
-                                        })),
-                                )
-                                .when(!diag_external, |this| {
-                                    this.child(reveal_in_files_button(
-                                        format!("diagram-reveal:{path}"),
-                                        locate_path,
-                                        cx,
-                                    ))
-                                }),
-                        ),
-                )
-                .child(diagram_body)
-                .into_any_element();
-        }
-        if let Some(binding) = self.editor_bindings.get(&path).cloned() {
-            let buffer = self.editors.buffers.get(&path).cloned();
-            let save_path = path.clone();
-            let reload_path = path.clone();
-            let markdown_path = path.clone();
-            let markdown_split_path = path.clone();
-            let reveal_path = path.clone();
-            let external_file = is_local_external_path(&path);
-            let editable =
-                !external_file && buffer.as_ref().is_some_and(|buffer| buffer.editable());
-            let dirty = buffer.as_ref().is_some_and(|buffer| buffer.dirty);
-            let pending_save = buffer
-                .as_ref()
-                .is_some_and(|buffer| buffer.pending_save.is_some());
-            let status = if external_file {
-                locale::text(
-                    "External file - read only",
-                    "项目外文件 - 只读",
-                    "專案外檔案 - 唯讀",
-                )
-                .to_string()
-            } else {
-                buffer
-                    .as_ref()
-                    .map(editor_status)
-                    .unwrap_or_else(|| "Loading".to_string())
-            };
-            let (parent_path, breadcrumb_segments) =
-                Self::breadcrumb_segments(&path, external_file);
-            let input_state = binding.input.read(cx);
-            let cursor = input_state.cursor_position();
-            let line_count = input_state.text().lines_len().max(1);
-            let selection =
-                editor_selection_summary(input_state.text(), input_state.selected_range());
-            let language = buffer
-                .as_ref()
-                .and_then(|buffer| buffer.language.as_deref())
-                .unwrap_or_else(|| language_for_path(&path))
-                .to_string();
-            let encoding_val = buffer
-                .as_ref()
-                .map(|buffer| buffer.encoding)
-                .unwrap_or(FileEncoding::Utf8);
-            let encoding = editor_encoding_label(encoding_val);
-            let line_ending_val = buffer
-                .as_ref()
-                .map(|buffer| buffer.line_ending)
-                .unwrap_or(FileLineEnding::Lf);
-            let line_ending = editor_line_ending_label(line_ending_val);
-            let size = buffer
-                .as_ref()
-                .map(|buffer| format_editor_bytes(buffer.size_bytes))
-                .unwrap_or_else(|| "-".to_string());
-            let external_conflict = buffer.as_ref().is_some_and(|buffer| {
-                matches!(
-                    buffer.external,
-                    EditorExternalState::Changed { .. }
-                        | EditorExternalState::VerificationRequired
-                        | EditorExternalState::Deleted
-                )
-            });
-            let hunk_count = binding.last_hunks.len();
-            let agent_edited_notice = binding.agent_edited_notice;
-            let tab_size = binding.tab_size;
-            let hard_tabs = binding.hard_tabs;
-            let format_on_save = self.format_on_save;
-            let soft_wrap = self.editor_soft_wrap;
-            let show_whitespaces = self.editor_show_whitespaces;
-            let soft_wrap_entity = cx.weak_entity();
-            let whitespace_entity = cx.weak_entity();
-            let hunk_prev_path = path.clone();
-            let hunk_next_path = path.clone();
-            let hunk_revert_path = path.clone();
-            let agent_dismiss_path = path.clone();
-            let conflict_compare_path = path.clone();
-            let conflict_reload_path = path.clone();
-            let conflict_overwrite_path = path.clone();
-            let element = v_flex()
-                .size_full()
-                .min_h_0()
-                .relative()
-                .child(
-                    h_flex()
-                        .h(px(30.0))
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_2()
-                        .bg(cx.theme().muted.opacity(0.18))
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    h_flex()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .when(!breadcrumb_segments.is_empty(), |this| {
-                                            this.child(self.render_editor_breadcrumbs(
-                                                &path,
-                                                breadcrumb_segments,
-                                                cx,
-                                            ))
-                                        })
-                                        .when(
-                                            external_file && !parent_path.is_empty(),
-                                            |this| {
-                                                this.child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(parent_path.clone()),
-                                                )
-                                            },
-                                        )
-                                        .when(dirty, |this| {
-                                            this.child(
-                                                div()
-                                                    .size(px(6.0))
-                                                    .flex_none()
-                                                    .rounded_full()
-                                                    .bg(cx.theme().warning),
-                                            )
-                                        })
-                                        .when(external_conflict, |this| {
-                                            this.child(
-                                                Icon::new(IconName::TriangleAlert)
-                                                    .size(px(13.0))
-                                                    .text_color(cx.theme().warning),
-                                            )
-                                        }),
-                                )
-                                .when(agent_edited_notice, |this| {
-                                    this.child(
-                                        Button::new(format!("agent-edited-dismiss:{path}"))
-                                            .xsmall()
-                                            .secondary()
-                                            .compact()
-                                            .icon(Icon::default().path("icons/vibex/sparkles.svg"))
-                                            .label(locale::text(
-                                                "Updated on disk",
-                                                "已同步外部变更",
-                                                "已同步外部變更",
-                                            ))
-                                            .tooltip(locale::text(
-                                                "Dismiss highlight",
-                                                "清除变更高亮",
-                                                "清除變更醒目提示",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(b) =
-                                                    this.editor_bindings.get_mut(&agent_dismiss_path)
-                                                {
-                                                    b.agent_edited_notice = false;
-                                                    b.agent_edit_lines.clear(cx);
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
+                            resizable_panel()
+                                .size_range(px(220.0)..gpui::Pixels::MAX)
                                 .child(
                                     div()
-                                        .flex_none()
-                                        .rounded(px(4.0))
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .text_xs()
-                                        .text_color(if external_conflict || dirty {
-                                            cx.theme().warning
-                                        } else {
-                                            cx.theme().muted_foreground
-                                        })
-                                        .child(status),
+                                        .size_full()
+                                        .min_h_0()
+                                        .font_family(self.code_font_family.clone())
+                                        .text_size(px(f32::from(self.code_font_size)))
+                                        .font_weight(code_font_weight(cx))
+                                        .child({
+                                            let cm_input = binding.input.clone();
+                                            let cm_blame = self.editor_blame_enabled;
+                                            let cm_has_diags = self
+                                                .editor_diagnostics_cache
+                                                .get(&path)
+                                                .is_some_and(|items| !items.is_empty());
+                                            Editor::new(&binding.input)
+                                                .appearance(false)
+                                                .h_full()
+                                                .readonly(!editable)
+                                                .context_menu(move |menu, _, cx| {
+                                                    build_editor_native_context_menu(
+                                                        menu,
+                                                        cm_input
+                                                            .read(cx)
+                                                            .context_menu_capabilities(),
+                                                        editable,
+                                                        diag_external,
+                                                        cm_blame,
+                                                        cm_has_diags,
+                                                    )
+                                                })
+                                        }),
                                 ),
                         )
                         .child(
-                            h_flex()
-                                .flex_none()
-                                .gap_1()
-                                .items_center()
-                                .when(hunk_count > 0, |this| {
-                                    this.child(
-                                        Button::new(format!("hunk-prev:{path}"))
-                                            .small()
-                                            .ghost()
-                                            .compact()
-                                            .icon(IconName::ArrowUp)
-                                            .tooltip(locale::text(
-                                                "Previous change",
-                                                "上一处修改",
-                                                "上一處修改",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.jump_editor_git_hunk(
-                                                    hunk_prev_path.clone(),
-                                                    -1,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(format!("hunk-next:{path}"))
-                                            .small()
-                                            .ghost()
-                                            .compact()
-                                            .icon(IconName::ArrowDown)
-                                            .tooltip(locale::text(
-                                                "Next change",
-                                                "下一处修改",
-                                                "下一處修改",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.jump_editor_git_hunk(
-                                                    hunk_next_path.clone(),
-                                                    1,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(format!("hunk-revert:{path}"))
-                                            .small()
-                                            .ghost()
-                                            .compact()
-                                            .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
-                                            .tooltip(locale::text(
-                                                "Revert hunk",
-                                                "还原当前修改块",
-                                                "還原目前修改區塊",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.revert_editor_git_hunk(
-                                                    hunk_revert_path.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new(format!("outline-editor:{path}"))
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .icon(Icon::default().path("icons/vibex/braces.svg"))
-                                        .tooltip(locale::text(
-                                            "Document outline (Cmd/Ctrl+Shift+O)",
-                                            "文档大纲 (Cmd/Ctrl+Shift+O)",
-                                            "文件大綱 (Cmd/Ctrl+Shift+O)",
-                                        ))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_document_outline(window, cx)
-                                        })),
-                                )
-                                .when(editable, |this| {
-                                    this.child(
-                                        Button::new(format!("format-editor:{path}"))
-                                            .small()
-                                            .ghost()
-                                            .compact()
-                                            .icon(Icon::default().path("icons/vibex/code-xml.svg"))
-                                            .tooltip(locale::text(
-                                                "Format document (Shift+Alt+F)",
-                                                "格式化文档 (Shift+Alt+F)",
-                                                "格式化文件 (Shift+Alt+F)",
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.format_active_file(window, cx)
-                                            })),
-                                    )
-                                })
-                                .when(!external_file, |this| {
-                                    this.child(
-                                        Button::new(format!("send-chat-editor:{path}"))
-                                            .small()
-                                            .ghost()
-                                            .compact()
-                                            .icon(Icon::default().path("icons/vibex/sparkles.svg"))
-                                            .tooltip(locale::text(
-                                                "Send selection to Chat (Cmd/Ctrl+L)",
-                                                "发送选中代码到对话 (Cmd/Ctrl+L)",
-                                                "傳送選取程式碼到對話 (Cmd/Ctrl+L)",
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.send_selection_to_chat(cx)
-                                            })),
-                                    )
-                                })
-                                .when(
-                                    content_preview_kind_for_path(&path)
-                                        == ContentPreviewKind::DataTable,
-                                    |this| {
-                                        let table_path = path.clone();
-                                        this.child(
-                                            Button::new(format!("data-table-view:{path}"))
-                                                .small()
-                                                .ghost()
-                                                .compact()
-                                                .icon(IconName::Eye)
-                                                .label(locale::text("Table", "表格", "表格"))
-                                                .tooltip(locale::text(
-                                                    "Open structured table view",
-                                                    "打开结构化表格视图",
-                                                    "開啟結構化表格檢視",
-                                                ))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this
-                                                        .editors
-                                                        .buffers
-                                                        .get(&table_path)
-                                                        .is_some_and(|b| b.dirty)
-                                                    {
-                                                        this.pending_error = Some(
-                                                            locale::text(
-                                                                "Save or discard unsaved changes before switching to Table view",
-                                                                "切换到表格视图前请先保存或放弃未保存的修改",
-                                                                "切換到表格檢視前請先儲存或放棄未儲存的修改",
-                                                            )
-                                                            .to_string(),
-                                                        );
-                                                        cx.notify();
-                                                        return;
-                                                    }
-                                                    this.open_data(table_path.clone(), cx);
-                                                })),
-                                        )
-                                    },
-                                )
-                                .when(
-                                    matches!(
-                                        content_preview_kind_for_path(&path),
-                                        ContentPreviewKind::Markdown | ContentPreviewKind::Diagram
-                                    ),
-                                    |this| {
-                                        let is_diagram = content_preview_kind_for_path(&path)
-                                            == ContentPreviewKind::Diagram;
-                                        this.child(
-                                            Button::new(format!("split-markdown-src:{path}"))
-                                                .small()
-                                                .ghost()
-                                                .compact()
-                                                .icon(
-                                                    Icon::default()
-                                                        .path("icons/vibex/columns-2.svg"),
-                                                )
-                                                .tooltip(locale::text(
-                                                    "Split edit & preview",
-                                                    "分屏实时预览",
-                                                    "分割即時預覽",
-                                                ))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_markdown_view_mode(
-                                                        markdown_split_path.clone(),
-                                                        MarkdownViewMode::Split,
-                                                        cx,
-                                                    )
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(format!("preview-markdown:{path}"))
-                                                .small()
-                                                .ghost()
-                                                .compact()
-                                                .icon(IconName::Eye)
-                                                .tooltip(if is_diagram {
-                                                    locale::text(
-                                                        "Preview diagram",
-                                                        "预览图表",
-                                                        "預覽圖表",
-                                                    )
-                                                } else {
-                                                    locale::text(
-                                                        "Preview Markdown",
-                                                        "预览 Markdown",
-                                                        "預覽 Markdown",
-                                                    )
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_markdown_source(
-                                                        markdown_path.clone(),
-                                                        cx,
-                                                    )
-                                                })),
-                                        )
-                                    },
-                                )
-                                .child(
-                                    Button::new(format!("toggle-editor-wrap:{path}"))
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .selected(soft_wrap)
-                                        .icon(Icon::default().path("icons/vibex/text-wrap.svg"))
-                                        .tooltip(if soft_wrap {
-                                            locale::text(
-                                                "Disable soft wrap",
-                                                "关闭软换行",
-                                                "關閉軟換行",
-                                            )
-                                        } else {
-                                            locale::text(
-                                                "Enable soft wrap",
-                                                "开启软换行",
-                                                "開啟軟換行",
-                                            )
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            let _ = soft_wrap_entity.update(cx, |this, cx| {
-                                                this.toggle_editor_soft_wrap(window, cx)
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new(format!("toggle-editor-whitespace:{path}"))
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .selected(show_whitespaces)
-                                        .icon(if show_whitespaces {
-                                            IconName::Eye
-                                        } else {
-                                            IconName::EyeOff
-                                        })
-                                        .tooltip(if show_whitespaces {
-                                            locale::text(
-                                                "Hide whitespace",
-                                                "隐藏空白字符",
-                                                "隱藏空白字元",
-                                            )
-                                        } else {
-                                            locale::text(
-                                                "Show whitespace",
-                                                "显示空白字符",
-                                                "顯示空白字元",
-                                            )
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            let _ = whitespace_entity.update(cx, |this, cx| {
-                                                this.toggle_editor_show_whitespaces(window, cx)
-                                            });
-                                        }),
-                                )
-                                .when(external_conflict, |this| {
-                                    this.child(
-                                        Button::new(format!("reload-editor:{path}"))
-                                            .small()
-                                            .ghost()
-                                            .compact()
-                                            .icon(IconName::Replace)
-                                            .tooltip(locale::text(
-                                                "Reload from disk",
-                                                "从磁盘重新加载",
-                                                "從磁碟重新載入",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.reload_editor_from_disk(
-                                                    reload_path.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new(format!("save-editor:{path}"))
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .icon(IconName::Check)
-                                        .loading(pending_save)
-                                        .tooltip(locale::text("Save file", "保存文件", "儲存檔案"))
-                                        .disabled(!editable || !dirty || pending_save)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ = this.save_editor(save_path.clone(), true, cx);
-                                        })),
-                                )
-                                .when(!external_file, |this| {
-                                    this.child(reveal_in_files_button(
-                                        format!("editor-reveal:{path}"),
-                                        reveal_path,
-                                        cx,
-                                    ))
-                                }),
+                            resizable_panel()
+                                .size_range(px(220.0)..gpui::Pixels::MAX)
+                                .child(diagram_canvas),
                         ),
                 )
-                .when(external_conflict && !external_file, |this| {
-                    this.child(
+                .into_any_element()
+        } else {
+            diagram_canvas.into_any_element()
+        };
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .h(px(30.0))
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .bg(cx.theme().muted.opacity(0.18))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .when(!diag_breadcrumbs.is_empty(), |this| {
+                                this.child(self.render_editor_breadcrumbs(
+                                    &format!("diagram:{path}"),
+                                    diag_breadcrumbs,
+                                    cx,
+                                ))
+                            })
+                            .when(diag_external && !diag_parent.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(diag_parent.clone()),
+                                )
+                            })
+                            .child(preview_badge(&badge_label, cx)),
+                    )
+                    .child(
                         h_flex()
                             .flex_none()
-                            .w_full()
-                            .px_3()
-                            .py_1p5()
-                            .gap_2()
                             .items_center()
-                            .justify_between()
-                            .bg(cx.theme().warning.opacity(0.14))
-                            .border_b_1()
-                            .border_color(cx.theme().warning.opacity(0.4))
+                            .gap_1()
                             .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(
-                                        Icon::new(IconName::TriangleAlert)
-                                            .xsmall()
-                                            .text_color(cx.theme().warning),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().foreground)
-                                            .child(locale::text(
-                                                "This file changed on disk while you have unsaved edits.",
-                                                "磁盘上的文件已变更，当前存在未保存的本地编辑。",
-                                                "磁碟上的檔案已變更，目前存在未儲存的本機編輯。",
-                                            )),
-                                    ),
+                                Button::new(format!("diagram-zoom-out:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Minus)
+                                    .tooltip(locale::text("Zoom out", "缩小", "縮小"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let st = this
+                                            .diagram_viewer_states
+                                            .entry(zoom_out_path.clone())
+                                            .or_default();
+                                        st.zoom = (st.zoom / 1.25).clamp(0.5, 3.0);
+                                        cx.notify();
+                                    })),
                             )
                             .child(
-                                h_flex()
-                                    .flex_none()
-                                    .gap_1()
-                                    .child(
-                                        Button::new(format!("conflict-compare:{path}"))
-                                            .xsmall()
-                                            .secondary()
-                                            .label(locale::text(
-                                                "Compare with Disk",
-                                                "对比差异",
-                                                "比對差異",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_conflict_diff_modal(
-                                                    conflict_compare_path.clone(),
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(format!("conflict-reload:{path}"))
-                                            .xsmall()
-                                            .outline()
-                                            .label(locale::text(
-                                                "Reload from Disk",
-                                                "重新加载",
-                                                "重新載入",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.reload_editor_from_disk(
-                                                    conflict_reload_path.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(format!("conflict-overwrite:{path}"))
-                                            .xsmall()
-                                            .danger()
-                                            .label(locale::text(
-                                                "Overwrite Disk",
-                                                "强制覆盖",
-                                                "強制覆寫",
-                                            ))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = this.force_save_editor(
-                                                    conflict_overwrite_path.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            ),
-                    )
-                })
-                .when_some(self.render_editor_find_bar(&path, cx), |this, bar| {
-                    this.child(bar)
-                })
-                .child(self.render_editor_surface(
-                    path.clone(),
-                    binding.input.clone(),
-                    editable,
-                    external_file,
-                    cx,
-                ))
-                .children(self.render_editor_problems_panel(&path, cx))
-                .child(self.render_editor_status_bar(
-                    &path,
-                    cursor,
-                    selection,
-                    line_count,
-                    hunk_count,
-                    tab_size,
-                    hard_tabs,
-                    language,
-                    encoding_val,
-                    encoding,
-                    line_ending_val,
-                    line_ending,
-                    editable,
-                    format_on_save,
-                    size,
-                    cx,
-                ));
-            if self.editor_blame_enabled {
-                self.load_editor_blame(&path, cx);
-            }
-            let element = match self
-                .goto_line
-                .as_ref()
-                .filter(|overlay| overlay.path == path)
-                .map(|overlay| overlay.input.clone())
-            {
-                Some(goto_input) => element
-                    .child(
-                        // Anchored above the status bar at the end: the jump
-                        // usually targets a lower line, and keeping the input
-                        // away from the caret leaves the target row visible.
-                        h_flex()
-                            .id("editor-goto-line-overlay")
-                            .absolute()
-                            .right_3()
-                            .bottom(px(30.0))
-                            .w(px(200.0))
-                            .flex_none()
-                            .items_center()
+                                Button::new(format!("diagram-zoom-reset:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .text_xs()
+                                    .label(format!("{}%", (zoom * 100.0).round() as i32))
+                                    .tooltip(locale::text("Reset zoom", "重置缩放", "重設縮放"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let st = this
+                                            .diagram_viewer_states
+                                            .entry(zoom_reset_path.clone())
+                                            .or_default();
+                                        st.zoom = 1.0;
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
-                                Input::new(&goto_input)
+                                Button::new(format!("diagram-zoom-in:{path}"))
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Plus)
+                                    .tooltip(locale::text("Zoom in", "放大", "放大"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let st = this
+                                            .diagram_viewer_states
+                                            .entry(zoom_in_path.clone())
+                                            .or_default();
+                                        st.zoom = (st.zoom * 1.25).clamp(0.5, 3.0);
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(copy_svg_payload, |this, svg| {
+                                this.child(
+                                    Button::new(format!("diagram-copy-svg:{path}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::Copy)
+                                        .tooltip(locale::text("Copy SVG", "复制 SVG", "複製 SVG"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                svg.to_string(),
+                                            ));
+                                            this.pending_note = Some(
+                                                locale::text(
+                                                    "Copied diagram SVG",
+                                                    "已复制图表 SVG",
+                                                    "已複製圖表 SVG",
+                                                )
+                                                .to_string(),
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when_some(export_render, |this, render_for_export| {
+                                this.child(
+                                    Button::new(format!("diagram-export:{path}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .icon(Icon::default().path("icons/vibex/download.svg"))
+                                        .tooltip(locale::text("Export", "导出", "匯出"))
+                                        .dropdown_menu(move |menu, _, _| {
+                                            let e_svg = export_entity.clone();
+                                            let p_svg = export_path.clone();
+                                            let svg_only = render_for_export.svg.clone();
+                                            let e_png = export_entity.clone();
+                                            let p_png = export_path.clone();
+                                            let svg_for_png = render_for_export.svg.clone();
+                                            let lw = render_for_export.logical_width;
+                                            let lh = render_for_export.logical_height;
+                                            menu.item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Export SVG",
+                                                    "导出 SVG",
+                                                    "匯出 SVG",
+                                                ))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = e_svg.update(cx, |this, cx| {
+                                                        this.export_diagram_svg(
+                                                            p_svg.clone(),
+                                                            svg_only.clone(),
+                                                            cx,
+                                                        )
+                                                    });
+                                                }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Export PNG",
+                                                    "导出 PNG",
+                                                    "匯出 PNG",
+                                                ))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = e_png.update(cx, |this, cx| {
+                                                        this.export_diagram_png(
+                                                            p_png.clone(),
+                                                            svg_for_png.clone(),
+                                                            lw,
+                                                            lh,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }),
+                                            )
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new(format!("split-diagram:{path}"))
                                     .small()
-                                    .h(px(30.0))
-                                    .w_full()
-                                    .shadow_md()
-                                    .suffix(
-                                        Button::new(format!("editor-goto-cancel:{path}"))
-                                            .xsmall()
-                                            .ghost()
-                                            .compact()
-                                            .icon(IconName::Close)
-                                            .text_color(cx.theme().muted_foreground)
-                                            .tooltip(locale::text("Close", "关闭", "關閉"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cancel_goto_line(cx)
-                                            })),
-                                    ),
-                            ),
+                                    .ghost()
+                                    .compact()
+                                    .selected(md_mode == MarkdownViewMode::Split)
+                                    .icon(Icon::default().path("icons/vibex/columns-2.svg"))
+                                    .disabled(diag_external)
+                                    .tooltip(locale::text(
+                                        "Split edit & preview",
+                                        "分屏实时预览",
+                                        "分割即時預覽",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = if this.markdown_view_mode(&split_path)
+                                            == MarkdownViewMode::Split
+                                        {
+                                            MarkdownViewMode::Preview
+                                        } else {
+                                            MarkdownViewMode::Split
+                                        };
+                                        this.set_markdown_view_mode(
+                                            preview_only_path.clone(),
+                                            next,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("edit-diagram:{path}"))
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .icon(Icon::default().path("icons/vibex/pencil.svg"))
+                                    .disabled(diag_external)
+                                    .tooltip(locale::text(
+                                        "Edit diagram source",
+                                        "编辑图表源码",
+                                        "編輯圖表原始碼",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_markdown_source(edit_path.clone(), cx)
+                                    })),
+                            )
+                            .when(!diag_external, |this| {
+                                this.child(reveal_in_files_button(
+                                    format!("diagram-reveal:{path}"),
+                                    locate_path,
+                                    cx,
+                                ))
+                            }),
+                    ),
+            )
+            .child(diagram_body)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_file_content(
+        &mut self,
+        path: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let markdown = self.presentations.get(&path).and_then(|presentation| {
+            if let FilePresentation::Markdown {
+                source,
+                images,
+                links,
+                ..
+            } = presentation
+            {
+                Some((source.clone(), images.clone(), links.clone()))
+            } else {
+                None
+            }
+        });
+        let md_mode = self.markdown_view_mode(&path);
+        if let Some((source, images, links)) = markdown
+            && md_mode != MarkdownViewMode::Source
+        {
+            return self.render_markdown_file_content(path, md_mode, source, images, links, cx);
+        }
+        if content_preview_kind_for_path(&path) == ContentPreviewKind::Diagram
+            && md_mode != MarkdownViewMode::Source
+            && let Some(buffer) = self.editors.buffers.get(&path).cloned()
+        {
+            return self.render_diagram_file_content(path, md_mode, buffer, cx);
+        }
+        if let Some(binding) = self.editor_bindings.get(&path).cloned() {
+            return self.render_editor_file_content(path, binding, cx);
+        }
+        self.render_file_presentation_fallback(path, cx)
+    }
+
+    #[inline(never)]
+    fn render_editor_header_left(
+        &self,
+        path: &str,
+        buffer: Option<&vibex_desktop_model::EditorBufferModel>,
+        binding: &EditorBinding,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let external_file = is_local_external_path(path);
+        let dirty = buffer.is_some_and(|buffer| buffer.dirty);
+        let status = if external_file {
+            locale::text(
+                "External file - read only",
+                "项目外文件 - 只读",
+                "專案外檔案 - 唯讀",
+            )
+            .to_string()
+        } else {
+            buffer
+                .map(editor_status)
+                .unwrap_or_else(|| "Loading".to_string())
+        };
+        let (parent_path, breadcrumb_segments) = Self::breadcrumb_segments(path, external_file);
+        let external_conflict = buffer.is_some_and(|buffer| {
+            matches!(
+                buffer.external,
+                EditorExternalState::Changed { .. }
+                    | EditorExternalState::VerificationRequired
+                    | EditorExternalState::Deleted
+            )
+        });
+        let agent_edited_notice = binding.agent_edited_notice;
+        let agent_dismiss_path = path.to_string();
+        h_flex()
+            .min_w_0()
+            .flex_1()
+            .gap_2()
+            .items_center()
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1p5()
+                    .items_center()
+                    .when(!breadcrumb_segments.is_empty(), |this| {
+                        this.child(self.render_editor_breadcrumbs(path, breadcrumb_segments, cx))
+                    })
+                    .when(external_file && !parent_path.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(parent_path.clone()),
+                        )
+                    })
+                    .when(dirty, |this| {
+                        this.child(
+                            div()
+                                .size(px(6.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(cx.theme().warning),
+                        )
+                    })
+                    .when(external_conflict, |this| {
+                        this.child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(13.0))
+                                .text_color(cx.theme().warning),
+                        )
+                    }),
+            )
+            .when(agent_edited_notice, |this| {
+                this.child(
+                    Button::new(format!("agent-edited-dismiss:{path}"))
+                        .xsmall()
+                        .secondary()
+                        .compact()
+                        .icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                        .label(locale::text(
+                            "Updated on disk",
+                            "已同步外部变更",
+                            "已同步外部變更",
+                        ))
+                        .tooltip(locale::text(
+                            "Dismiss highlight",
+                            "清除变更高亮",
+                            "清除變更醒目提示",
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(b) = this.editor_bindings.get_mut(&agent_dismiss_path) {
+                                b.agent_edited_notice = false;
+                                b.agent_edit_lines.clear(cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .rounded(px(4.0))
+                    .px_1p5()
+                    .py(px(1.0))
+                    .text_xs()
+                    .text_color(if external_conflict || dirty {
+                        cx.theme().warning
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(status),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_editor_header_hunk_actions(&self, path: &str, cx: &mut Context<Self>) -> AnyElement {
+        let hunk_prev_path = path.to_string();
+        let hunk_next_path = path.to_string();
+        let hunk_revert_path = path.to_string();
+        h_flex()
+            .flex_none()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new(format!("hunk-prev:{path}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .icon(IconName::ArrowUp)
+                    .tooltip(locale::text("Previous change", "上一处修改", "上一處修改"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.jump_editor_git_hunk(hunk_prev_path.clone(), -1, window, cx)
+                    })),
+            )
+            .child(
+                Button::new(format!("hunk-next:{path}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .icon(IconName::ArrowDown)
+                    .tooltip(locale::text("Next change", "下一处修改", "下一處修改"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.jump_editor_git_hunk(hunk_next_path.clone(), 1, window, cx)
+                    })),
+            )
+            .child(
+                Button::new(format!("hunk-revert:{path}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
+                    .tooltip(locale::text(
+                        "Revert hunk",
+                        "还原当前修改块",
+                        "還原目前修改區塊",
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.revert_editor_git_hunk(hunk_revert_path.clone(), window, cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_editor_header_preview_actions(
+        &self,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let preview_kind = content_preview_kind_for_path(path);
+        if preview_kind == ContentPreviewKind::DataTable {
+            let table_path = path.to_string();
+            return Some(
+                Button::new(format!("data-table-view:{path}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .icon(IconName::Eye)
+                    .label(locale::text("Table", "表格", "表格"))
+                    .tooltip(locale::text(
+                        "Open structured table view",
+                        "打开结构化表格视图",
+                        "開啟結構化表格檢視",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this
+                            .editors
+                            .buffers
+                            .get(&table_path)
+                            .is_some_and(|b| b.dirty)
+                        {
+                            this.pending_error = Some(
+                                locale::text(
+                                    "Save or discard unsaved changes before switching to Table view",
+                                    "切换到表格视图前请先保存或放弃未保存的修改",
+                                    "切換到表格檢視前請先儲存或放棄未儲存的修改",
+                                )
+                                .to_string(),
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        this.open_data(table_path.clone(), cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if matches!(
+            preview_kind,
+            ContentPreviewKind::Markdown | ContentPreviewKind::Diagram
+        ) {
+            let is_diagram = preview_kind == ContentPreviewKind::Diagram;
+            let markdown_split_path = path.to_string();
+            let markdown_path = path.to_string();
+            return Some(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new(format!("split-markdown-src:{path}"))
+                            .small()
+                            .ghost()
+                            .compact()
+                            .icon(Icon::default().path("icons/vibex/columns-2.svg"))
+                            .tooltip(locale::text(
+                                "Split edit & preview",
+                                "分屏实时预览",
+                                "分割即時預覽",
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_markdown_view_mode(
+                                    markdown_split_path.clone(),
+                                    MarkdownViewMode::Split,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("preview-markdown:{path}"))
+                            .small()
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Eye)
+                            .tooltip(if is_diagram {
+                                locale::text("Preview diagram", "预览图表", "預覽圖表")
+                            } else {
+                                locale::text("Preview Markdown", "预览 Markdown", "預覽 Markdown")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_markdown_source(markdown_path.clone(), cx)
+                            })),
                     )
                     .into_any_element(),
-                None => element.into_any_element(),
-            };
-            return element;
+            );
         }
+        None
+    }
+
+    #[inline(never)]
+    fn render_editor_header_actions(
+        &self,
+        path: &str,
+        buffer: Option<&vibex_desktop_model::EditorBufferModel>,
+        binding: &EditorBinding,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let external_file = is_local_external_path(path);
+        let editable = !external_file && buffer.is_some_and(|buffer| buffer.editable());
+        let dirty = buffer.is_some_and(|buffer| buffer.dirty);
+        let pending_save = buffer.is_some_and(|buffer| buffer.pending_save.is_some());
+        let external_conflict = buffer.is_some_and(|buffer| {
+            matches!(
+                buffer.external,
+                EditorExternalState::Changed { .. }
+                    | EditorExternalState::VerificationRequired
+                    | EditorExternalState::Deleted
+            )
+        });
+        let hunk_count = binding.last_hunks.len();
+        let soft_wrap = self.editor_soft_wrap;
+        let show_whitespaces = self.editor_show_whitespaces;
+        let soft_wrap_entity = cx.weak_entity();
+        let whitespace_entity = cx.weak_entity();
+        let reload_path = path.to_string();
+        let save_path = path.to_string();
+        let reveal_path = path.to_string();
+        h_flex()
+            .flex_none()
+            .gap_1()
+            .items_center()
+            .when(hunk_count > 0, |this| {
+                this.child(self.render_editor_header_hunk_actions(path, cx))
+            })
+            .child(
+                Button::new(format!("outline-editor:{path}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .icon(Icon::default().path("icons/vibex/braces.svg"))
+                    .tooltip(locale::text(
+                        "Document outline (Cmd/Ctrl+Shift+O)",
+                        "文档大纲 (Cmd/Ctrl+Shift+O)",
+                        "文件大綱 (Cmd/Ctrl+Shift+O)",
+                    ))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_document_outline(window, cx)),
+                    ),
+            )
+            .when(editable, |this| {
+                this.child(
+                    Button::new(format!("format-editor:{path}"))
+                        .small()
+                        .ghost()
+                        .compact()
+                        .icon(Icon::default().path("icons/vibex/code-xml.svg"))
+                        .tooltip(locale::text(
+                            "Format document (Shift+Alt+F)",
+                            "格式化文档 (Shift+Alt+F)",
+                            "格式化文件 (Shift+Alt+F)",
+                        ))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.format_active_file(window, cx)),
+                        ),
+                )
+            })
+            .when(!external_file, |this| {
+                this.child(
+                    Button::new(format!("send-chat-editor:{path}"))
+                        .small()
+                        .ghost()
+                        .compact()
+                        .icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                        .tooltip(locale::text(
+                            "Send selection to Chat (Cmd/Ctrl+L)",
+                            "发送选中代码到对话 (Cmd/Ctrl+L)",
+                            "傳送選取程式碼到對話 (Cmd/Ctrl+L)",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.send_selection_to_chat(cx))),
+                )
+            })
+            .when_some(
+                self.render_editor_header_preview_actions(path, cx),
+                |this, el| this.child(el),
+            )
+            .child(
+                Button::new(format!("toggle-editor-wrap:{path}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .selected(soft_wrap)
+                    .icon(Icon::default().path("icons/vibex/text-wrap.svg"))
+                    .tooltip(if soft_wrap {
+                        locale::text("Disable soft wrap", "关闭软换行", "關閉軟換行")
+                    } else {
+                        locale::text("Enable soft wrap", "开启软换行", "開啟軟換行")
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = soft_wrap_entity
+                            .update(cx, |this, cx| this.toggle_editor_soft_wrap(window, cx));
+                    }),
+            )
+            .child(
+                Button::new(format!("toggle-editor-whitespace:{path}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .selected(show_whitespaces)
+                    .icon(if show_whitespaces {
+                        IconName::Eye
+                    } else {
+                        IconName::EyeOff
+                    })
+                    .tooltip(if show_whitespaces {
+                        locale::text("Hide whitespace", "隐藏空白字符", "隱藏空白字元")
+                    } else {
+                        locale::text("Show whitespace", "显示空白字符", "顯示空白字元")
+                    })
+                    .on_click(move |_, window, cx| {
+                        let _ = whitespace_entity.update(cx, |this, cx| {
+                            this.toggle_editor_show_whitespaces(window, cx)
+                        });
+                    }),
+            )
+            .when(external_conflict, |this| {
+                this.child(
+                    Button::new(format!("reload-editor:{path}"))
+                        .small()
+                        .ghost()
+                        .compact()
+                        .icon(IconName::Replace)
+                        .tooltip(locale::text(
+                            "Reload from disk",
+                            "从磁盘重新加载",
+                            "從磁碟重新載入",
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.reload_editor_from_disk(reload_path.clone(), window, cx)
+                        })),
+                )
+            })
+            .child(
+                Button::new(format!("save-editor:{path}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .icon(IconName::Check)
+                    .loading(pending_save)
+                    .tooltip(locale::text("Save file", "保存文件", "儲存檔案"))
+                    .disabled(!editable || !dirty || pending_save)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let _ = this.save_editor(save_path.clone(), true, cx);
+                    })),
+            )
+            .when(!external_file, |this| {
+                this.child(reveal_in_files_button(
+                    format!("editor-reveal:{path}"),
+                    reveal_path,
+                    cx,
+                ))
+            })
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_editor_conflict_banner(&self, path: &str, cx: &mut Context<Self>) -> AnyElement {
+        let conflict_compare_path = path.to_string();
+        let conflict_reload_path = path.to_string();
+        let conflict_overwrite_path = path.to_string();
+        h_flex()
+            .flex_none()
+            .w_full()
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .bg(cx.theme().warning.opacity(0.14))
+            .border_b_1()
+            .border_color(cx.theme().warning.opacity(0.4))
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .xsmall()
+                            .text_color(cx.theme().warning),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(locale::text(
+                                "This file changed on disk while you have unsaved edits.",
+                                "磁盘上的文件已变更，当前存在未保存的本地编辑。",
+                                "磁碟上的檔案已變更，目前存在未儲存的本機編輯。",
+                            )),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .child(
+                        Button::new(format!("conflict-compare:{path}"))
+                            .xsmall()
+                            .secondary()
+                            .label(locale::text("Compare with Disk", "对比差异", "比對差異"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_conflict_diff_modal(conflict_compare_path.clone(), cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("conflict-reload:{path}"))
+                            .xsmall()
+                            .outline()
+                            .label(locale::text("Reload from Disk", "重新加载", "重新載入"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.reload_editor_from_disk(
+                                    conflict_reload_path.clone(),
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("conflict-overwrite:{path}"))
+                            .xsmall()
+                            .danger()
+                            .label(locale::text("Overwrite Disk", "强制覆盖", "強制覆寫"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = this.force_save_editor(conflict_overwrite_path.clone(), cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_editor_goto_line_overlay(
+        &self,
+        path: &str,
+        goto_input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Anchored above the status bar at the end: the jump
+        // usually targets a lower line, and keeping the input
+        // away from the caret leaves the target row visible.
+        h_flex()
+            .id("editor-goto-line-overlay")
+            .absolute()
+            .right_3()
+            .bottom(px(30.0))
+            .w(px(200.0))
+            .flex_none()
+            .items_center()
+            .child(
+                Input::new(goto_input)
+                    .small()
+                    .h(px(30.0))
+                    .w_full()
+                    .shadow_md()
+                    .suffix(
+                        Button::new(format!("editor-goto-cancel:{path}"))
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .icon(IconName::Close)
+                            .text_color(cx.theme().muted_foreground)
+                            .tooltip(locale::text("Close", "关闭", "關閉"))
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_goto_line(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_editor_file_content(
+        &mut self,
+        path: String,
+        binding: EditorBinding,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let buffer = self.editors.buffers.get(&path).cloned();
+        let external_file = is_local_external_path(&path);
+        let editable = !external_file && buffer.as_ref().is_some_and(|buffer| buffer.editable());
+        let input_state = binding.input.read(cx);
+        let cursor = input_state.cursor_position();
+        let line_count = input_state.text().lines_len().max(1);
+        let selection = editor_selection_summary(input_state.text(), input_state.selected_range());
+        let language = buffer
+            .as_ref()
+            .and_then(|buffer| buffer.language.as_deref())
+            .unwrap_or_else(|| language_for_path(&path))
+            .to_string();
+        let encoding_val = buffer
+            .as_ref()
+            .map(|buffer| buffer.encoding)
+            .unwrap_or(FileEncoding::Utf8);
+        let encoding = editor_encoding_label(encoding_val);
+        let line_ending_val = buffer
+            .as_ref()
+            .map(|buffer| buffer.line_ending)
+            .unwrap_or(FileLineEnding::Lf);
+        let line_ending = editor_line_ending_label(line_ending_val);
+        let size = buffer
+            .as_ref()
+            .map(|buffer| format_editor_bytes(buffer.size_bytes))
+            .unwrap_or_else(|| "-".to_string());
+        let external_conflict = buffer.as_ref().is_some_and(|buffer| {
+            matches!(
+                buffer.external,
+                EditorExternalState::Changed { .. }
+                    | EditorExternalState::VerificationRequired
+                    | EditorExternalState::Deleted
+            )
+        });
+        let hunk_count = binding.last_hunks.len();
+        let tab_size = binding.tab_size;
+        let hard_tabs = binding.hard_tabs;
+        let format_on_save = self.format_on_save;
+        let header_left = self.render_editor_header_left(&path, buffer.as_ref(), &binding, cx);
+        let header_actions =
+            self.render_editor_header_actions(&path, buffer.as_ref(), &binding, cx);
+        let conflict_banner = (external_conflict && !external_file)
+            .then(|| self.render_editor_conflict_banner(&path, cx));
+        let find_bar = self.render_editor_find_bar(&path, cx);
+        let surface = self.render_editor_surface(
+            path.clone(),
+            binding.input.clone(),
+            editable,
+            external_file,
+            cx,
+        );
+        let problems = self.render_editor_problems_panel(&path, cx);
+        let status_bar = self.render_editor_status_bar(
+            &path,
+            cursor,
+            selection,
+            line_count,
+            hunk_count,
+            tab_size,
+            hard_tabs,
+            language,
+            encoding_val,
+            encoding,
+            line_ending_val,
+            line_ending,
+            editable,
+            format_on_save,
+            size,
+            cx,
+        );
+        let goto_overlay = self
+            .goto_line
+            .as_ref()
+            .filter(|overlay| overlay.path == path)
+            .map(|overlay| overlay.input.clone())
+            .map(|goto_input| self.render_editor_goto_line_overlay(&path, &goto_input, cx));
+        if self.editor_blame_enabled {
+            self.load_editor_blame(&path, cx);
+        }
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .relative()
+            .child(
+                h_flex()
+                    .h(px(30.0))
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .bg(cx.theme().muted.opacity(0.18))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(header_left)
+                    .child(header_actions),
+            )
+            .when_some(conflict_banner, |this, banner| this.child(banner))
+            .when_some(find_bar, |this, bar| this.child(bar))
+            .child(surface)
+            .children(problems)
+            .child(status_bar)
+            .when_some(goto_overlay, |this, overlay| this.child(overlay))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_file_presentation_fallback(
+        &mut self,
+        path: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match self.presentations.get(&path) {
             Some(FilePresentation::Loading) => self.render_empty(
                 locale::text("Loading file", "正在加载文件", "正在載入檔案"),
@@ -50843,10 +50903,8 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn render_preview_empty_action_row("))
             .map(|(body, _)| body)
             .expect("preview empty state should remain inspectable");
-        assert!(empty_state.contains(
-            "let show_side_chat_row = show_side_chat && !(unified_mode && unified_snap.side_chat_hidden);"
-        ));
-        assert!(empty_state.contains(".when(show_side_chat_row, |this| {"));
+        assert!(empty_state.contains("if is_side_chat && !show_side_chat {"));
+        assert!(empty_state.contains(".when(show_side_chat, |this| {"));
     }
 
     #[gpui::test]

@@ -4640,10 +4640,29 @@ fn the_palette_groups_commands_under_their_headings() {
         "{screen}"
     );
 
-    // Every command is listed once, under its own heading: nothing is hoisted
-    // to the top, so the row a reader learned is the row it stays on.
+    // Experimental Workflows is off by default, so its command is withheld from
+    // the palette until enabled.
+    let default_entries = app.palette_entries("");
+    assert_eq!(default_entries.len(), vibex_tui::view::PALETTE.len() - 1);
+    assert!(
+        !default_entries
+            .iter()
+            .any(|listing| listing.entry.intent == Intent::OpenWorkflows),
+        "workflows should stay hidden while workflows_enabled is false"
+    );
+
+    // Enable experimental Workflows so every command in PALETTE is on offer:
+    // every command is listed once, under its own heading, and nothing is
+    // hoisted to the top so the row a reader learned stays put.
+    app.workflows_enabled = true;
     let entries = app.palette_entries("");
     assert_eq!(entries.len(), vibex_tui::view::PALETTE.len());
+    assert!(
+        entries
+            .iter()
+            .any(|listing| listing.entry.intent == Intent::OpenWorkflows),
+        "workflows should appear once workflows_enabled is true"
+    );
     let listed = entries
         .iter()
         .filter(|listing| listing.entry.intent == Intent::GotoManagement)
