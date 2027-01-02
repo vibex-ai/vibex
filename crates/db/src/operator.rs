@@ -941,7 +941,7 @@ impl OperatorDb {
                         webhook_failures, last_acked_seq, created_at_ms,
                         updated_at_ms, expires_at_ms
                     FROM operator_principals
-                    ORDER BY created_at_ms DESC
+                    ORDER BY created_at_ms DESC, rowid DESC
                     ",
                 )
                 .map_err(storage_err(
@@ -1049,7 +1049,7 @@ impl OperatorDb {
                   AND revoked_at_ms IS NULL
                   AND token_secret IS NOT NULL
                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
-                ORDER BY created_at_ms DESC
+                ORDER BY created_at_ms DESC, rowid DESC
                 LIMIT 1
                 ",
             )
@@ -1391,7 +1391,7 @@ impl OperatorDb {
                   AND revoked_at_ms IS NULL
                   AND token_secret IS NOT NULL
                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
-                ORDER BY created_at_ms DESC
+                ORDER BY created_at_ms DESC, rowid DESC
                 LIMIT 1
                 ",
                 params![principal_id.as_str(), now_ms],
@@ -1434,7 +1434,7 @@ impl OperatorDb {
                     created_at_ms, expires_at_ms, last_used_at_ms, revoked_at_ms
                 FROM operator_tokens
                 WHERE principal_id = ?1
-                ORDER BY created_at_ms DESC
+                ORDER BY created_at_ms DESC, rowid DESC
                 ",
             )
             .map_err(storage_err(
@@ -2460,6 +2460,74 @@ mod tests {
             })
             .expect("list audit logs after delete");
         assert_eq!(audits.len(), 1);
+
+        cleanup(path);
+    }
+
+    #[test]
+    fn same_millisecond_token_rotation_prefers_latest_inserted_token() {
+        let path = temp_db_path("same_ms_rotation");
+        let db = OperatorDb::open(&path).expect("open operator db");
+
+        let issued = db
+            .issue_token(&OperatorIssueTokenRequest {
+                display_name: "Fast Rotation Bot".to_string(),
+                preset: OperatorPreset::Operator,
+                extra_scopes: vec![],
+                custom_scopes: None,
+                ttl_days: 7,
+                workspace_allowlist: vec![],
+                agent_allowlist: vec![],
+                approval_policy: None,
+                rate_limit_per_minute: None,
+                webhook_url: None,
+                webhook_secret: None,
+            })
+            .expect("issue token");
+
+        let rotated = db
+            .rotate_token(&OperatorRotateTokenRequest {
+                principal_id: issued.principal.principal_id.clone(),
+                overlap_seconds: 60,
+                extend_ttl_days: Some(14),
+            })
+            .expect("rotate token");
+
+        // Force both active tokens to share the exact same millisecond timestamp
+        // so ordering must deterministically fall back to `rowid DESC`.
+        {
+            let conn = Connection::open(&path).expect("open raw sqlite");
+            conn.execute(
+                "UPDATE operator_tokens SET created_at_ms = ?1 WHERE principal_id = ?2",
+                params![
+                    issued.principal.created_at_ms,
+                    issued.principal.principal_id.as_str()
+                ],
+            )
+            .expect("normalize created_at_ms");
+        }
+
+        let revealed = db
+            .reveal_token_secret(&issued.principal.principal_id)
+            .expect("reveal latest rotated token secret");
+        assert_eq!(revealed.token_id, rotated.token_id);
+        assert_eq!(revealed.secret, rotated.secret);
+
+        let principal = db
+            .get_principal(&issued.principal.principal_id)
+            .expect("load principal")
+            .expect("principal exists");
+        assert_eq!(
+            principal.token_preview,
+            Some(mask_operator_token_secret(&rotated.secret))
+        );
+
+        let listed = db
+            .list_tokens_for_principal(&issued.principal.principal_id)
+            .expect("list principal tokens");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].token_id, rotated.token_id);
+        assert_eq!(listed[1].token_id, issued.token_id);
 
         cleanup(path);
     }
