@@ -859,62 +859,63 @@ impl VibexWorkbench {
 
         for (visible_index, item) in visible_items.iter().copied().enumerate() {
             let menu_entity = cx.weak_entity();
-            let (btn_id, label_str, selected, icon_el, has_dot): (
+            let (btn_id, hover_key, label_str, selected, icon_kind, has_dot): (
+                &'static str,
                 &'static str,
                 &'static str,
                 bool,
-                AnyElement,
+                crate::animated_icon::AnimatedIconKind,
                 bool,
             ) = match item {
                 SidebarTopNavItem::NewSession => (
                     "compact-dock-new-session",
+                    "compact-dock-icon:new-session",
                     if bot_mode {
                         locale::text("New Bot", "新建 Bot", "新建 Bot")
                     } else {
                         strings.sidebar_new_session
                     },
                     false,
-                    Icon::new(IconName::Plus).size(px(15.5)).into_any_element(),
+                    crate::animated_icon::AnimatedIconKind::Plus,
                     false,
                 ),
                 SidebarTopNavItem::ConfigCenter => (
                     "compact-dock-config-center",
+                    "compact-dock-icon:config-center",
                     strings.sidebar_providers,
                     management_selected,
-                    sidebar_icon("icons/vibex/extensions.svg")
-                        .size(px(15.5))
-                        .into_any_element(),
+                    crate::animated_icon::AnimatedIconKind::Extensions,
                     self.agent_update_surfaces_enabled()
                         && self.agent_update.snapshot.actionable_count() > 0,
                 ),
                 SidebarTopNavItem::UsageStatistics => (
                     "compact-dock-usage",
+                    "compact-dock-icon:usage",
                     locale::text("Usage Statistics", "用量统计", "用量統計"),
                     usage_selected,
-                    sidebar_icon("icons/vibex/speedometer.svg")
-                        .size(px(15.5))
-                        .into_any_element(),
+                    crate::animated_icon::AnimatedIconKind::Speedometer,
                     false,
                 ),
                 SidebarTopNavItem::RepoHub => (
                     "compact-dock-repo-hub",
+                    "compact-dock-icon:repo-hub",
                     locale::text("Repo Hub", "仓库中心", "倉庫中心"),
                     forge_selected,
-                    sidebar_icon("icons/vibex/git-branch.svg")
-                        .size(px(15.5))
-                        .into_any_element(),
+                    crate::animated_icon::AnimatedIconKind::GitBranch,
                     false,
                 ),
                 SidebarTopNavItem::Workflows => (
                     "compact-dock-workflows",
+                    "compact-dock-icon:workflows",
                     locale::text("Workflows", "工作流", "工作流"),
                     workflows_selected,
-                    sidebar_icon("icons/vibex/workflow.svg")
-                        .size(px(15.5))
-                        .into_any_element(),
+                    crate::animated_icon::AnimatedIconKind::Workflow,
                     self.workflow_running_count > 0,
                 ),
             };
+            let icon_el = crate::animated_icon::AnimatedIcon::for_hover_key(icon_kind, hover_key)
+                .size(px(15.5))
+                .into_any_element();
 
             let menu_label = SharedString::from(label_str);
             let btn = Button::new(btn_id)
@@ -951,6 +952,7 @@ impl VibexWorkbench {
                     .relative()
                     .flex_1()
                     .flex()
+                    .on_hover(motion::hover_listener(cx.entity_id(), hover_key))
                     .context_menu(move |menu, window, cx| {
                         Self::build_sidebar_top_nav_menu(
                             menu,

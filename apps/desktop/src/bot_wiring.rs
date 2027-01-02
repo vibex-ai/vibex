@@ -139,8 +139,11 @@ type FrostedModeTabSelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 #[derive(IntoElement)]
 struct FrostedSidebarModeTabs {
     selected_index: usize,
+    hover_owner: gpui::EntityId,
     first_selector: &'static str,
     second_selector: &'static str,
+    first_hover_key: &'static str,
+    second_hover_key: &'static str,
     first_label: &'static str,
     second_label: &'static str,
     first_content: AnyElement,
@@ -251,6 +254,10 @@ impl RenderOnce for FrostedSidebarModeTabs {
                     .when(!first_selected, |this| {
                         this.hover(move |s| s.text_color(active_fg))
                     })
+                    .on_hover(crate::motion::hover_listener(
+                        self.hover_owner,
+                        self.first_hover_key,
+                    ))
                     .on_click(move |_, window, cx| on_select_first(0, window, cx))
                     .child(self.first_content),
             )
@@ -275,6 +282,10 @@ impl RenderOnce for FrostedSidebarModeTabs {
                     .when(!second_selected, |this| {
                         this.hover(move |s| s.text_color(active_fg))
                     })
+                    .on_hover(crate::motion::hover_listener(
+                        self.hover_owner,
+                        self.second_hover_key,
+                    ))
                     .on_click(move |_, window, cx| on_select_second(1, window, cx))
                     .child(self.second_content),
             )
@@ -5278,6 +5289,9 @@ impl VibexWorkbench {
             None
         };
 
+        const PROJECTS_TAB_HOVER_KEY: &str = "sidebar-mode-tab-icon:projects";
+        const BOTS_TAB_HOVER_KEY: &str = "sidebar-mode-tab-icon:bots";
+
         let projects_content = h_flex()
             .items_center()
             .justify_center()
@@ -5289,9 +5303,11 @@ impl VibexWorkbench {
                 FontWeight::NORMAL
             })
             .child(
-                Icon::default()
-                    .path("icons/vibex/message-lines-fill.svg")
-                    .small(),
+                crate::animated_icon::AnimatedIcon::for_hover_key(
+                    crate::animated_icon::AnimatedIconKind::MessageLinesFill,
+                    PROJECTS_TAB_HOVER_KEY,
+                )
+                .size(px(14.0)),
             )
             .child(projects_label)
             .children(projects_unread_badge);
@@ -5307,35 +5323,45 @@ impl VibexWorkbench {
                 FontWeight::NORMAL
             })
             .child(
-                Icon::default()
-                    .path("icons/vibex/bot-circle-fill.svg")
-                    .small(),
+                crate::animated_icon::AnimatedIcon::for_hover_key(
+                    crate::animated_icon::AnimatedIconKind::BotCircleFill,
+                    BOTS_TAB_HOVER_KEY,
+                )
+                .size(px(14.0)),
             )
             .child(bots_label)
             .children(bots_unread_badge);
 
+        let hover_owner = cx.entity_id();
+
         if self.ui_state.appearance.sidebar_frosted_glass {
             let (
                 first_selector,
+                first_hover_key,
                 first_label,
                 first_content,
                 second_selector,
+                second_hover_key,
                 second_label,
                 second_content,
             ) = match tab_order {
                 SidebarModeTabOrder::ProjectsFirst => (
                     "sidebar-mode-tab-projects",
+                    PROJECTS_TAB_HOVER_KEY,
                     projects_label,
                     projects_content.into_any_element(),
                     "sidebar-mode-tab-bots",
+                    BOTS_TAB_HOVER_KEY,
                     bots_label,
                     bots_content.into_any_element(),
                 ),
                 SidebarModeTabOrder::BotsFirst => (
                     "sidebar-mode-tab-bots",
+                    BOTS_TAB_HOVER_KEY,
                     bots_label,
                     bots_content.into_any_element(),
                     "sidebar-mode-tab-projects",
+                    PROJECTS_TAB_HOVER_KEY,
                     projects_label,
                     projects_content.into_any_element(),
                 ),
@@ -5343,8 +5369,11 @@ impl VibexWorkbench {
             let entity = cx.weak_entity();
             return FrostedSidebarModeTabs {
                 selected_index,
+                hover_owner,
                 first_selector,
                 second_selector,
+                first_hover_key,
+                second_hover_key,
                 first_label,
                 second_label,
                 first_content,
@@ -5371,11 +5400,19 @@ impl VibexWorkbench {
             .flex_1()
             .aria_label(projects_label)
             .debug_selector(|| "sidebar-mode-tab-projects".into())
+            .on_hover(crate::motion::hover_listener(
+                hover_owner,
+                PROJECTS_TAB_HOVER_KEY,
+            ))
             .child(projects_content);
         let bots_tab = Tab::new()
             .flex_1()
             .aria_label(bots_label)
             .debug_selector(|| "sidebar-mode-tab-bots".into())
+            .on_hover(crate::motion::hover_listener(
+                hover_owner,
+                BOTS_TAB_HOVER_KEY,
+            ))
             .child(bots_content);
         let (first_tab, second_tab) = match tab_order {
             SidebarModeTabOrder::ProjectsFirst => (projects_tab, bots_tab),

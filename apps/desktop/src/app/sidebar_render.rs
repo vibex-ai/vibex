@@ -597,7 +597,8 @@ impl VibexWorkbench {
             let menu_entity = cx.weak_entity();
             let drag_start_entity = cx.weak_entity();
 
-            let (slot_id, hover_key, selected, label, drag_payload, button_el): (
+            let (slot_id, hover_key, icon_hover_key, selected, label, drag_payload, button_el): (
+                &'static str,
                 &'static str,
                 &'static str,
                 bool,
@@ -606,6 +607,7 @@ impl VibexWorkbench {
                 AnyElement,
             ) = match item {
                 SidebarTopNavItem::NewSession => {
+                    let icon_hover_key = "sidebar-nav-icon:new-session";
                     let label = SharedString::from(top_action_label);
                     let drag = SidebarTopNavDrag {
                         item,
@@ -613,31 +615,48 @@ impl VibexWorkbench {
                         icon_name: Some(IconName::Plus),
                         icon_path: None,
                     };
-                    let btn = Button::new("sidebar-new-session")
-                        .small()
-                        .custom(nav_variant)
-                        .w_full()
-                        .h(px(32.0))
-                        .justify_start()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                        .icon(Icon::new(IconName::Plus).mr_2())
-                        .label(top_action_label)
-                        .child(div().flex_1())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.ui_state.bot_sidebar.enabled && this.bot_shell.bot_mode {
-                                this.open_create_bot_for_sidebar_target(cx);
-                            } else if let Some(target_rt) =
-                                this.selected_sidebar_instance_tab_runtime_id()
-                            {
-                                this.open_new_session_on_runtime(target_rt, window, cx);
-                            } else {
-                                this.open_new_session(None, window, cx);
-                            }
-                        }))
-                        .into_any_element();
+                    let btn = button_with_aria_label(
+                        Button::new("sidebar-new-session")
+                            .small()
+                            .custom(nav_variant)
+                            .w_full()
+                            .h(px(32.0))
+                            .justify_start()
+                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                            .child(
+                                div().flex_none().mr_2().child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::Plus,
+                                        icon_hover_key,
+                                    )
+                                    .size(px(14.0)),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .line_height(gpui::relative(1.0))
+                                    .child(top_action_label),
+                            )
+                            .child(div().flex_1())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.ui_state.bot_sidebar.enabled && this.bot_shell.bot_mode {
+                                    this.open_create_bot_for_sidebar_target(cx);
+                                } else if let Some(target_rt) =
+                                    this.selected_sidebar_instance_tab_runtime_id()
+                                {
+                                    this.open_new_session_on_runtime(target_rt, window, cx);
+                                } else {
+                                    this.open_new_session(None, window, cx);
+                                }
+                            })),
+                        top_action_label,
+                    )
+                    .into_any_element();
                     (
                         "sidebar-top-nav-item-new-session",
                         "sidebar-new-session",
+                        icon_hover_key,
                         false,
                         label,
                         drag,
@@ -645,6 +664,7 @@ impl VibexWorkbench {
                     )
                 }
                 SidebarTopNavItem::ConfigCenter => {
+                    let icon_hover_key = "sidebar-nav-icon:config-center";
                     let label = SharedString::from(strings.sidebar_providers);
                     let drag = SidebarTopNavDrag {
                         item,
@@ -652,45 +672,57 @@ impl VibexWorkbench {
                         icon_name: None,
                         icon_path: Some("icons/vibex/extensions.svg"),
                     };
-                    let btn = Button::new("sidebar-config-center")
-                        .small()
-                        .custom(nav_variant)
-                        .w_full()
-                        .h(px(32.0))
-                        .justify_start()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                        .selected(management_selected)
-                        .icon(
-                            Icon::default()
-                                .path("icons/vibex/extensions.svg")
-                                .size(px(16.0))
-                                .mr_2(),
-                        )
-                        .label(strings.sidebar_providers)
-                        .child(div().flex_1())
-                        .when(
-                            self.agent_update_surfaces_enabled()
-                                && self.agent_update.snapshot.actionable_count() > 0,
-                            |btn| {
-                                let count = self.agent_update.snapshot.actionable_count();
-                                btn.child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(cx.theme().success.opacity(0.16))
-                                        .text_color(cx.theme().success)
-                                        .text_size(px(10.5))
-                                        .font_semibold()
-                                        .child(count.to_string()),
-                                )
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_management(cx)))
-                        .into_any_element();
+                    let btn = button_with_aria_label(
+                        Button::new("sidebar-config-center")
+                            .small()
+                            .custom(nav_variant)
+                            .w_full()
+                            .h(px(32.0))
+                            .justify_start()
+                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                            .selected(management_selected)
+                            .child(
+                                div().flex_none().mr_2().child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::Extensions,
+                                        icon_hover_key,
+                                    )
+                                    .size(px(16.0)),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .line_height(gpui::relative(1.0))
+                                    .child(strings.sidebar_providers),
+                            )
+                            .child(div().flex_1())
+                            .when(
+                                self.agent_update_surfaces_enabled()
+                                    && self.agent_update.snapshot.actionable_count() > 0,
+                                |btn| {
+                                    let count = self.agent_update.snapshot.actionable_count();
+                                    btn.child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(cx.theme().success.opacity(0.16))
+                                            .text_color(cx.theme().success)
+                                            .text_size(px(10.5))
+                                            .font_semibold()
+                                            .child(count.to_string()),
+                                    )
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.open_management(cx))),
+                        strings.sidebar_providers,
+                    )
+                    .into_any_element();
                     (
                         "sidebar-top-nav-item-config-center",
                         "sidebar-config-center",
+                        icon_hover_key,
                         management_selected,
                         label,
                         drag,
@@ -698,6 +730,7 @@ impl VibexWorkbench {
                     )
                 }
                 SidebarTopNavItem::UsageStatistics => {
+                    let icon_hover_key = "sidebar-nav-icon:usage";
                     let label_text = locale::text("Usage Statistics", "用量统计", "用量統計");
                     let label = SharedString::from(label_text);
                     let drag = SidebarTopNavDrag {
@@ -706,27 +739,39 @@ impl VibexWorkbench {
                         icon_name: None,
                         icon_path: Some("icons/vibex/speedometer.svg"),
                     };
-                    let btn = Button::new("sidebar-usage-statistics")
-                        .small()
-                        .custom(nav_variant)
-                        .w_full()
-                        .h(px(32.0))
-                        .justify_start()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                        .selected(usage_selected)
-                        .icon(
-                            Icon::default()
-                                .path("icons/vibex/speedometer.svg")
-                                .size(px(16.0))
-                                .mr_2(),
-                        )
-                        .label(label_text)
-                        .child(div().flex_1())
-                        .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx)))
-                        .into_any_element();
+                    let btn = button_with_aria_label(
+                        Button::new("sidebar-usage-statistics")
+                            .small()
+                            .custom(nav_variant)
+                            .w_full()
+                            .h(px(32.0))
+                            .justify_start()
+                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                            .selected(usage_selected)
+                            .child(
+                                div().flex_none().mr_2().child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::Speedometer,
+                                        icon_hover_key,
+                                    )
+                                    .size(px(16.0)),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .line_height(gpui::relative(1.0))
+                                    .child(label_text),
+                            )
+                            .child(div().flex_1())
+                            .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
+                        label_text,
+                    )
+                    .into_any_element();
                     (
                         "sidebar-top-nav-item-usage-statistics",
                         "sidebar-usage-statistics",
+                        icon_hover_key,
                         usage_selected,
                         label,
                         drag,
@@ -734,6 +779,7 @@ impl VibexWorkbench {
                     )
                 }
                 SidebarTopNavItem::RepoHub => {
+                    let icon_hover_key = "sidebar-nav-icon:repo-hub";
                     let label_text = locale::text("Repo Hub", "仓库中心", "倉庫中心");
                     let label = SharedString::from(label_text);
                     let drag = SidebarTopNavDrag {
@@ -742,7 +788,7 @@ impl VibexWorkbench {
                         icon_name: None,
                         icon_path: Some("icons/vibex/git-branch.svg"),
                     };
-                    let btn =
+                    let btn = button_with_aria_label(
                         Button::new("sidebar-repo-hub")
                             .small()
                             .custom(nav_variant)
@@ -751,21 +797,32 @@ impl VibexWorkbench {
                             .justify_start()
                             .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
                             .selected(forge_selected)
-                            .icon(
-                                Icon::default()
-                                    .path("icons/vibex/git-branch.svg")
-                                    .size(px(16.0))
-                                    .mr_2(),
+                            .child(
+                                div().flex_none().mr_2().child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::GitBranch,
+                                        icon_hover_key,
+                                    )
+                                    .size(px(16.0)),
+                                ),
                             )
-                            .label(label_text)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .line_height(gpui::relative(1.0))
+                                    .child(label_text),
+                            )
                             .child(div().flex_1())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_forge_hub(None, None, false, cx)
-                            }))
-                            .into_any_element();
+                            })),
+                        label_text,
+                    )
+                    .into_any_element();
                     (
                         "sidebar-top-nav-item-repo-hub",
                         "sidebar-repo-hub",
+                        icon_hover_key,
                         forge_selected,
                         label,
                         drag,
@@ -773,6 +830,7 @@ impl VibexWorkbench {
                     )
                 }
                 SidebarTopNavItem::Workflows => {
+                    let icon_hover_key = "sidebar-nav-icon:workflows";
                     let label_text = locale::text("Workflows", "工作流", "工作流");
                     let label = SharedString::from(label_text);
                     let drag = SidebarTopNavDrag {
@@ -782,40 +840,52 @@ impl VibexWorkbench {
                         icon_path: Some("icons/vibex/workflow.svg"),
                     };
                     let running_count = self.workflow_running_count;
-                    let btn = Button::new("sidebar-workflows")
-                        .small()
-                        .custom(nav_variant)
-                        .w_full()
-                        .h(px(32.0))
-                        .justify_start()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                        .selected(workflows_selected)
-                        .icon(
-                            Icon::default()
-                                .path("icons/vibex/workflow.svg")
-                                .size(px(16.0))
-                                .mr_2(),
-                        )
-                        .label(label_text)
-                        .child(div().flex_1())
-                        .when(running_count > 0, |btn| {
-                            btn.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(cx.theme().primary.opacity(0.16))
-                                    .text_color(cx.theme().primary)
-                                    .text_size(px(10.5))
-                                    .font_semibold()
-                                    .child(running_count.to_string()),
+                    let btn = button_with_aria_label(
+                        Button::new("sidebar-workflows")
+                            .small()
+                            .custom(nav_variant)
+                            .w_full()
+                            .h(px(32.0))
+                            .justify_start()
+                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                            .selected(workflows_selected)
+                            .child(
+                                div().flex_none().mr_2().child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::Workflow,
+                                        icon_hover_key,
+                                    )
+                                    .size(px(16.0)),
+                                ),
                             )
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.open_workflows(cx)))
-                        .into_any_element();
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .line_height(gpui::relative(1.0))
+                                    .child(label_text),
+                            )
+                            .child(div().flex_1())
+                            .when(running_count > 0, |btn| {
+                                btn.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(cx.theme().primary.opacity(0.16))
+                                        .text_color(cx.theme().primary)
+                                        .text_size(px(10.5))
+                                        .font_semibold()
+                                        .child(running_count.to_string()),
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.open_workflows(cx))),
+                        label_text,
+                    )
+                    .into_any_element();
                     (
                         "sidebar-top-nav-item-workflows",
                         "sidebar-workflows",
+                        icon_hover_key,
                         workflows_selected,
                         label,
                         drag,
@@ -825,18 +895,23 @@ impl VibexWorkbench {
             };
 
             let menu_label = label;
+            let track_hover = motion::hover_track_row_listener(
+                nav_owner,
+                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                hover_key,
+                selected,
+            );
+            let icon_hover = motion::hover_listener(nav_owner, icon_hover_key);
             nav_links = nav_links.child(
                 div()
                     .id(slot_id)
                     .relative()
                     .w_full()
                     .when(is_dragging_self, |this| this.opacity(0.45))
-                    .on_hover(motion::hover_track_row_listener(
-                        nav_owner,
-                        SIDEBAR_TOP_NAV_HOVER_TRACK,
-                        hover_key,
-                        selected,
-                    ))
+                    .on_hover(move |hovered, window, cx| {
+                        track_hover(hovered, window, cx);
+                        icon_hover(hovered, window, cx);
+                    })
                     .on_prepaint(motion::hover_track_row_prepaint(
                         SIDEBAR_TOP_NAV_HOVER_TRACK,
                         hover_key,

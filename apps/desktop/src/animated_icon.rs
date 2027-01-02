@@ -37,6 +37,9 @@ pub enum AnimatedIconKind {
     Plus,
     /// `message-square.svg`: gentle bubble tilt with message lines drawing in.
     MessageSquare,
+    /// `message-lines-fill.svg`: solid speech bubble tilting gently while its
+    /// interior message line cutouts expand smoothly.
+    MessageLinesFill,
     /// `bot-circle-fill.svg`: exact solid circle with tilted pill eye cutouts
     /// that blink and glance on hover.
     BotCircleFill,
@@ -467,6 +470,7 @@ fn paint_vector_icon(
     match kind {
         AnimatedIconKind::Plus => paint_plus(t, bounds, color, window),
         AnimatedIconKind::MessageSquare => paint_message_square(t, bounds, color, window),
+        AnimatedIconKind::MessageLinesFill => paint_message_lines_fill(t, bounds, color, window),
         AnimatedIconKind::BotCircleFill => paint_bot_circle_fill(t, bounds, color, window),
         AnimatedIconKind::Extensions => paint_extensions(t, bounds, color, window),
         AnimatedIconKind::Speedometer => paint_speedometer(t, bounds, color, window),
@@ -554,6 +558,80 @@ fn paint_message_square(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mu
         }
         paint_builder(lines, color.opacity(alpha), window);
     }
+}
+
+fn paint_message_lines_fill(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let smooth = motion::EASE_IN_OUT.eval(t);
+    let expo = motion::EASE_OUT_EXPO.eval(t);
+    let wave = (t * PI).sin();
+
+    // Exact geometry from `icons/vibex/message-lines-fill.svg`:
+    // Solid speech bubble with bottom-left tail and two horizontal pill
+    // cutouts: top `(8..16, 9, r=1)` and bottom `(8..13, 13, r=1)`.
+    let pivot = [12.0, 11.0];
+    let angle = (-7.5_f32 * wave).to_radians();
+    let shift = [0.0, -0.65 * wave];
+    let m = |p: [f32; 2]| vb.p(xform(p, pivot, angle, 1.0, shift));
+
+    let mut pb = vb.fill(FillRule::EvenOdd);
+    pb.move_to(m([12.0, 2.0]));
+    pb.cubic_bezier_to(m([23.0, 11.0]), m([17.8553, 2.0]), m([23.0, 5.8327]));
+    pb.cubic_bezier_to(m([12.0, 20.0]), m([23.0, 16.1673]), m([17.8553, 20.0]));
+    pb.cubic_bezier_to(
+        m([9.7236, 19.8047]),
+        m([11.2351, 20.0]),
+        m([10.4723, 19.9337]),
+    );
+    pb.line_to(m([5.4385, 21.8984]));
+    pb.cubic_bezier_to(
+        m([4.5098, 21.8721]),
+        m([5.1434, 22.0425]),
+        m([4.7961, 22.0329]),
+    );
+    pb.cubic_bezier_to(
+        m([4.0039, 21.0928]),
+        m([4.2235, 21.7112]),
+        m([4.0344, 21.4197]),
+    );
+    pb.line_to(m([3.6084, 16.8252]));
+    pb.cubic_bezier_to(m([1.0, 11.0]), m([1.9521, 15.2269]), m([1.0, 13.1718]));
+    pb.cubic_bezier_to(m([12.0, 2.0]), m([1.0, 5.8327]), m([6.1447, 2.0]));
+    pb.close();
+
+    // Two pill cutouts move with the bubble while the bottom line visibly
+    // types outward (13 -> 16.2) and the line spacing opens slightly.
+    let top_x0 = 8.0_f32;
+    let top_x1 = motion::lerp(16.0, 16.5, smooth);
+    let top_y = 9.0 - 0.3 * smooth;
+    let top_center = xform([(top_x0 + top_x1) * 0.5, top_y], pivot, angle, 1.0, shift);
+    add_tilted_capsule(
+        &mut pb,
+        vb,
+        top_center,
+        -FRAC_PI_2 + angle,
+        (top_x1 - top_x0) * 0.5,
+        1.0,
+        1.0,
+    );
+
+    let bot_x0 = 8.0_f32;
+    let bot_x1 = motion::lerp(13.0, 16.2, expo);
+    let bot_y = 13.0 + 0.3 * smooth;
+    let bot_center = xform([(bot_x0 + bot_x1) * 0.5, bot_y], pivot, angle, 1.0, shift);
+    add_tilted_capsule(
+        &mut pb,
+        vb,
+        bot_center,
+        -FRAC_PI_2 + angle,
+        (bot_x1 - bot_x0) * 0.5,
+        1.0,
+        1.0,
+    );
+
+    paint_builder(pb, color, window);
 }
 
 fn paint_bot_circle_fill(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
@@ -1553,9 +1631,10 @@ fn paint_crosshair(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Win
 mod tests {
     use super::*;
 
-    const ALL_VECTOR_KINDS: [AnimatedIconKind; 28] = [
+    const ALL_VECTOR_KINDS: [AnimatedIconKind; 29] = [
         AnimatedIconKind::Plus,
         AnimatedIconKind::MessageSquare,
+        AnimatedIconKind::MessageLinesFill,
         AnimatedIconKind::BotCircleFill,
         AnimatedIconKind::Extensions,
         AnimatedIconKind::Speedometer,
