@@ -1502,6 +1502,247 @@ fn xlsx_smart_fill_pptx_shape_slide_ops_docx_table_list_and_cross_suite_replace_
 }
 
 #[test]
+fn xlsx_conditional_formats_and_sheet_copy_move_round_trip() {
+    let mut workbook =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Xlsx, None, None).unwrap();
+    let initial_version = workbook.snapshot().unwrap().doc_version;
+    let seeded = workbook
+        .apply_edits(&OfficeEditRequest {
+            expect_version: initial_version,
+            operations: vec![
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "A1".to_owned(),
+                    input: "8".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "A2".to_owned(),
+                    input: "=A1/2".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "A3".to_owned(),
+                    input: "duplicate".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "A4".to_owned(),
+                    input: "duplicate".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetCellInput {
+                    sheet_index: 0,
+                    cell_a1: "B1".to_owned(),
+                    input: "Merged header".to_owned(),
+                },
+                OfficeEditOperation::XlsxMergeCells {
+                    sheet_index: 0,
+                    range_a1: "B1:C1".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetFreezePanes {
+                    sheet_index: 0,
+                    frozen_rows: 1,
+                    frozen_cols: 0,
+                },
+                OfficeEditOperation::XlsxSetColumnWidth {
+                    sheet_index: 0,
+                    range_a1: "C1".to_owned(),
+                    width_pt: Some(137),
+                },
+                OfficeEditOperation::XlsxAddConditionalFormat {
+                    sheet_index: 0,
+                    range_a1: "A1:A2".to_owned(),
+                    rule_type: "cellIs".to_owned(),
+                    operator: Some("greaterThan".to_owned()),
+                    formulas: vec!["5".to_owned()],
+                    fill_color: Some("#FFF2CC".to_owned()),
+                    text_color: Some("#7F6000".to_owned()),
+                    bold: None,
+                    italic: None,
+                },
+                OfficeEditOperation::XlsxAddConditionalFormat {
+                    sheet_index: 0,
+                    range_a1: "A3:A4".to_owned(),
+                    rule_type: "duplicateValues".to_owned(),
+                    operator: None,
+                    formulas: Vec::new(),
+                    fill_color: Some("#FCE4D6".to_owned()),
+                    text_color: Some("#9C0006".to_owned()),
+                    bold: None,
+                    italic: None,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(seeded.applied, "refusal: {:?}", seeded.refusal);
+
+    let source = workbook.read_xlsx_viewport(0, 0, 0, 10, 4, None).unwrap();
+    assert_eq!(
+        source
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "A1")
+            .unwrap()
+            .fill_color
+            .as_deref(),
+        Some("#FFF2CC")
+    );
+    assert_eq!(
+        source
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "A2")
+            .unwrap()
+            .fill_color
+            .as_deref(),
+        Some("#ffffff")
+    );
+    assert_eq!(
+        source
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "A3")
+            .unwrap()
+            .fill_color
+            .as_deref(),
+        Some("#FCE4D6")
+    );
+    assert_eq!(
+        source
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "A4")
+            .unwrap()
+            .fill_color
+            .as_deref(),
+        Some("#FCE4D6")
+    );
+
+    let duplicated = workbook
+        .apply_edits(&OfficeEditRequest {
+            expect_version: seeded.doc_version,
+            operations: vec![OfficeEditOperation::XlsxDuplicateSheet {
+                sheet_index: 0,
+                new_name: None,
+            }],
+        })
+        .unwrap();
+    assert!(duplicated.applied, "refusal: {:?}", duplicated.refusal);
+
+    let copied = workbook.read_xlsx_viewport(1, 0, 0, 10, 4, None).unwrap();
+    assert_eq!(copied.sheet_name, "Sheet1 (2)");
+    assert_eq!(copied.frozen_rows, 1);
+    assert!((copied.column_widths_pt[2] - 137.0).abs() <= 0.5);
+    assert_eq!(
+        copied
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "A2")
+            .unwrap()
+            .formula
+            .as_deref(),
+        Some("=A1/2")
+    );
+    assert_eq!(
+        copied
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "A1")
+            .unwrap()
+            .fill_color
+            .as_deref(),
+        Some("#FFF2CC")
+    );
+    assert_eq!(
+        copied
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "A3")
+            .unwrap()
+            .fill_color
+            .as_deref(),
+        Some("#FCE4D6")
+    );
+    assert_eq!(
+        copied
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "B1")
+            .unwrap()
+            .merge_span,
+        Some((1, 2))
+    );
+
+    let cleared = workbook
+        .apply_edits(&OfficeEditRequest {
+            expect_version: duplicated.doc_version,
+            operations: vec![OfficeEditOperation::XlsxClearConditionalFormats {
+                sheet_index: 0,
+                range_a1: None,
+            }],
+        })
+        .unwrap();
+    assert!(cleared.applied, "refusal: {:?}", cleared.refusal);
+    let cleared_source = workbook.read_xlsx_viewport(0, 0, 0, 10, 4, None).unwrap();
+    assert_eq!(
+        cleared_source
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "A1")
+            .unwrap()
+            .fill_color
+            .as_deref(),
+        Some("#ffffff")
+    );
+
+    let moved = workbook
+        .apply_edits(&OfficeEditRequest {
+            expect_version: cleared.doc_version,
+            operations: vec![OfficeEditOperation::XlsxMoveSheet {
+                from_index: 0,
+                to_index: 1,
+            }],
+        })
+        .unwrap();
+    assert!(moved.applied, "refusal: {:?}", moved.refusal);
+    let snapshot = workbook.snapshot().unwrap();
+    let OfficeFormatSummary::Xlsx(summary) = snapshot.summary else {
+        panic!("expected XLSX summary");
+    };
+    assert_eq!(summary.sheets[0].name, "Sheet1 (2)");
+    assert_eq!(summary.sheets[1].name, "Sheet1");
+
+    let (saved, verification) = workbook.save_in_place_bytes().unwrap();
+    assert!(verification.passed, "{verification:?}");
+    let reopened = OfficeDocumentSession::open_bytes(
+        None,
+        Some("copied.xlsx".to_owned()),
+        None,
+        saved,
+        false,
+        None,
+    )
+    .unwrap();
+    let reopened_snapshot = reopened.snapshot().unwrap();
+    let OfficeFormatSummary::Xlsx(reopened_summary) = reopened_snapshot.summary else {
+        panic!("expected reopened XLSX summary");
+    };
+    assert_eq!(reopened_summary.sheets[0].name, "Sheet1 (2)");
+    assert_eq!(reopened_summary.sheets[1].name, "Sheet1");
+    let reopened_copy = reopened.read_xlsx_viewport(0, 0, 0, 10, 4, None).unwrap();
+    assert_eq!(
+        reopened_copy
+            .cells
+            .iter()
+            .find(|cell| cell.a1 == "A3")
+            .unwrap()
+            .fill_color
+            .as_deref(),
+        Some("#fce4d6")
+    );
+}
+
+#[test]
 fn xlsx_arbitrary_freeze_panes_pinned_viewport_rows_and_column_autofit_round_trip() {
     let mut wb =
         OfficeDocumentSession::create_new(None, OfficeCreateKind::Xlsx, None, None).unwrap();

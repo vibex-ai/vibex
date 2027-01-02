@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use betteroffice_xlsx::{
-    CalculationOptions, CellPosition, CellRange, CellRef, CellValue, DefinedNamesRequest,
-    EditRequest as XlsxBatchEditRequest, GridGeometry, NumberFormatKind, NumberFormatMutation,
-    OpenOptions, PngTarget, RangeAddress, RangeTarget, ReadRequest, RenderOptions, SheetId,
-    Workbook, XlsxExportOptions,
+    CalculationOptions, CellPosition, CellRange, CellRef, CellState, CellValue,
+    DefinedNamesRequest, DifferentialFormat, EditRequest as XlsxBatchEditRequest, GridGeometry,
+    NumberFormatKind, NumberFormatMutation, Op, OpenOptions, PngTarget, RangeAddress, RangeTarget,
+    ReadRequest, RenderOptions, SheetId, Workbook, XlsxExportOptions, translate_formula,
 };
 use serde_json::json;
 use vibex_core::{
@@ -18,6 +20,8 @@ use crate::error::map_xlsx_error;
 use crate::fonts::map_font_substitutions;
 use crate::limits::validate_render_scale;
 use crate::ods_fallback::format_a1;
+
+const MAX_XLSX_DUPLICATE_OPERATIONS: usize = 100_000;
 
 pub struct XlsxEngineSession {
     workbook: Workbook,
@@ -248,6 +252,18 @@ impl XlsxEngineSession {
                 row_bands.push((0_u32, p_end));
             }
             row_bands.push((row_start, end_row));
+            let cf_overrides = if sheet.conditional_formats.is_empty() {
+                HashMap::new()
+            } else {
+                evaluate_viewport_conditional_formats(
+                    &self.workbook,
+                    sheet_id,
+                    sheet,
+                    &row_bands,
+                    col_start,
+                    end_col,
+                )
+            };
 
             for (band_r1, band_r2) in row_bands {
                 let window_range = CellRange::new(
@@ -339,10 +355,24 @@ impl XlsxEngineSession {
                         {
                             raw_input = display_value.clone();
                         }
-                        let bold = fmt.as_ref().and_then(|f| f.bold).unwrap_or(false);
-                        let italic = fmt.as_ref().and_then(|f| f.italic).unwrap_or(false);
-                        let text_color = fmt.as_ref().and_then(|f| f.text_color.clone());
-                        let fill_color = fmt.as_ref().and_then(|f| f.fill_color.clone());
+                        let mut bold = fmt.as_ref().and_then(|f| f.bold).unwrap_or(false);
+                        let mut italic = fmt.as_ref().and_then(|f| f.italic).unwrap_or(false);
+                        let mut text_color = fmt.as_ref().and_then(|f| f.text_color.clone());
+                        let mut fill_color = fmt.as_ref().and_then(|f| f.fill_color.clone());
+                        if let Some(cf) = cf_overrides.get(&(r, c)) {
+                            if let Some(b) = cf.bold {
+                                bold = b;
+                            }
+                            if let Some(it) = cf.italic {
+                                italic = it;
+                            }
+                            if let Some(fc) = &cf.font_color {
+                                text_color = Some(fc.clone());
+                            }
+                            if let Some(bg) = &cf.fill {
+                                fill_color = Some(bg.clone());
+                            }
+                        }
                         let horizontal_align = fmt
                             .as_ref()
                             .and_then(|f| f.horizontal_alignment)
@@ -742,6 +772,67 @@ impl XlsxEngineSession {
                         Err(e) => Err(e),
                     }
                 }
+                OfficeEditOperation::XlsxMoveSheet {
+                    from_index,
+                    to_index,
+                } => {
+                    let anchor = format!("sheet-{}", from_index + 1);
+                    let count = self.workbook.sheet_count();
+                    if *from_index >= count || *to_index >= count {
+                        Err(Box::new((
+                            anchor,
+                            VibexError::validation(
+                                office_codes::TARGET_OUT_OF_BOUNDS,
+                                "Worksheet move index is out of bounds",
+                            ),
+                        )))
+                    } else if from_index == to_index {
+                        Ok((0, 0))
+                    } else {
+                        match self.resolve_sheet_batch_id(*from_index, &anchor) {
+                            Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                                anchor,
+                                json!({
+                                    "op": "moveSheet",
+                                    "sheetId": sheet_id_str,
+                                    "index": *to_index as u64,
+                                }),
+                            ),
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                OfficeEditOperation::XlsxDuplicateSheet {
+                    sheet_index,
+                    new_name,
+                } => self.duplicate_xlsx_sheet(*sheet_index, new_name.as_deref()),
+                OfficeEditOperation::XlsxAddConditionalFormat {
+                    sheet_index,
+                    range_a1,
+                    rule_type,
+                    operator,
+                    formulas,
+                    fill_color,
+                    text_color,
+                    bold,
+                    italic,
+                } => self.add_xlsx_conditional_format(
+                    *sheet_index,
+                    range_a1,
+                    rule_type,
+                    operator.as_deref(),
+                    formulas,
+                    DifferentialFormat {
+                        font_color: text_color.as_deref().and_then(normalize_cf_hex_color),
+                        bold: *bold,
+                        italic: *italic,
+                        fill: fill_color.as_deref().and_then(normalize_cf_hex_color),
+                    },
+                ),
+                OfficeEditOperation::XlsxClearConditionalFormats {
+                    sheet_index,
+                    range_a1,
+                } => self.clear_xlsx_conditional_formats(*sheet_index, range_a1.as_deref()),
                 OfficeEditOperation::XlsxMergeCells {
                     sheet_index,
                     range_a1,
@@ -1562,6 +1653,378 @@ impl XlsxEngineSession {
         }
 
         self.run_xlsx_batch_steps(anchor, steps)
+    }
+
+    fn duplicate_xlsx_sheet(
+        &mut self,
+        sheet_index: usize,
+        new_name: Option<&str>,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let anchor = format!("sheet-{}", sheet_index + 1);
+        let sheet_count = self.workbook.sheet_count();
+        if sheet_index >= sheet_count {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Source worksheet index is out of bounds",
+                ),
+            )));
+        }
+        let source_id = SheetId(sheet_index as u32);
+        let source = &self.workbook.model().sheets[sheet_index];
+        let conditional_operation_count = source
+            .conditional_formats
+            .iter()
+            .map(|group| {
+                group
+                    .sqref
+                    .split_whitespace()
+                    .count()
+                    .saturating_mul(group.rules.len())
+            })
+            .fold(0_usize, usize::saturating_add);
+        let copy_operation_count = source
+            .iter_cells()
+            .count()
+            .saturating_add(source.col_widths.len())
+            .saturating_add(source.hidden_col_widths.len().saturating_mul(2))
+            .saturating_add(source.row_heights.len())
+            .saturating_add(source.hidden_row_heights.len().saturating_mul(2))
+            .saturating_add(source.merges.len())
+            .saturating_add(source.hyperlinks.len())
+            .saturating_add(conditional_operation_count)
+            .saturating_add(1);
+        if copy_operation_count > MAX_XLSX_DUPLICATE_OPERATIONS {
+            return Err(Box::new((
+                anchor,
+                VibexError::capability(
+                    office_codes::EDIT_REFUSED,
+                    "This sheet exceeds the safe single-transaction copy limit",
+                ),
+            )));
+        }
+        let has_unsupported_parts = source.array_formulas().next().is_some()
+            || !source.charts.is_empty()
+            || !source.col_styles.is_empty()
+            || !source.row_styles.is_empty()
+            || source
+                .iter_cells()
+                .any(|(cell, _)| self.workbook.cell_text_runs(source_id, cell).is_some())
+            || !self.workbook.sheet_pictures(source_id).is_empty()
+            || self
+                .workbook
+                .model()
+                .tables
+                .iter()
+                .any(|table| table.sheet == source_id)
+            || self
+                .workbook
+                .model()
+                .defined_names
+                .iter()
+                .any(|name| name.local_sheet == Some(source_id))
+            || source.auto_filter.as_ref().is_some_and(|filter| {
+                filter.source_count > 1
+                    || !filter.filter_columns.is_empty()
+                    || filter.has_sort_state
+            })
+            || source
+                .conditional_formats
+                .iter()
+                .flat_map(|group| &group.rules)
+                .any(|rule| {
+                    !matches!(rule.rule_type.as_str(), "cellIs" | "expression")
+                        || rule.formulas.is_empty()
+                        || rule.raw_xml.as_deref().is_some_and(|xml| {
+                            [
+                                " stopIfTrue=",
+                                " text=",
+                                " timePeriod=",
+                                " rank=",
+                                " aboveAverage=",
+                                " equalAverage=",
+                                " stdDev=",
+                                " bottom=",
+                                " percent=",
+                                " pivot=",
+                            ]
+                            .iter()
+                            .any(|attribute| xml.contains(attribute))
+                        })
+                });
+        if has_unsupported_parts {
+            return Err(Box::new((
+                anchor,
+                VibexError::capability(
+                    office_codes::EDIT_REFUSED,
+                    "This sheet contains rich text, charts, pictures, tables, local names, array formulas, advanced filters, row/column styles, or conditional rules that cannot be copied losslessly",
+                ),
+            )));
+        }
+        let existing_names: Vec<String> = self
+            .workbook
+            .model()
+            .sheets
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let src_sheet = self.workbook.model().sheets[sheet_index].clone();
+        let target_name = make_unique_excel_sheet_name(&src_sheet.name, new_name, &existing_names);
+        let dst_index = sheet_index + 1;
+        let dst_sheet = SheetId(dst_index as u32);
+
+        let mut ops = Vec::with_capacity(src_sheet.iter_cells().count() + 16);
+        ops.push(Op::AddSheet {
+            index: dst_index,
+            name: target_name,
+        });
+        for (at, cell) in src_sheet.iter_cells() {
+            ops.push(Op::SetCell {
+                sheet: dst_sheet,
+                at,
+                cell: CellState::from(cell),
+            });
+        }
+        for (&col, &w) in &src_sheet.col_widths {
+            ops.push(Op::SetColWidth {
+                sheet: dst_sheet,
+                col,
+                width: Some(w),
+            });
+        }
+        for (&col, &hw) in &src_sheet.hidden_col_widths {
+            ops.push(Op::SetColWidth {
+                sheet: dst_sheet,
+                col,
+                width: Some(hw),
+            });
+            ops.push(Op::SetColVisibility {
+                sheet: dst_sheet,
+                col,
+                hidden: true,
+            });
+        }
+        for (&row, &h) in &src_sheet.row_heights {
+            ops.push(Op::SetRowHeight {
+                sheet: dst_sheet,
+                row,
+                height: Some(h),
+            });
+        }
+        for (&row, &hh) in &src_sheet.hidden_row_heights {
+            ops.push(Op::SetRowHeight {
+                sheet: dst_sheet,
+                row,
+                height: Some(hh),
+            });
+            ops.push(Op::SetRowVisibility {
+                sheet: dst_sheet,
+                row,
+                hidden: true,
+            });
+        }
+        for &range in &src_sheet.merges {
+            ops.push(Op::MergeCells {
+                sheet: dst_sheet,
+                range,
+            });
+        }
+        if src_sheet.freeze_pane.is_some() {
+            ops.push(Op::SetFreezePane {
+                sheet: dst_sheet,
+                pane: src_sheet.freeze_pane,
+            });
+        }
+        if let Some(af) = &src_sheet.auto_filter {
+            ops.push(Op::SetAutoFilter {
+                sheet: dst_sheet,
+                range: Some(af.range),
+            });
+        }
+        if !src_sheet.hyperlinks.is_empty() {
+            ops.push(Op::SetHyperlinks {
+                sheet: dst_sheet,
+                hyperlinks: src_sheet.hyperlinks.clone(),
+            });
+        }
+        let mut conditional_rules = Vec::new();
+        for group in &src_sheet.conditional_formats {
+            for range in group
+                .sqref
+                .split_whitespace()
+                .filter_map(|value| CellRange::parse_a1(value).ok())
+            {
+                for rule in &group.rules {
+                    conditional_rules.push((
+                        rule.priority,
+                        range,
+                        rule.rule_type.clone(),
+                        rule.operator.clone(),
+                        rule.formulas.clone(),
+                        rule.format.clone(),
+                    ));
+                }
+            }
+        }
+        conditional_rules.sort_by_key(|(priority, ..)| *priority);
+        for (_, range, kind, operator, formulas, format) in conditional_rules {
+            ops.push(Op::AddConditionalFormat {
+                sheet: dst_sheet,
+                range,
+                kind,
+                operator,
+                formulas,
+                format,
+            });
+        }
+
+        self.workbook
+            .apply_ops(ops, CalculationOptions::default())
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
+    }
+
+    fn add_xlsx_conditional_format(
+        &mut self,
+        sheet_index: usize,
+        range_a1: &str,
+        rule_type: &str,
+        operator: Option<&str>,
+        formulas: &[String],
+        format: DifferentialFormat,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean_range = strip_sheet_prefix(range_a1);
+        let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+        if sheet_index >= self.workbook.sheet_count() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Worksheet index is out of bounds",
+                ),
+            )));
+        }
+        let range = CellRange::parse_a1(clean_range).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 range for conditional formatting",
+                ),
+            ))
+        })?;
+        let norm_range = CellRange::new(
+            CellRef::new(
+                range.start.row.min(range.end.row),
+                range.start.col.min(range.end.col),
+            ),
+            CellRef::new(
+                range.start.row.max(range.end.row),
+                range.start.col.max(range.end.col),
+            ),
+        );
+        let (kind, op_opt, compiled_formulas) = compile_xlsx_conditional_rule(
+            norm_range, rule_type, operator, formulas,
+        )
+        .map_err(|msg| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(office_codes::EDIT_REFUSED, msg),
+            ))
+        })?;
+
+        self.workbook
+            .apply_ops(
+                vec![Op::AddConditionalFormat {
+                    sheet: SheetId(sheet_index as u32),
+                    range: norm_range,
+                    kind,
+                    operator: op_opt,
+                    formulas: compiled_formulas,
+                    format,
+                }],
+                CalculationOptions::default(),
+            )
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
+    }
+
+    fn clear_xlsx_conditional_formats(
+        &mut self,
+        sheet_index: usize,
+        range_a1: Option<&str>,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let anchor = match range_a1 {
+            Some(r) => format!("sheet-{}:{}", sheet_index + 1, strip_sheet_prefix(r)),
+            None => format!("sheet-{}", sheet_index + 1),
+        };
+        if sheet_index >= self.workbook.sheet_count() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Worksheet index is out of bounds",
+                ),
+            )));
+        }
+        let target_filter = match range_a1 {
+            Some(raw) if !raw.trim().is_empty() => {
+                let parsed = CellRange::parse_a1(strip_sheet_prefix(raw)).map_err(|_| {
+                    Box::new((
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Invalid A1 range for clearing conditional formats",
+                        ),
+                    ))
+                })?;
+                Some(CellRange::new(
+                    CellRef::new(
+                        parsed.start.row.min(parsed.end.row),
+                        parsed.start.col.min(parsed.end.col),
+                    ),
+                    CellRef::new(
+                        parsed.start.row.max(parsed.end.row),
+                        parsed.start.col.max(parsed.end.col),
+                    ),
+                ))
+            }
+            _ => None,
+        };
+        let sheet_id = SheetId(sheet_index as u32);
+        let rules = self
+            .workbook
+            .conditional_formats(sheet_id)
+            .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+        let mut remove_ids = Vec::new();
+        for rule in rules {
+            let matches_range = match target_filter {
+                None => true,
+                Some(target) => rule
+                    .range
+                    .split_whitespace()
+                    .filter_map(|s| CellRange::parse_a1(s).ok())
+                    .any(|r| cell_ranges_overlap(r, target)),
+            };
+            if matches_range && !remove_ids.contains(&rule.id) {
+                remove_ids.push(rule.id);
+            }
+        }
+        if remove_ids.is_empty() {
+            return Ok((0, 0));
+        }
+        let ops: Vec<Op> = remove_ids
+            .into_iter()
+            .map(|id| Op::RemoveConditionalFormat {
+                sheet: sheet_id,
+                id,
+            })
+            .collect();
+        self.workbook
+            .apply_ops(ops, CalculationOptions::default())
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
     }
 
     fn replace_xlsx_text(
@@ -2515,4 +2978,643 @@ fn pt_to_excel_col_width(width_pt: f32, styles: &betteroffice_xlsx::Stylesheet) 
     let target_px = (f64::from(clamped_pt) * 96.0 / 72.0).round().max(1.0);
     let digit = sheet_normal_digit_width_px(styles);
     (target_px / digit * 256.0).trunc() / 256.0
+}
+
+fn cell_ranges_overlap(a: CellRange, b: CellRange) -> bool {
+    let a_r1 = a.start.row.min(a.end.row);
+    let a_r2 = a.start.row.max(a.end.row);
+    let a_c1 = a.start.col.min(a.end.col);
+    let a_c2 = a.start.col.max(a.end.col);
+    let b_r1 = b.start.row.min(b.end.row);
+    let b_r2 = b.start.row.max(b.end.row);
+    let b_c1 = b.start.col.min(b.end.col);
+    let b_c2 = b.start.col.max(b.end.col);
+    a_r1 <= b_r2 && b_r1 <= a_r2 && a_c1 <= b_c2 && b_c1 <= a_c2
+}
+
+fn normalize_cf_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    let rgb = if trimmed.len() == 8 {
+        &trimmed[2..]
+    } else if trimmed.len() == 6 {
+        trimmed
+    } else {
+        return None;
+    };
+    rgb.bytes()
+        .all(|b| b.is_ascii_hexdigit())
+        .then(|| format!("#{}", rgb.to_ascii_uppercase()))
+}
+
+fn sanitize_excel_sheet_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\\' | '/' | '?' | '*' | '[' | ']' | ':') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        "Sheet".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn truncate_sheet_name_utf16(s: &str, max_units: usize) -> String {
+    let mut used = 0_usize;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let len16 = ch.len_utf16();
+        if used + len16 > max_units {
+            break;
+        }
+        used += len16;
+        out.push(ch);
+    }
+    out
+}
+
+fn make_unique_excel_sheet_name(
+    source_name: &str,
+    preferred: Option<&str>,
+    existing: &[String],
+) -> String {
+    let taken = |candidate: &str| {
+        existing.iter().any(|n| {
+            n.eq_ignore_ascii_case(candidate) || n.to_lowercase() == candidate.to_lowercase()
+        })
+    };
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = truncate_sheet_name_utf16(&sanitize_excel_sheet_stem(pref), 31);
+        if !taken(&clean) {
+            return clean;
+        }
+        for n in 2..1000 {
+            let suffix = format!(" ({n})");
+            let stem = truncate_sheet_name_utf16(&clean, 31_usize.saturating_sub(suffix.len()));
+            let cand = format!("{stem}{suffix}");
+            if !taken(&cand) {
+                return cand;
+            }
+        }
+    }
+    let base_raw = sanitize_excel_sheet_stem(source_name);
+    // Strip an existing trailing ` (N)` suffix so duplicating `Sheet1 (2)` yields `Sheet1 (3)`.
+    let base = if let Some((stem, rest)) = base_raw.rsplit_once(" (")
+        && let Some(num_s) = rest.strip_suffix(')')
+        && !stem.trim().is_empty()
+        && num_s.parse::<u32>().is_ok()
+    {
+        stem.to_owned()
+    } else {
+        base_raw
+    };
+    for n in 2..1000 {
+        let suffix = format!(" ({n})");
+        let stem = truncate_sheet_name_utf16(&base, 31_usize.saturating_sub(suffix.len()));
+        let cand = format!("{stem}{suffix}");
+        if !taken(&cand) {
+            return cand;
+        }
+    }
+    truncate_sheet_name_utf16(&format!("{base}_copy"), 31)
+}
+
+fn normalize_cell_is_operand(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Conditional format threshold value must not be empty");
+    }
+    if let Some(expr) = trimmed.strip_prefix('=') {
+        let clean = expr.trim();
+        if clean.is_empty() {
+            return Err("Conditional format formula must not be empty");
+        }
+        return Ok(clean.to_owned());
+    }
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || trimmed.parse::<f64>().is_ok()
+        || trimmed.eq_ignore_ascii_case("TRUE")
+        || trimmed.eq_ignore_ascii_case("FALSE")
+        || CellRef::parse_a1(trimmed.replace('$', "").as_str()).is_ok()
+    {
+        return Ok(trimmed.to_owned());
+    }
+    Ok(format!("\"{}\"", trimmed.replace('"', "\"\"")))
+}
+
+fn compile_xlsx_conditional_rule(
+    range: CellRange,
+    rule_type: &str,
+    operator: Option<&str>,
+    formulas: &[String],
+) -> Result<(String, Option<String>, Vec<String>), &'static str> {
+    let top_left = format_a1(range.start.row, range.start.col);
+    let abs_range = format!(
+        "${}${}:${}${}",
+        format_col_letters(range.start.col),
+        range.start.row + 1,
+        format_col_letters(range.end.col),
+        range.end.row + 1
+    );
+    match rule_type.trim() {
+        "cellIs" => {
+            let op = operator
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("cellIs conditional rule requires an operator")?;
+            let need = if matches!(op, "between" | "notBetween") {
+                2
+            } else {
+                1
+            };
+            if formulas.len() != need {
+                return Err("Wrong number of threshold values for cellIs conditional rule");
+            }
+            let mut out = Vec::with_capacity(need);
+            for f in formulas {
+                out.push(normalize_cell_is_operand(f)?);
+            }
+            Ok(("cellIs".to_owned(), Some(op.to_owned()), out))
+        }
+        "duplicateValues" => Ok((
+            "expression".to_owned(),
+            None,
+            vec![format!(
+                "AND({top_left}<>\"\",COUNTIF({abs_range},{top_left})>1)"
+            )],
+        )),
+        "uniqueValues" => Ok((
+            "expression".to_owned(),
+            None,
+            vec![format!(
+                "AND({top_left}<>\"\",COUNTIF({abs_range},{top_left})=1)"
+            )],
+        )),
+        "aboveAverage" => Ok((
+            "expression".to_owned(),
+            None,
+            vec![format!(
+                "AND(ISNUMBER({top_left}),{top_left}>AVERAGE({abs_range}))"
+            )],
+        )),
+        "belowAverage" => Ok((
+            "expression".to_owned(),
+            None,
+            vec![format!(
+                "AND(ISNUMBER({top_left}),{top_left}<AVERAGE({abs_range}))"
+            )],
+        )),
+        "containsText" | "notContainsText" => {
+            let needle_raw = formulas
+                .first()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or("containsText conditional rule requires non-empty search text")?;
+            let unquoted = needle_raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(needle_raw);
+            if unquoted.is_empty() {
+                return Err("containsText conditional rule requires non-empty search text");
+            }
+            let escaped = unquoted.replace('"', "\"\"");
+            let expr = if rule_type.trim() == "containsText" {
+                format!("ISNUMBER(SEARCH(\"{escaped}\",{top_left}))")
+            } else {
+                format!("AND({top_left}<>\"\",ISERROR(SEARCH(\"{escaped}\",{top_left})))")
+            };
+            Ok(("expression".to_owned(), None, vec![expr]))
+        }
+        "expression" => {
+            let raw = formulas
+                .first()
+                .map(|s| s.trim().trim_start_matches('=').trim())
+                .filter(|s| !s.is_empty())
+                .ok_or("expression conditional rule requires a formula")?;
+            Ok(("expression".to_owned(), None, vec![raw.to_owned()]))
+        }
+        _ => Err("Unsupported conditional formatting rule_type"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CfNormalizedKey {
+    NumberBits(u64),
+    TextLower(String),
+    Bool(bool),
+}
+
+fn cf_cell_value_key(val: &CellValue) -> Option<CfNormalizedKey> {
+    match val {
+        CellValue::Empty | CellValue::Error { .. } => None,
+        CellValue::Number { value } if value.is_finite() => {
+            let norm = if *value == 0.0 { 0.0 } else { *value };
+            Some(CfNormalizedKey::NumberBits(norm.to_bits()))
+        }
+        CellValue::Text { value } if !value.is_empty() => {
+            Some(CfNormalizedKey::TextLower(value.to_lowercase()))
+        }
+        CellValue::Bool { value } => Some(CfNormalizedKey::Bool(*value)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CfComparable {
+    Number(f64),
+    Text(String),
+    Bool(bool),
+    Empty,
+}
+
+fn cell_to_cf_comparable(sheet: &betteroffice_xlsx::Sheet, at: CellRef) -> CfComparable {
+    match sheet.cell(at).map(|c| &c.value) {
+        None | Some(CellValue::Empty) => CfComparable::Empty,
+        Some(CellValue::Number { value }) => CfComparable::Number(*value),
+        Some(CellValue::Text { value }) => CfComparable::Text(value.clone()),
+        Some(CellValue::Bool { value }) => CfComparable::Bool(*value),
+        Some(CellValue::Error { .. }) => CfComparable::Empty,
+    }
+}
+
+fn resolve_cf_operand(
+    raw: &str,
+    sheet: &betteroffice_xlsx::Sheet,
+    anchor: CellRef,
+    target: CellRef,
+) -> Option<CfComparable> {
+    let trimmed = raw.trim().trim_start_matches('=').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1].replace("\"\"", "\"");
+        return Some(CfComparable::Text(inner.clone()));
+    }
+    if let Ok(n) = trimmed.parse::<f64>()
+        && n.is_finite()
+    {
+        return Some(CfComparable::Number(n));
+    }
+    if trimmed.eq_ignore_ascii_case("TRUE") {
+        return Some(CfComparable::Bool(true));
+    }
+    if trimmed.eq_ignore_ascii_case("FALSE") {
+        return Some(CfComparable::Bool(false));
+    }
+    let shifted = translate_formula(trimmed, anchor, target).ok()?;
+    let clean_ref = shifted.trim().replace('$', "");
+    if let Ok(cref) = CellRef::parse_a1(&clean_ref) {
+        return Some(cell_to_cf_comparable(sheet, cref));
+    }
+    None
+}
+
+fn compare_cf_values(lhs: &CfComparable, rhs: &CfComparable) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    match (lhs, rhs) {
+        (CfComparable::Number(a), CfComparable::Number(b)) => a.partial_cmp(b),
+        (CfComparable::Text(a), CfComparable::Text(b)) => {
+            Some(a.to_lowercase().cmp(&b.to_lowercase()))
+        }
+        (CfComparable::Bool(a), CfComparable::Bool(b)) => Some(a.cmp(b)),
+        (CfComparable::Empty, CfComparable::Text(b)) if b.is_empty() => Some(Ordering::Equal),
+        (CfComparable::Text(a), CfComparable::Empty) if a.is_empty() => Some(Ordering::Equal),
+        (CfComparable::Empty, CfComparable::Number(b)) if *b == 0.0 => Some(Ordering::Equal),
+        _ => None,
+    }
+}
+
+fn eval_cell_is_operator(
+    op: &str,
+    cell_val: &CfComparable,
+    b0: &CfComparable,
+    b1: Option<&CfComparable>,
+) -> bool {
+    use std::cmp::Ordering;
+    if matches!(cell_val, CfComparable::Empty) && !matches!(op, "equal" | "notEqual") {
+        return false;
+    }
+    match op {
+        "greaterThan" => compare_cf_values(cell_val, b0) == Some(Ordering::Greater),
+        "greaterThanOrEqual" => matches!(
+            compare_cf_values(cell_val, b0),
+            Some(Ordering::Greater | Ordering::Equal)
+        ),
+        "lessThan" => compare_cf_values(cell_val, b0) == Some(Ordering::Less),
+        "lessThanOrEqual" => matches!(
+            compare_cf_values(cell_val, b0),
+            Some(Ordering::Less | Ordering::Equal)
+        ),
+        "equal" => compare_cf_values(cell_val, b0) == Some(Ordering::Equal),
+        "notEqual" => compare_cf_values(cell_val, b0) != Some(Ordering::Equal),
+        "between" => {
+            let Some(high_raw) = b1 else {
+                return false;
+            };
+            let (low, high) = if compare_cf_values(b0, high_raw) == Some(Ordering::Greater) {
+                (high_raw, b0)
+            } else {
+                (b0, high_raw)
+            };
+            matches!(
+                compare_cf_values(cell_val, low),
+                Some(Ordering::Greater | Ordering::Equal)
+            ) && matches!(
+                compare_cf_values(cell_val, high),
+                Some(Ordering::Less | Ordering::Equal)
+            )
+        }
+        "notBetween" => {
+            let Some(high_raw) = b1 else {
+                return false;
+            };
+            !eval_cell_is_operator("between", cell_val, b0, Some(high_raw))
+        }
+        _ => false,
+    }
+}
+
+fn extract_search_needle_from_expr(expr: &str) -> Option<(String, bool)> {
+    let upper = expr.to_ascii_uppercase();
+    let search_pos = upper.find("SEARCH(\"")?;
+    let is_negated = upper.contains("ISERROR(") && !upper.contains("NOT(ISERROR(");
+    let after_quote = &expr[search_pos + "SEARCH(\"".len()..];
+    let mut needle = String::new();
+    let mut chars = after_quote.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if chars.peek() == Some(&'"') {
+                let _ = chars.next();
+                needle.push('"');
+            } else {
+                return Some((needle, is_negated));
+            }
+        } else {
+            needle.push(ch);
+        }
+    }
+    None
+}
+
+fn eval_simple_binary_expression(
+    expr: &str,
+    sheet: &betteroffice_xlsx::Sheet,
+    anchor: CellRef,
+    target: CellRef,
+) -> Option<bool> {
+    let trimmed = expr.trim().trim_start_matches('=');
+    for (token, op_name) in [
+        (">=", "greaterThanOrEqual"),
+        ("<=", "lessThanOrEqual"),
+        ("<>", "notEqual"),
+        (">", "greaterThan"),
+        ("<", "lessThan"),
+        ("=", "equal"),
+    ] {
+        // Split outside double-quoted string literals.
+        let mut in_q = false;
+        let bytes = trimmed.as_bytes();
+        let tbytes = token.as_bytes();
+        let mut idx = 0;
+        while idx + tbytes.len() <= bytes.len() {
+            if bytes[idx] == b'"' {
+                in_q = !in_q;
+                idx += 1;
+                continue;
+            }
+            if !in_q && &bytes[idx..idx + tbytes.len()] == tbytes {
+                let lhs_s = &trimmed[..idx];
+                let rhs_s = &trimmed[idx + tbytes.len()..];
+                let lhs = resolve_cf_operand(lhs_s, sheet, anchor, target)?;
+                let rhs = resolve_cf_operand(rhs_s, sheet, anchor, target)?;
+                return Some(eval_cell_is_operator(op_name, &lhs, &rhs, None));
+            }
+            idx += 1;
+        }
+    }
+    None
+}
+
+fn evaluate_viewport_conditional_formats(
+    workbook: &Workbook,
+    sheet_id: SheetId,
+    sheet: &betteroffice_xlsx::Sheet,
+    row_bands: &[(u32, u32)],
+    col_start: u32,
+    end_col: u32,
+) -> HashMap<(u32, u32), DifferentialFormat> {
+    let mut out: HashMap<(u32, u32), DifferentialFormat> = HashMap::new();
+    let Ok(mut rules) = workbook.conditional_formats(sheet_id) else {
+        return out;
+    };
+    if rules.is_empty() {
+        return out;
+    }
+    rules.sort_by_key(|r| r.priority);
+    let (used_rows, used_cols) = compute_used_bounds(sheet);
+
+    for rule in rules {
+        let fmt = if rule.format != DifferentialFormat::default() {
+            rule.format.clone()
+        } else if let Some(dxf_id) = rule.dxf_id
+            && let Some(dxf) = workbook.model().styles.dxfs.get(dxf_id as usize)
+        {
+            dxf.clone()
+        } else {
+            continue;
+        };
+        if fmt.fill.is_none()
+            && fmt.font_color.is_none()
+            && fmt.bold.is_none()
+            && fmt.italic.is_none()
+        {
+            continue;
+        }
+
+        let sqref_ranges: Vec<CellRange> = rule
+            .range
+            .split_whitespace()
+            .filter_map(|s| CellRange::parse_a1(s).ok())
+            .map(|r| {
+                CellRange::new(
+                    CellRef::new(r.start.row.min(r.end.row), r.start.col.min(r.end.col)),
+                    CellRef::new(r.start.row.max(r.end.row), r.start.col.max(r.end.col)),
+                )
+            })
+            .collect();
+        let Some(&first_range) = sqref_ranges.first() else {
+            continue;
+        };
+        let anchor = first_range.start;
+
+        // Classify whether this rule requires whole-range frequency or average statistics.
+        let expr0 = rule.formulas.first().map(String::as_str).unwrap_or("");
+        let expr0_upper = expr0.to_ascii_uppercase();
+        let is_dup_rule = rule.rule_type == "duplicateValues"
+            || (rule.rule_type == "expression"
+                && expr0_upper.contains("COUNTIF(")
+                && expr0_upper.ends_with(">1)"));
+        let is_uniq_rule = rule.rule_type == "uniqueValues"
+            || (rule.rule_type == "expression"
+                && expr0_upper.contains("COUNTIF(")
+                && expr0_upper.ends_with("=1)"));
+        let is_above_avg = rule.rule_type == "aboveAverage"
+            || (rule.rule_type == "expression" && expr0_upper.contains(">AVERAGE("));
+        let is_below_avg = rule.rule_type == "expression" && expr0_upper.contains("<AVERAGE(");
+        let search_needle = if matches!(
+            rule.rule_type.as_str(),
+            "containsText" | "notContainsText" | "expression"
+        ) {
+            extract_search_needle_from_expr(expr0)
+        } else {
+            None
+        };
+
+        let mut freq_map: HashMap<CfNormalizedKey, usize> = HashMap::new();
+        let mut avg_val: Option<f64> = None;
+        if (is_dup_rule || is_uniq_rule || is_above_avg || is_below_avg)
+            && used_rows > 0
+            && used_cols > 0
+        {
+            let mut sum = 0.0_f64;
+            let mut num_cnt = 0_usize;
+            let mut visited = 0_usize;
+            'stat_scan: for sr in &sqref_ranges {
+                let r_end = sr.end.row.min(used_rows.saturating_sub(1));
+                let c_end = sr.end.col.min(used_cols.saturating_sub(1));
+                if sr.start.row > r_end || sr.start.col > c_end {
+                    continue;
+                }
+                for r in sr.start.row..=r_end {
+                    for c in sr.start.col..=c_end {
+                        visited += 1;
+                        if visited > 40_000 {
+                            break 'stat_scan;
+                        }
+                        if let Some(mc) = sheet.cell(CellRef::new(r, c)) {
+                            if (is_dup_rule || is_uniq_rule)
+                                && let Some(k) = cf_cell_value_key(&mc.value)
+                            {
+                                *freq_map.entry(k).or_insert(0) += 1;
+                            }
+                            if (is_above_avg || is_below_avg)
+                                && let CellValue::Number { value } = mc.value
+                                && value.is_finite()
+                            {
+                                sum += value;
+                                num_cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if num_cnt > 0 {
+                avg_val = Some(sum / num_cnt as f64);
+            }
+        }
+
+        for &(band_r1, band_r2) in row_bands {
+            for r in band_r1..=band_r2 {
+                for c in col_start..=end_col {
+                    if !sqref_ranges.iter().any(|sr| {
+                        r >= sr.start.row && r <= sr.end.row && c >= sr.start.col && c <= sr.end.col
+                    }) {
+                        continue;
+                    }
+                    let target = CellRef::new(r, c);
+                    let matched = if rule.rule_type == "cellIs" {
+                        if let Some(op_str) = rule.operator.as_deref()
+                            && let Some(f0) = rule.formulas.first()
+                            && let Some(b0) = resolve_cf_operand(f0, sheet, anchor, target)
+                        {
+                            let b1 = rule
+                                .formulas
+                                .get(1)
+                                .and_then(|f1| resolve_cf_operand(f1, sheet, anchor, target));
+                            let cur = cell_to_cf_comparable(sheet, target);
+                            eval_cell_is_operator(op_str, &cur, &b0, b1.as_ref())
+                        } else {
+                            false
+                        }
+                    } else if is_dup_rule {
+                        sheet
+                            .cell(target)
+                            .and_then(|mc| cf_cell_value_key(&mc.value))
+                            .and_then(|k| freq_map.get(&k).copied())
+                            .is_some_and(|cnt| cnt > 1)
+                    } else if is_uniq_rule {
+                        sheet
+                            .cell(target)
+                            .and_then(|mc| cf_cell_value_key(&mc.value))
+                            .and_then(|k| freq_map.get(&k).copied())
+                            .is_some_and(|cnt| cnt == 1)
+                    } else if is_above_avg {
+                        avg_val.is_some_and(|avg| {
+                            sheet.cell(target).is_some_and(
+                                |mc| matches!(mc.value, CellValue::Number { value } if value > avg),
+                            )
+                        })
+                    } else if is_below_avg {
+                        avg_val.is_some_and(|avg| {
+                            sheet.cell(target).is_some_and(
+                                |mc| matches!(mc.value, CellValue::Number { value } if value < avg),
+                            )
+                        })
+                    } else if let Some((ref needle, is_negated)) = search_needle {
+                        let shown = workbook
+                            .cell(sheet_id, target)
+                            .map(|e| e.input)
+                            .unwrap_or_default();
+                        let disp = match sheet.cell(target).map(|c| &c.value) {
+                            Some(CellValue::Text { value }) => value.as_str(),
+                            _ => shown.as_str(),
+                        };
+                        if disp.is_empty() {
+                            false
+                        } else {
+                            let has = disp.to_lowercase().contains(&needle.to_lowercase());
+                            if is_negated { !has } else { has }
+                        }
+                    } else if rule.rule_type == "containsBlanks" {
+                        sheet
+                            .cell(target)
+                            .is_none_or(|mc| matches!(mc.value, CellValue::Empty))
+                    } else if rule.rule_type == "notContainsBlanks" {
+                        sheet
+                            .cell(target)
+                            .is_some_and(|mc| !matches!(mc.value, CellValue::Empty))
+                    } else if rule.rule_type == "expression" && !expr0.is_empty() {
+                        eval_simple_binary_expression(expr0, sheet, anchor, target).unwrap_or(false)
+                    } else {
+                        false
+                    };
+
+                    if matched {
+                        let entry = out.entry((r, c)).or_default();
+                        if entry.fill.is_none() {
+                            entry.fill.clone_from(&fmt.fill);
+                        }
+                        if entry.font_color.is_none() {
+                            entry.font_color.clone_from(&fmt.font_color);
+                        }
+                        if entry.bold.is_none() {
+                            entry.bold = fmt.bold;
+                        }
+                        if entry.italic.is_none() {
+                            entry.italic = fmt.italic;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }

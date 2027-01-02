@@ -217,6 +217,7 @@ fn mount_office_workbench_tree(
     let more_open = signal(false);
     let font_popover_open = signal(false);
     let dock_popover = signal(OfficeDockPopover::None);
+    let conditional_threshold_draft = signal("0".to_owned());
     let ai_popover_open = signal(false);
     let ai_prompt_draft = signal(String::new());
     let note_popover_open = signal(false);
@@ -276,6 +277,7 @@ fn mount_office_workbench_tree(
             || sheet_renaming.get_untracked().is_some()
             || ai_popover_open.get_untracked()
             || note_popover_open.get_untracked()
+            || dock_popover.get_untracked() == OfficeDockPopover::XlsxConditionalFormatting
     };
 
     // Standard desktop keyboard shortcuts.
@@ -1352,6 +1354,7 @@ fn mount_office_workbench_tree(
                             &snap,
                             active_dock_pop,
                             dock_popover,
+                            conditional_threshold_draft,
                             theme,
                             Arc::clone(&b_islands),
                         ));

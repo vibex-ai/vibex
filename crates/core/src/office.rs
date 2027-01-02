@@ -687,6 +687,37 @@ pub enum OfficeEditOperation {
     XlsxDeleteSheet {
         sheet_index: usize,
     },
+    XlsxMoveSheet {
+        from_index: usize,
+        to_index: usize,
+    },
+    XlsxDuplicateSheet {
+        sheet_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_name: Option<String>,
+    },
+    XlsxAddConditionalFormat {
+        sheet_index: usize,
+        range_a1: String,
+        rule_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        formulas: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bold: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        italic: Option<bool>,
+    },
+    XlsxClearConditionalFormats {
+        sheet_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range_a1: Option<String>,
+    },
     XlsxMergeCells {
         sheet_index: usize,
         range_a1: String,

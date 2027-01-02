@@ -32,6 +32,8 @@ pub enum OfficeDockPopover {
     XlsxNumberFormat,
     XlsxDataOps,
     XlsxFreezePanes,
+    XlsxConditionalFormatting,
+    XlsxSheetOps,
     PptxInsertShape,
 }
 
@@ -119,7 +121,19 @@ fn render_left_sheet_capsule(
         .items_center()
         .gap(px(2.0));
 
-    for (idx, name) in sheet_names.into_iter().take(6) {
+    let max_visible_tabs = 6usize;
+    let tab_window_start = if sheet_count <= max_visible_tabs {
+        0
+    } else {
+        snap.active_sheet_index
+            .saturating_sub(max_visible_tabs / 2)
+            .min(sheet_count - max_visible_tabs)
+    };
+    for (idx, name) in sheet_names
+        .into_iter()
+        .skip(tab_window_start)
+        .take(max_visible_tabs)
+    {
         let active = idx == snap.active_sheet_index;
         if is_editing && sheet_renaming.get() == Some(idx) {
             let b_rename = Arc::clone(&bridge);
@@ -210,11 +224,70 @@ fn render_left_sheet_capsule(
     if is_editing && doc.engine == OfficeEngineFamily::Xlsx {
         let cur_sheet = snap.active_sheet_index;
         let b_add = Arc::clone(&bridge);
+        let b_dup = Arc::clone(&bridge);
+        if sheet_count > 1 {
+            let b_left = Arc::clone(&bridge);
+            let b_right = Arc::clone(&bridge);
+            tabs_well = tabs_well
+                .child(pod_icon_btn_with_tip(
+                    icons::chevron_left(),
+                    locale.tr("Move sheet left", "工作表左移", "工作表左移"),
+                    false,
+                    snap.busy || cur_sheet == 0,
+                    theme,
+                    move || {
+                        if cur_sheet > 0 {
+                            sheet_renaming.set(None);
+                            b_left.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::XlsxMoveSheet {
+                                    from_index: cur_sheet,
+                                    to_index: cur_sheet - 1,
+                                },
+                            ]));
+                        }
+                    },
+                ))
+                .child(pod_icon_btn_with_tip(
+                    icons::chevron_right(),
+                    locale.tr("Move sheet right", "工作表右移", "工作表右移"),
+                    false,
+                    snap.busy || cur_sheet + 1 >= sheet_count,
+                    theme,
+                    move || {
+                        if cur_sheet + 1 < sheet_count {
+                            sheet_renaming.set(None);
+                            b_right.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::XlsxMoveSheet {
+                                    from_index: cur_sheet,
+                                    to_index: cur_sheet + 1,
+                                },
+                            ]));
+                        }
+                    },
+                ));
+        }
         tabs_well = tabs_well
-            .child(pod_icon_btn(
-                icons::pencil(),
-                sheet_renaming.get() == Some(cur_sheet),
+            .child(pod_icon_btn_with_tip(
+                icons::copy(),
+                locale.tr("Duplicate sheet", "复制当前工作表", "複製目前工作表"),
                 false,
+                snap.busy,
+                theme,
+                move || {
+                    sheet_renaming.set(None);
+                    b_dup.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxDuplicateSheet {
+                            sheet_index: cur_sheet,
+                            new_name: None,
+                        },
+                    ]));
+                },
+            ))
+            .child(pod_icon_btn_with_tip(
+                icons::pencil(),
+                locale.tr("Rename sheet", "重命名工作表", "重新命名工作表"),
+                sheet_renaming.get() == Some(cur_sheet),
+                snap.busy,
                 theme,
                 move || {
                     if sheet_renaming.get_untracked() == Some(cur_sheet) {
@@ -225,10 +298,11 @@ fn render_left_sheet_capsule(
                     }
                 },
             ))
-            .child(pod_icon_btn(
+            .child(pod_icon_btn_with_tip(
                 icons::plus(),
+                locale.tr("Add sheet", "新建工作表", "新增工作表"),
                 false,
-                false,
+                snap.busy,
                 theme,
                 move || {
                     sheet_renaming.set(None);
@@ -239,10 +313,11 @@ fn render_left_sheet_capsule(
             ));
         if sheet_count > 1 {
             let b_del = Arc::clone(&bridge);
-            tabs_well = tabs_well.child(pod_icon_btn(
+            tabs_well = tabs_well.child(pod_icon_btn_with_tip(
                 icons::trash(),
+                locale.tr("Delete sheet", "删除当前工作表", "刪除目前工作表"),
                 false,
-                false,
+                snap.busy,
                 theme,
                 move || {
                     sheet_renaming.set(None);
@@ -1179,6 +1254,21 @@ fn render_edit_mode_pod(
                     },
                 ))
                 .child(pod_text_btn(
+                    locale.tr("Conditional ▾", "条件格式 ▾", "條件格式 ▾"),
+                    Some(icons::palette()),
+                    dock_popover.get() == OfficeDockPopover::XlsxConditionalFormatting,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::XlsxConditionalFormatting,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
+                    },
+                ))
+                .child(pod_text_btn(
                     locale.tr("Border", "边框", "框線"),
                     None,
                     cur_border,
@@ -1416,6 +1506,21 @@ fn render_edit_mode_pod(
                     },
                 ))
                 .child(pod_text_btn(
+                    locale.tr("Sheet ▾", "工作表 ▾", "工作表 ▾"),
+                    Some(icons::copy()),
+                    dock_popover.get() == OfficeDockPopover::XlsxSheetOps,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::XlsxSheetOps,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
+                    },
+                ))
+                .child(pod_text_btn(
                     freeze_label,
                     None,
                     freeze_active,
@@ -1535,6 +1640,7 @@ pub fn render_dock_popover_overlay(
     snap: &OfficeUiSnapshot,
     kind: OfficeDockPopover,
     dock_popover: Signal<OfficeDockPopover>,
+    conditional_threshold_draft: Signal<String>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -1901,6 +2007,306 @@ pub fn render_dock_popover_overlay(
                     },
                 ))
                 .into_element()
+        }
+        OfficeDockPopover::XlsxConditionalFormatting => {
+            let range = range_a1.clone();
+            let sheet_index = sheet_idx;
+            let threshold = conditional_threshold_draft;
+            let submit_bridge = Arc::clone(&bridge);
+            let submit_range = range.clone();
+            let mut card = popover_card_shell(252.0, theme)
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(6.0))
+                        .pt(px(2.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(locale.tr(
+                                "Apply to selection",
+                                "应用到所选区域",
+                                "套用至選取範圍",
+                            ))
+                            .text_size(px(11.0))
+                            .text_color(base.fg_secondary),
+                        )
+                        .child(
+                            text(range.clone())
+                                .text_size(px(11.0))
+                                .font_family(SharedString::from("monospace"))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(base.fg),
+                        ),
+                )
+                .child(
+                    view().w_full().px(px(6.0)).pb(px(4.0)).child(
+                        view()
+                            .w_full()
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(base.field_bg(false))
+                            .border_1()
+                            .border_color(base.input_border)
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                input()
+                                    .value(move || conditional_threshold_draft.get())
+                                    .placeholder(locale.tr(
+                                        "Threshold, text, or =formula",
+                                        "输入阈值、关键词或 =公式",
+                                        "輸入門檻值、關鍵字或 =公式",
+                                    ))
+                                    .placeholder_color(base.fg_muted)
+                                    .caret_color(base.primary)
+                                    .text_size(px(11.5))
+                                    .text_color(base.fg)
+                                    .w_full()
+                                    .on_change(move |value: &str| {
+                                        conditional_threshold_draft.set(value.to_owned());
+                                    })
+                                    .on_key_press(move |key: &str| {
+                                        if key == "Escape" {
+                                            dock_popover.set(OfficeDockPopover::None);
+                                        }
+                                    })
+                                    .on_submit(move |value: &str| {
+                                        let trimmed = value.trim().to_owned();
+                                        if trimmed.is_empty() {
+                                            return;
+                                        }
+                                        dock_popover.set(OfficeDockPopover::None);
+                                        submit_bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                                            OfficeEditOperation::XlsxAddConditionalFormat {
+                                                sheet_index,
+                                                range_a1: submit_range.clone(),
+                                                rule_type: "cellIs".to_owned(),
+                                                operator: Some("greaterThan".to_owned()),
+                                                formulas: vec![trimmed],
+                                                fill_color: Some("#FFF2CC".to_owned()),
+                                                text_color: Some("#7F6000".to_owned()),
+                                                bold: Some(true),
+                                                italic: None,
+                                            },
+                                        ]));
+                                    }),
+                            ),
+                    ),
+                );
+
+            for (operator, label) in [
+                (
+                    "greaterThan",
+                    locale.tr("Greater than", "大于阈值", "大於門檻"),
+                ),
+                (
+                    "greaterThanOrEqual",
+                    locale.tr("At least", "大于或等于阈值", "大於或等於門檻"),
+                ),
+                ("lessThan", locale.tr("Less than", "小于阈值", "小於門檻")),
+                (
+                    "lessThanOrEqual",
+                    locale.tr("At most", "小于或等于阈值", "小於或等於門檻"),
+                ),
+            ] {
+                let bridge = Arc::clone(&bridge);
+                let range = range.clone();
+                let operator = operator.to_owned();
+                card = card.child(popover_item_btn(label, theme, move || {
+                    let val = threshold.get_untracked().trim().to_owned();
+                    if val.is_empty() {
+                        return;
+                    }
+                    dock_popover.set(OfficeDockPopover::None);
+                    bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxAddConditionalFormat {
+                            sheet_index,
+                            range_a1: range.clone(),
+                            rule_type: "cellIs".to_owned(),
+                            operator: Some(operator.clone()),
+                            formulas: vec![val],
+                            fill_color: Some("#FFF2CC".to_owned()),
+                            text_color: Some("#7F6000".to_owned()),
+                            bold: Some(true),
+                            italic: None,
+                        },
+                    ]));
+                }));
+            }
+
+            let contains_bridge = Arc::clone(&bridge);
+            let contains_range = range.clone();
+            card = card.child(popover_item_btn(
+                locale.tr("Contains text", "包含关键词", "包含關鍵字"),
+                theme,
+                move || {
+                    let val = threshold.get_untracked().trim().to_owned();
+                    if val.is_empty() {
+                        return;
+                    }
+                    dock_popover.set(OfficeDockPopover::None);
+                    contains_bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxAddConditionalFormat {
+                            sheet_index,
+                            range_a1: contains_range.clone(),
+                            rule_type: "containsText".to_owned(),
+                            operator: None,
+                            formulas: vec![val],
+                            fill_color: Some("#DDEBF7".to_owned()),
+                            text_color: Some("#1F4E79".to_owned()),
+                            bold: Some(true),
+                            italic: None,
+                        },
+                    ]));
+                },
+            ));
+
+            let duplicate_bridge = Arc::clone(&bridge);
+            let duplicate_range = range_a1.clone();
+            card = card.child(popover_item_btn(
+                locale.tr("Highlight duplicate values", "标出重复值", "標示重複值"),
+                theme,
+                move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    duplicate_bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxAddConditionalFormat {
+                            sheet_index,
+                            range_a1: duplicate_range.clone(),
+                            rule_type: "duplicateValues".to_owned(),
+                            operator: None,
+                            formulas: Vec::new(),
+                            fill_color: Some("#FCE4D6".to_owned()),
+                            text_color: Some("#9C0006".to_owned()),
+                            bold: Some(true),
+                            italic: None,
+                        },
+                    ]));
+                },
+            ));
+
+            let avg_bridge = Arc::clone(&bridge);
+            let avg_range = range_a1.clone();
+            card = card.child(popover_item_btn(
+                locale.tr("Above average", "高于平均值", "高於平均值"),
+                theme,
+                move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    avg_bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxAddConditionalFormat {
+                            sheet_index,
+                            range_a1: avg_range.clone(),
+                            rule_type: "aboveAverage".to_owned(),
+                            operator: None,
+                            formulas: Vec::new(),
+                            fill_color: Some("#C6EFCE".to_owned()),
+                            text_color: Some("#006100".to_owned()),
+                            bold: Some(true),
+                            italic: None,
+                        },
+                    ]));
+                },
+            ));
+
+            let clear_sel_bridge = Arc::clone(&bridge);
+            let clear_sel_range = range_a1;
+            card = card.child(popover_item_btn(
+                locale.tr(
+                    "Clear rules in selection",
+                    "清除选区条件格式",
+                    "清除選區條件格式",
+                ),
+                theme,
+                move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    clear_sel_bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxClearConditionalFormats {
+                            sheet_index,
+                            range_a1: Some(clear_sel_range.clone()),
+                        },
+                    ]));
+                },
+            ));
+
+            let clear_bridge = bridge;
+            card = card.child(popover_item_btn(
+                locale.tr(
+                    "Clear rules on sheet",
+                    "清除本表条件格式",
+                    "清除本表條件格式",
+                ),
+                theme,
+                move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    clear_bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxClearConditionalFormats {
+                            sheet_index,
+                            range_a1: None,
+                        },
+                    ]));
+                },
+            ));
+            card.into_element()
+        }
+        OfficeDockPopover::XlsxSheetOps => {
+            let sheet_count = snap
+                .document
+                .as_ref()
+                .and_then(|document| match &document.summary {
+                    OfficeFormatSummary::Xlsx(summary) => Some(summary.sheets.len()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let mut card = popover_card_shell(224.0, theme);
+            if sheet_idx > 0 {
+                let bridge = Arc::clone(&bridge);
+                card = card.child(popover_item_btn(
+                    locale.tr("Move sheet left", "工作表左移", "工作表左移"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxMoveSheet {
+                                from_index: sheet_idx,
+                                to_index: sheet_idx - 1,
+                            },
+                        ]));
+                    },
+                ));
+            }
+            if sheet_idx + 1 < sheet_count {
+                let bridge = Arc::clone(&bridge);
+                card = card.child(popover_item_btn(
+                    locale.tr("Move sheet right", "工作表右移", "工作表右移"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxMoveSheet {
+                                from_index: sheet_idx,
+                                to_index: sheet_idx + 1,
+                            },
+                        ]));
+                    },
+                ));
+            }
+            let duplicate_bridge = bridge;
+            card = card.child(popover_item_btn(
+                locale.tr("Duplicate sheet", "复制工作表", "複製工作表"),
+                theme,
+                move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    duplicate_bridge.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxDuplicateSheet {
+                            sheet_index: sheet_idx,
+                            new_name: None,
+                        },
+                    ]));
+                },
+            ));
+            card.into_element()
         }
         OfficeDockPopover::XlsxFreezePanes => {
             let cur_frozen_rows = snap

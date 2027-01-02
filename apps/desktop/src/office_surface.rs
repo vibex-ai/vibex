@@ -2437,6 +2437,17 @@ impl OfficeSurface {
         let adding_sheet = operations
             .iter()
             .any(|op| matches!(op, OfficeEditOperation::XlsxAddSheet { .. }));
+        let duplicated_from_sheet = operations.iter().find_map(|op| match op {
+            OfficeEditOperation::XlsxDuplicateSheet { sheet_index, .. } => Some(*sheet_index),
+            _ => None,
+        });
+        let moved_sheet = operations.iter().find_map(|op| match op {
+            OfficeEditOperation::XlsxMoveSheet {
+                from_index,
+                to_index,
+            } => Some((*from_index, *to_index)),
+            _ => None,
+        });
         let renaming_sheet = operations
             .iter()
             .any(|op| matches!(op, OfficeEditOperation::XlsxRenameSheet { .. }));
@@ -2655,13 +2666,32 @@ impl OfficeSurface {
                 }
                 OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => {
                     if let OfficeFormatSummary::Xlsx(x) = &next_doc.summary {
-                        if adding_sheet && !x.sheets.is_empty() {
+                        if let Some(src_idx) = duplicated_from_sheet
+                            && !x.sheets.is_empty()
+                        {
+                            next_sheet_index = (src_idx + 1).min(x.sheets.len() - 1);
+                        } else if let Some((from_idx, to_idx)) = moved_sheet
+                            && !x.sheets.is_empty()
+                        {
+                            if cur_sheet_idx == from_idx {
+                                next_sheet_index = to_idx.min(x.sheets.len() - 1);
+                            } else if from_idx < cur_sheet_idx && to_idx >= cur_sheet_idx {
+                                next_sheet_index = cur_sheet_idx.saturating_sub(1);
+                            } else if from_idx > cur_sheet_idx && to_idx <= cur_sheet_idx {
+                                next_sheet_index = (cur_sheet_idx + 1).min(x.sheets.len() - 1);
+                            }
+                        } else if adding_sheet && !x.sheets.is_empty() {
                             next_sheet_index = x.sheets.len() - 1;
                         } else if deleting_sheet && !x.sheets.is_empty() {
                             next_sheet_index = cur_sheet_idx.min(x.sheets.len() - 1);
                         }
                     }
-                    if adding_sheet || deleting_sheet || renaming_sheet {
+                    if adding_sheet
+                        || deleting_sheet
+                        || renaming_sheet
+                        || duplicated_from_sheet.is_some()
+                        || moved_sheet.is_some()
+                    {
                         next_outline = driver
                             .read_outline(ReadOfficeOutlineRequest {
                                 session_id: session_id.clone(),
