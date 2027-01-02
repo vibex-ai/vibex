@@ -205,6 +205,8 @@ pub struct OfficeXlsxSheetSummary {
     pub frozen_rows: u32,
     pub frozen_cols: u32,
     pub chart_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_color: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +424,12 @@ pub struct OfficeViewportCell {
     pub vertical_align: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hyperlink: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_options: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -614,6 +622,17 @@ impl fmt::Debug for OfficeMetafilePayload {
             .field("omitted_records", &self.omitted_records)
             .finish()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficeXlsxSortKey {
+    pub col_offset: u32,
+    pub ascending: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -836,6 +855,52 @@ pub enum OfficeEditOperation {
         sheet_index: usize,
         range_a1: String,
         ascending: bool,
+    },
+    XlsxSortRangeMulti {
+        sheet_index: usize,
+        range_a1: String,
+        #[serde(default)]
+        has_header: bool,
+        keys: Vec<OfficeXlsxSortKey>,
+    },
+    XlsxSplitTextToColumns {
+        sheet_index: usize,
+        range_a1: String,
+        delimiter: String,
+        #[serde(default)]
+        merge_consecutive: bool,
+        #[serde(default = "default_true")]
+        trim_whitespace: bool,
+    },
+    XlsxSetCellComment {
+        sheet_index: usize,
+        cell_a1: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+    },
+    XlsxSetDataValidation {
+        sheet_index: usize,
+        range_a1: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<Vec<String>>,
+        #[serde(default = "default_true")]
+        allow_blank: bool,
+    },
+    XlsxSetSheetTabColor {
+        sheet_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    XlsxInsertChart {
+        sheet_index: usize,
+        data_range_a1: String,
+        chart_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_cell_a1: Option<String>,
     },
     XlsxInsertRows {
         sheet_index: usize,
@@ -1595,6 +1660,7 @@ mod tests {
                     frozen_rows: 1,
                     frozen_cols: 0,
                     chart_count: 1,
+                    tab_color: None,
                 }],
                 defined_name_count: 2,
                 unevaluated_formula_count: 0,

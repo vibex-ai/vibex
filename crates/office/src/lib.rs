@@ -19,6 +19,7 @@ pub mod variants;
 pub mod verify;
 pub mod worker;
 pub mod xlsx;
+pub mod xlsx_ooxml;
 
 pub use blank::{generate_blank_ooxml, instantiate_from_template};
 pub use diff::diff_office_revisions;

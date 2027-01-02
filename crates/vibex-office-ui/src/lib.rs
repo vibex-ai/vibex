@@ -71,8 +71,9 @@ use crate::{
     },
     review_drawer::render_review_drawer,
     status_bar::{
-        XlsxFilterCheckedDraft, XlsxFilterPopoverState, XlsxHyperlinkPopoverState,
-        active_xlsx_range_a1, render_bottom_floating_dock, render_dock_popover_overlay,
+        XlsxDataToolPopoverState, XlsxFilterCheckedDraft, XlsxFilterPopoverState,
+        XlsxHyperlinkPopoverState, active_xlsx_range_a1, render_bottom_floating_dock,
+        render_dock_popover_overlay,
     },
     toolbar::render_toolbar,
     xlsx_grid::{PendingXlsxCut, render_persistent_xlsx_stage},
@@ -230,6 +231,19 @@ fn mount_office_workbench_tree(
         url_draft: signal(String::new()),
         label_draft: signal(String::new()),
     };
+    let data_tool_state = XlsxDataToolPopoverState {
+        comment_draft: signal(String::new()),
+        validation_options_draft: signal(String::new()),
+        split_delimiter_draft: signal(",".to_owned()),
+        split_merge_consecutive: signal(false),
+        sort_has_header: signal(true),
+        sort_col_1: signal(0_u32),
+        sort_asc_1: signal(true),
+        sort_col_2: signal(None::<u32>),
+        sort_asc_2: signal(true),
+        chart_kind: signal(SharedString::from("column")),
+        chart_title_draft: signal(String::new()),
+    };
     let format_painter_source = signal(None::<(usize, String)>);
     let present_elapsed_secs = signal(0_u64);
     let present_notes_open = signal(false);
@@ -312,6 +326,10 @@ fn mount_office_workbench_tree(
                 OfficeDockPopover::XlsxConditionalFormatting
                     | OfficeDockPopover::XlsxColumnFilter
                     | OfficeDockPopover::XlsxHyperlink
+                    | OfficeDockPopover::XlsxSplitColumns
+                    | OfficeDockPopover::XlsxComment
+                    | OfficeDockPopover::XlsxDataValidation
+                    | OfficeDockPopover::XlsxInsertChart
             )
     };
 
@@ -1418,6 +1436,8 @@ fn mount_office_workbench_tree(
                         formula_draft,
                         pending_xlsx_cut,
                         format_painter_source,
+                        dock_popover,
+                        data_tool_state.comment_draft,
                         notes_editing,
                         notes_draft,
                         present_elapsed_secs,
@@ -1487,6 +1507,7 @@ fn mount_office_workbench_tree(
                             conditional_threshold_draft,
                             filter_popover_state,
                             hyperlink_popover_state,
+                            data_tool_state,
                             theme,
                             Arc::clone(&b_islands),
                         ));
@@ -1598,6 +1619,8 @@ fn render_persistent_stage_by_key(
     formula_draft: Signal<String>,
     pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
     format_painter_source: Signal<Option<(usize, String)>>,
+    dock_popover: Signal<OfficeDockPopover>,
+    comment_draft: Signal<String>,
     notes_editing: Signal<bool>,
     notes_draft: Signal<String>,
     present_elapsed_secs: Signal<u64>,
@@ -1631,6 +1654,8 @@ fn render_persistent_stage_by_key(
             formula_draft,
             pending_xlsx_cut,
             format_painter_source,
+            dock_popover,
+            comment_draft,
             ai_popover_open,
             note_popover_open,
             bridge,
@@ -1980,6 +2005,9 @@ mod tests {
                     font_size_pt: None,
                     vertical_align: None,
                     hyperlink: None,
+                    comment: None,
+                    comment_author: None,
+                    validation_options: None,
                 },
                 OfficeViewportCell {
                     row: 2,
@@ -2002,6 +2030,9 @@ mod tests {
                     font_size_pt: None,
                     vertical_align: None,
                     hyperlink: None,
+                    comment: None,
+                    comment_author: None,
+                    validation_options: None,
                 },
                 OfficeViewportCell {
                     row: 3,
@@ -2024,6 +2055,9 @@ mod tests {
                     font_size_pt: None,
                     vertical_align: None,
                     hyperlink: None,
+                    comment: None,
+                    comment_author: None,
+                    validation_options: None,
                 },
             ],
             selection_stats: None,
@@ -2307,6 +2341,9 @@ mod tests {
                     font_size_pt: None,
                     vertical_align: None,
                     hyperlink: None,
+                    comment: None,
+                    comment_author: None,
+                    validation_options: None,
                 },
                 vibex_core::OfficeViewportCell {
                     row: 0,
@@ -2329,6 +2366,9 @@ mod tests {
                     font_size_pt: None,
                     vertical_align: None,
                     hyperlink: None,
+                    comment: None,
+                    comment_author: None,
+                    validation_options: None,
                 },
                 vibex_core::OfficeViewportCell {
                     row: 1,
@@ -2351,6 +2391,9 @@ mod tests {
                     font_size_pt: None,
                     vertical_align: None,
                     hyperlink: None,
+                    comment: None,
+                    comment_author: None,
+                    validation_options: None,
                 },
                 vibex_core::OfficeViewportCell {
                     row: 1,
@@ -2373,6 +2416,9 @@ mod tests {
                     font_size_pt: None,
                     vertical_align: None,
                     hyperlink: None,
+                    comment: None,
+                    comment_author: None,
+                    validation_options: None,
                 },
             ],
         };

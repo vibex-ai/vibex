@@ -159,6 +159,9 @@ impl OdsReadOnlyWorkbook {
                     font_size_pt: None,
                     vertical_align: None,
                     hyperlink: None,
+                    comment: None,
+                    comment_author: None,
+                    validation_options: None,
                 });
             }
         }

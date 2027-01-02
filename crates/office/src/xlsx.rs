@@ -14,22 +14,32 @@ use vibex_core::{
     OfficeEditRefusal, OfficeEditRequest, OfficeFontSubstitution, OfficeOutlineNode,
     OfficeOutlineNodeKind, OfficeOutlinePage, OfficeRenderTarget, OfficeRenderedImage,
     OfficeSearchHit, OfficeSearchPage, OfficeSelectionStats, OfficeSheetChartMeta,
-    OfficeSheetViewport, OfficeViewportCell, OfficeXlsxSheetSummary, OfficeXlsxSummary, VibexError,
-    VibexResult, office_codes,
+    OfficeSheetViewport, OfficeViewportCell, OfficeXlsxSheetSummary, OfficeXlsxSortKey,
+    OfficeXlsxSummary, VibexError, VibexResult, office_codes,
 };
 
 use crate::error::map_xlsx_error;
 use crate::fonts::map_font_substitutions;
 use crate::limits::validate_render_scale;
 use crate::ods_fallback::format_a1;
+use crate::xlsx_ooxml::{
+    ChartDataSnapshot, ChartSeriesData, DataValidationSource, SheetOoxmlAnnotations,
+    insert_sheet_chart, parse_workbook_annotations, patch_sheet_cell_comment,
+    patch_sheet_data_validation, patch_sheet_tab_color,
+};
 
 const MAX_XLSX_DUPLICATE_OPERATIONS: usize = 100_000;
+const MAX_XLSX_PACKAGE_UNDO_DEPTH: usize = 24;
 
 pub struct XlsxEngineSession {
     workbook: Workbook,
+    open_options: OpenOptions,
     dirty: bool,
     last_substitutions: Vec<OfficeFontSubstitution>,
     active_column_filters: HashMap<(usize, u32), HashSet<String>>,
+    annotations: HashMap<usize, SheetOoxmlAnnotations>,
+    package_undo_stack: Vec<Vec<u8>>,
+    package_redo_stack: Vec<Vec<u8>>,
 }
 
 impl XlsxEngineSession {
@@ -37,11 +47,16 @@ impl XlsxEngineSession {
         let mut workbook =
             Workbook::open_with_options(bytes, options).map_err(|e| map_xlsx_error(&e))?;
         let _ = workbook.recalculate_all(CalculationOptions::default());
+        let annotations = parse_workbook_annotations(bytes);
         Ok(Self {
             workbook,
+            open_options: options.clone(),
             dirty: false,
             last_substitutions: Vec::new(),
             active_column_filters: HashMap::new(),
+            annotations,
+            package_undo_stack: Vec::new(),
+            package_redo_stack: Vec::new(),
         })
     }
 
@@ -58,11 +73,11 @@ impl XlsxEngineSession {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.workbook.can_undo()
+        self.workbook.can_undo() || !self.package_undo_stack.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        self.workbook.can_redo()
+        self.workbook.can_redo() || !self.package_redo_stack.is_empty()
     }
 
     pub const fn can_export_pdf(&self) -> bool {
@@ -105,6 +120,7 @@ impl XlsxEngineSession {
                 frozen_rows: info.frozen_rows,
                 frozen_cols: info.frozen_cols,
                 chart_count,
+                tab_color: self.annotations.get(&idx).and_then(|a| a.tab_color.clone()),
             });
         }
 
@@ -353,11 +369,16 @@ impl XlsxEngineSession {
                             .and_then(|mut read| read.ranges.pop().map(|r| r.cells))
                     });
 
+                let sheet_ann = self.annotations.get(&sheet_index);
                 for r in band_r1..=band_r2 {
                     for c in col_start..=end_col {
                         let cell_ref = CellRef::new(r, c);
                         let model_cell = sheet.cell(cell_ref);
                         let shown = self.workbook.cell(sheet_id, cell_ref).ok();
+                        let comment_entry = sheet_ann.and_then(|a| a.comments.get(&(r, c)));
+                        let validation_options = sheet_ann.and_then(|a| {
+                            resolve_cell_validation_options(&self.workbook, sheet_id, a, r, c)
+                        });
                         let formatted_text = formatted_grid
                             .as_ref()
                             .and_then(|rows| rows.get((r - band_r1) as usize))
@@ -367,7 +388,10 @@ impl XlsxEngineSession {
 
                         let (value_kind, display_value) = match model_cell.map(|mc| &mc.value) {
                             None | Some(CellValue::Empty) => {
-                                if shown.as_ref().is_none_or(|s| s.input.is_empty()) {
+                                if shown.as_ref().is_none_or(|s| s.input.is_empty())
+                                    && comment_entry.is_none()
+                                    && validation_options.is_none()
+                                {
                                     continue;
                                 }
                                 (OfficeCellValueKind::Empty, String::new())
@@ -503,6 +527,9 @@ impl XlsxEngineSession {
                             font_size_pt,
                             vertical_align,
                             hyperlink,
+                            comment: comment_entry.map(|(_, body)| body.clone()),
+                            comment_author: comment_entry.and_then(|(auth, _)| auth.clone()),
+                            validation_options,
                         });
                     }
                 }
@@ -622,6 +649,31 @@ impl XlsxEngineSession {
         }
 
         let checkpoint = self.workbook.state().map_err(|e| map_xlsx_error(&e))?;
+        let has_pkg_patch = request.operations.iter().any(|op| {
+            matches!(
+                op,
+                OfficeEditOperation::XlsxSetCellComment { .. }
+                    | OfficeEditOperation::XlsxSetDataValidation { .. }
+                    | OfficeEditOperation::XlsxSetSheetTabColor { .. }
+                    | OfficeEditOperation::XlsxInsertChart { .. }
+            )
+        });
+        let sheet_topology_op = request.operations.iter().any(|op| {
+            matches!(
+                op,
+                OfficeEditOperation::XlsxAddSheet { .. }
+                    | OfficeEditOperation::XlsxDeleteSheet { .. }
+                    | OfficeEditOperation::XlsxMoveSheet { .. }
+                    | OfficeEditOperation::XlsxDuplicateSheet { .. }
+            )
+        });
+        let pre_batch_pkg_bytes = if has_pkg_patch {
+            self.workbook.save().ok()
+        } else {
+            None
+        };
+        let pre_batch_undo_len = self.package_undo_stack.len();
+        let mut did_pkg_patch = false;
         let mut total_recalc = 0usize;
         let mut total_cycles = 0usize;
 
@@ -1370,6 +1422,94 @@ impl XlsxEngineSession {
                     let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     self.sort_xlsx_range(*sheet_index, clean_range, *ascending, anchor)
                 }
+                OfficeEditOperation::XlsxSortRangeMulti {
+                    sheet_index,
+                    range_a1,
+                    has_header,
+                    keys,
+                } => {
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+                    self.sort_xlsx_range_multi(*sheet_index, clean_range, *has_header, keys, anchor)
+                }
+                OfficeEditOperation::XlsxSplitTextToColumns {
+                    sheet_index,
+                    range_a1,
+                    delimiter,
+                    merge_consecutive,
+                    trim_whitespace,
+                } => self.split_xlsx_text_to_columns(
+                    *sheet_index,
+                    range_a1,
+                    delimiter,
+                    *merge_consecutive,
+                    *trim_whitespace,
+                ),
+                OfficeEditOperation::XlsxSetCellComment {
+                    sheet_index,
+                    cell_a1,
+                    text,
+                    author,
+                } => {
+                    did_pkg_patch = true;
+                    let clean_cell = strip_sheet_prefix(cell_a1)
+                        .split(':')
+                        .next()
+                        .unwrap_or("A1")
+                        .to_owned();
+                    let anchor = format!("sheet-{}:{clean_cell}", sheet_index + 1);
+                    self.apply_ooxml_package_patch(anchor, |bytes| {
+                        patch_sheet_cell_comment(
+                            bytes,
+                            *sheet_index,
+                            &clean_cell,
+                            text.as_deref(),
+                            author.as_deref(),
+                        )
+                    })
+                }
+                OfficeEditOperation::XlsxSetDataValidation {
+                    sheet_index,
+                    range_a1,
+                    options,
+                    allow_blank,
+                } => {
+                    did_pkg_patch = true;
+                    let clean_range = strip_sheet_prefix(range_a1).to_owned();
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+                    self.apply_ooxml_package_patch(anchor, |bytes| {
+                        patch_sheet_data_validation(
+                            bytes,
+                            *sheet_index,
+                            &clean_range,
+                            options.as_deref(),
+                            *allow_blank,
+                        )
+                    })
+                }
+                OfficeEditOperation::XlsxSetSheetTabColor { sheet_index, color } => {
+                    did_pkg_patch = true;
+                    let anchor = format!("sheet-{}", sheet_index + 1);
+                    self.apply_ooxml_package_patch(anchor, |bytes| {
+                        patch_sheet_tab_color(bytes, *sheet_index, color.as_deref())
+                    })
+                }
+                OfficeEditOperation::XlsxInsertChart {
+                    sheet_index,
+                    data_range_a1,
+                    chart_kind,
+                    title,
+                    anchor_cell_a1,
+                } => {
+                    did_pkg_patch = true;
+                    self.insert_xlsx_chart(
+                        *sheet_index,
+                        data_range_a1,
+                        chart_kind,
+                        title.as_deref(),
+                        anchor_cell_a1.as_deref(),
+                    )
+                }
                 OfficeEditOperation::ReplaceDocumentText {
                     query,
                     replacement,
@@ -1392,7 +1532,19 @@ impl XlsxEngineSession {
                 }
                 Err(boxed) => {
                     let (anchor, err) = *boxed;
-                    let _ = self.workbook.replace_state(&checkpoint);
+                    if did_pkg_patch {
+                        self.package_undo_stack.truncate(pre_batch_undo_len);
+                        if let Some(ref orig_bytes) = pre_batch_pkg_bytes
+                            && let Ok(mut restored) =
+                                Workbook::open_with_options(orig_bytes, &self.open_options)
+                        {
+                            let _ = restored.recalculate_all(CalculationOptions::default());
+                            self.annotations = parse_workbook_annotations(orig_bytes);
+                            self.workbook = restored;
+                        }
+                    } else {
+                        let _ = self.workbook.replace_state(&checkpoint);
+                    }
                     return Ok(OfficeEditOutcome {
                         applied: false,
                         doc_version: self.doc_version(),
@@ -1410,6 +1562,13 @@ impl XlsxEngineSession {
             }
         }
 
+        if sheet_topology_op
+            && !did_pkg_patch
+            && let Ok(saved_now) = self.workbook.save()
+        {
+            self.annotations = parse_workbook_annotations(&saved_now);
+        }
+        self.package_redo_stack.clear();
         self.dirty = true;
         let unevaluated_cells = self.workbook.last_calculation().unevaluated_cells.len();
 
@@ -2593,18 +2752,552 @@ impl XlsxEngineSession {
         )
     }
 
-    pub fn step_history(&mut self, redo: bool) -> VibexResult<bool> {
-        let res = if redo {
-            self.workbook.redo(CalculationOptions::default())
+    fn sort_xlsx_range_multi(
+        &mut self,
+        sheet_index: usize,
+        range_a1: &str,
+        has_header: bool,
+        keys: &[OfficeXlsxSortKey],
+        anchor: String,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        if keys.is_empty() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::EDIT_REFUSED,
+                    "Multi-key sort requires at least one sort key",
+                ),
+            )));
+        }
+        let sheet_id_str = self.resolve_sheet_batch_id(sheet_index, &anchor)?;
+        let sheet_id = SheetId(sheet_index as u32);
+        let parsed = CellRange::parse_a1(range_a1).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 range for multi-key sort",
+                ),
+            ))
+        })?;
+        let (r_start_raw, c_start, r_end, c_end) = {
+            let sheet = self
+                .workbook
+                .sheet(sheet_id)
+                .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+            let (used_r, used_c) = compute_used_bounds(sheet);
+            let sr1 = parsed.start.row.min(parsed.end.row);
+            let sr2 = parsed.start.row.max(parsed.end.row);
+            let sc1 = parsed.start.col.min(parsed.end.col);
+            let sc2 = parsed.start.col.max(parsed.end.col);
+            if sr1 == sr2 && sc1 == sc2 && used_r > 1 && used_c > 0 {
+                (0, 0, used_r.saturating_sub(1), used_c.saturating_sub(1))
+            } else {
+                (sr1, sc1, sr2, sc2)
+            }
+        };
+        let r_start = if has_header {
+            r_start_raw.saturating_add(1)
         } else {
-            self.workbook.undo(CalculationOptions::default())
+            r_start_raw
+        };
+        if r_end <= r_start {
+            return Ok((0, 0));
         }
-        .map_err(|e| map_xlsx_error(&e))?;
-        if res.applied {
-            self.dirty = self.workbook.can_undo();
+        let width = c_end - c_start + 1;
+        let total_cells = ((r_end - r_start + 1) as usize).saturating_mul(width as usize);
+        if total_cells > 10_000 {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                    "Sort range exceeds the 10,000-cell interactive budget",
+                ),
+            )));
+        }
+
+        let effective_keys: Vec<(usize, bool)> = keys
+            .iter()
+            .take(4)
+            .filter_map(|k| {
+                ((k.col_offset) < width).then_some((k.col_offset as usize, k.ascending))
+            })
+            .collect();
+        if effective_keys.is_empty() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Sort key column offset is outside the selected range",
+                ),
+            )));
+        }
+
+        #[derive(Clone)]
+        enum SortAtom {
+            Number(f64),
+            Text(String),
+            Empty,
+        }
+
+        let sheet = self
+            .workbook
+            .sheet(sheet_id)
+            .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+        let mut rows_data: Vec<(Vec<SortAtom>, Vec<String>)> =
+            Vec::with_capacity((r_end - r_start + 1) as usize);
+
+        for r in r_start..=r_end {
+            let mut row_inputs = Vec::with_capacity(width as usize);
+            let mut atoms = Vec::with_capacity(width as usize);
+            for c in c_start..=c_end {
+                let cref = CellRef::new(r, c);
+                let raw = self
+                    .workbook
+                    .cell(sheet_id, cref)
+                    .map(|e| e.input)
+                    .unwrap_or_default();
+                let atom = match sheet.cell(cref).map(|mc| &mc.value) {
+                    Some(CellValue::Number { value }) if value.is_finite() => {
+                        SortAtom::Number(*value)
+                    }
+                    Some(CellValue::Text { value }) if !value.is_empty() => {
+                        SortAtom::Text(value.to_lowercase())
+                    }
+                    Some(CellValue::Bool { value }) => {
+                        SortAtom::Text(if *value { "true" } else { "false" }.to_owned())
+                    }
+                    Some(CellValue::Empty) | None => {
+                        let t = raw.trim();
+                        if t.is_empty() {
+                            SortAtom::Empty
+                        } else if let Ok(n) = t.parse::<f64>()
+                            && n.is_finite()
+                        {
+                            SortAtom::Number(n)
+                        } else {
+                            SortAtom::Text(t.to_lowercase())
+                        }
+                    }
+                    _ => SortAtom::Text(raw.to_lowercase()),
+                };
+                row_inputs.push(raw);
+                atoms.push(atom);
+            }
+            rows_data.push((atoms, row_inputs));
+        }
+
+        rows_data.sort_by(|a, b| {
+            for &(col_off, asc) in &effective_keys {
+                let ord = match (&a.0[col_off], &b.0[col_off]) {
+                    (SortAtom::Empty, SortAtom::Empty) => std::cmp::Ordering::Equal,
+                    (SortAtom::Empty, _) => std::cmp::Ordering::Greater,
+                    (_, SortAtom::Empty) => std::cmp::Ordering::Less,
+                    (SortAtom::Number(na), SortAtom::Number(nb)) => {
+                        let base = na.partial_cmp(nb).unwrap_or(std::cmp::Ordering::Equal);
+                        if asc { base } else { base.reverse() }
+                    }
+                    (SortAtom::Number(_), SortAtom::Text(_)) => {
+                        if asc {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }
+                    }
+                    (SortAtom::Text(_), SortAtom::Number(_)) => {
+                        if asc {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        }
+                    }
+                    (SortAtom::Text(ta), SortAtom::Text(tb)) => {
+                        let base = ta.cmp(tb);
+                        if asc { base } else { base.reverse() }
+                    }
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+
+        let sorted_matrix: Vec<Vec<String>> = rows_data.into_iter().map(|(_, row)| row).collect();
+        let target_a1 = format_range_a1(r_start, c_start, r_end, c_end);
+        self.run_xlsx_batch_step(
+            anchor,
+            json!({
+                "op": "setCellInputs",
+                "target": {
+                    "sheetId": sheet_id_str,
+                    "range": { "kind": "a1", "a1": target_a1 },
+                },
+                "inputs": sorted_matrix,
+            }),
+        )
+    }
+
+    fn split_xlsx_text_to_columns(
+        &mut self,
+        sheet_index: usize,
+        range_a1: &str,
+        delimiter: &str,
+        merge_consecutive: bool,
+        trim_whitespace: bool,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean = strip_sheet_prefix(range_a1);
+        let anchor = format!("sheet-{}:{clean}", sheet_index + 1);
+        if delimiter.is_empty() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::EDIT_REFUSED,
+                    "Delimiter cannot be empty for Text to Columns",
+                ),
+            )));
+        }
+        let sheet_id_str = self.resolve_sheet_batch_id(sheet_index, &anchor)?;
+        let sheet_id = SheetId(sheet_index as u32);
+        let parsed = CellRange::parse_a1(clean).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 range for Text to Columns",
+                ),
+            ))
+        })?;
+        let r1 = parsed.start.row.min(parsed.end.row);
+        let r2 = parsed.start.row.max(parsed.end.row);
+        let c1 = parsed.start.col.min(parsed.end.col);
+        let row_cnt = (r2 - r1 + 1) as usize;
+        if row_cnt > 2_000 {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                    "Text to Columns exceeds 2,000-row interactive budget",
+                ),
+            )));
+        }
+
+        let mut split_rows: Vec<Vec<String>> = Vec::with_capacity(row_cnt);
+        let mut max_parts = 1usize;
+        for r in r1..=r2 {
+            let cref = CellRef::new(r, c1);
+            let text_val = self
+                .workbook
+                .sheet(sheet_id)
+                .ok()
+                .and_then(|s| s.cell(cref))
+                .map(|mc| match &mc.value {
+                    CellValue::Text { value } => value.clone(),
+                    CellValue::Number { value } => format_number(*value),
+                    CellValue::Bool { value } => if *value { "TRUE" } else { "FALSE" }.to_owned(),
+                    CellValue::Empty => String::new(),
+                    CellValue::Error { value } => format!("{value:?}"),
+                })
+                .unwrap_or_default();
+
+            let mut parts: Vec<String> = if text_val.is_empty() {
+                vec![String::new()]
+            } else if merge_consecutive {
+                text_val
+                    .split(delimiter)
+                    .filter(|seg| !seg.is_empty())
+                    .map(|seg| {
+                        if trim_whitespace {
+                            seg.trim().to_owned()
+                        } else {
+                            seg.to_owned()
+                        }
+                    })
+                    .collect()
+            } else {
+                text_val
+                    .split(delimiter)
+                    .map(|seg| {
+                        if trim_whitespace {
+                            seg.trim().to_owned()
+                        } else {
+                            seg.to_owned()
+                        }
+                    })
+                    .collect()
+            };
+            if parts.is_empty() {
+                parts.push(String::new());
+            }
+            if parts.len() > 64 {
+                parts.truncate(64);
+            }
+            max_parts = max_parts.max(parts.len());
+            split_rows.push(parts);
+        }
+
+        for row in &mut split_rows {
+            row.resize(max_parts, String::new());
+        }
+        let dest_c2 = c1
+            .saturating_add(max_parts.saturating_sub(1) as u32)
+            .min(betteroffice_xlsx::MAX_COLS - 1);
+        let dest_a1 = format_range_a1(r1, c1, r2, dest_c2);
+        self.run_xlsx_batch_step(
+            anchor,
+            json!({
+                "op": "setCellInputs",
+                "target": {
+                    "sheetId": sheet_id_str,
+                    "range": { "kind": "a1", "a1": dest_a1 },
+                },
+                "inputs": split_rows,
+            }),
+        )
+    }
+
+    fn apply_ooxml_package_patch(
+        &mut self,
+        anchor: String,
+        patch_fn: impl FnOnce(&[u8]) -> VibexResult<Vec<u8>>,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let before_bytes = self
+            .workbook
+            .save()
+            .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+        let active_sheet = self.workbook.active_sheet();
+        let patched_bytes = patch_fn(&before_bytes).map_err(|e| Box::new((anchor.clone(), e)))?;
+        let mut reopened = Workbook::open_with_options(&patched_bytes, &self.open_options)
+            .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+        let _ = reopened.recalculate_all(CalculationOptions::default());
+        if (active_sheet.0 as usize) < reopened.sheet_count() {
+            let _ = reopened.set_active_sheet(active_sheet);
+        }
+        if self.package_undo_stack.len() >= MAX_XLSX_PACKAGE_UNDO_DEPTH {
+            self.package_undo_stack.remove(0);
+        }
+        self.package_undo_stack.push(before_bytes);
+        self.annotations = parse_workbook_annotations(&patched_bytes);
+        self.workbook = reopened;
+        Ok((0, 0))
+    }
+
+    fn insert_xlsx_chart(
+        &mut self,
+        sheet_index: usize,
+        data_range_a1: &str,
+        chart_kind: &str,
+        title: Option<&str>,
+        anchor_cell_a1: Option<&str>,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean_range = strip_sheet_prefix(data_range_a1);
+        let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+        let sheet_id = SheetId(sheet_index as u32);
+        let parsed = CellRange::parse_a1(clean_range).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 data range for chart",
+                ),
+            ))
+        })?;
+
+        let (r1, c1, r2, c2, sheet_name) = {
+            let sheet = self
+                .workbook
+                .sheet(sheet_id)
+                .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+            let (used_r, used_c) = compute_used_bounds(sheet);
+            let sr1 = parsed.start.row.min(parsed.end.row);
+            let sr2 = parsed.start.row.max(parsed.end.row);
+            let sc1 = parsed.start.col.min(parsed.end.col);
+            let sc2 = parsed.start.col.max(parsed.end.col);
+            let (rr1, cc1, rr2, cc2) = if sr1 == sr2 && sc1 == sc2 && used_r > 1 && used_c > 0 {
+                (0, 0, used_r.saturating_sub(1), used_c.saturating_sub(1))
+            } else {
+                (sr1, sc1, sr2, sc2)
+            };
+            (rr1, cc1, rr2, cc2, sheet.name.clone())
+        };
+
+        let sheet_ref_prefix = format_sheet_formula_prefix(&sheet_name);
+        let sheet = self
+            .workbook
+            .sheet(sheet_id)
+            .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+
+        // Detect header row: if row `r1` has at least one text label above numeric data.
+        let has_header_row = r2 > r1
+            && (c1..=c2).any(|c| {
+                matches!(
+                    sheet.cell(CellRef::new(r1, c)).map(|mc| &mc.value),
+                    Some(CellValue::Text { value }) if !value.trim().is_empty()
+                )
+            });
+        let data_r1 = if has_header_row { r1 + 1 } else { r1 };
+        let has_category_col = c2 > c1
+            && (data_r1..=r2).any(|r| {
+                matches!(
+                    sheet.cell(CellRef::new(r, c1)).map(|mc| &mc.value),
+                    Some(CellValue::Text { value }) if !value.trim().is_empty()
+                )
+            });
+        let series_c1 = if has_category_col { c1 + 1 } else { c1 };
+
+        let (categories_ref, category_labels) = if has_category_col {
+            let cat_ref = format!(
+                "{sheet_ref_prefix}!{}",
+                format_abs_range_a1(data_r1, c1, r2, c1)
+            );
+            let mut labels = Vec::new();
+            for r in data_r1..=r2 {
+                let lbl = sheet
+                    .cell(CellRef::new(r, c1))
+                    .map(|mc| match &mc.value {
+                        CellValue::Text { value } => value.clone(),
+                        CellValue::Number { value } => format_number(*value),
+                        CellValue::Bool { value } => {
+                            if *value { "TRUE" } else { "FALSE" }.to_owned()
+                        }
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default();
+                labels.push(lbl);
+            }
+            (Some(cat_ref), labels)
+        } else {
+            (None, Vec::new())
+        };
+
+        let mut series = Vec::new();
+        for c in series_c1..=c2 {
+            let mut numeric_values = Vec::new();
+            let mut any_num = false;
+            for r in data_r1..=r2 {
+                let v = match sheet.cell(CellRef::new(r, c)).map(|mc| &mc.value) {
+                    Some(CellValue::Number { value }) if value.is_finite() => {
+                        any_num = true;
+                        *value
+                    }
+                    _ => 0.0,
+                };
+                numeric_values.push(v);
+            }
+            if !any_num && series_c1 < c2 {
+                continue;
+            }
+            let (name, name_ref) = if has_header_row {
+                let hdr = sheet
+                    .cell(CellRef::new(r1, c))
+                    .map(|mc| match &mc.value {
+                        CellValue::Text { value } => value.clone(),
+                        CellValue::Number { value } => format_number(*value),
+                        _ => format!("Series {}", series.len() + 1),
+                    })
+                    .unwrap_or_else(|| format!("Series {}", series.len() + 1));
+                let nref = format!("{sheet_ref_prefix}!{}", format_abs_cell_a1(r1, c));
+                (hdr, Some(nref))
+            } else {
+                (format!("Series {}", series.len() + 1), None)
+            };
+            let values_ref = format!(
+                "{sheet_ref_prefix}!{}",
+                format_abs_range_a1(data_r1, c, r2, c)
+            );
+            series.push(ChartSeriesData {
+                name,
+                name_ref,
+                values_ref,
+                numeric_values,
+            });
+        }
+
+        let snapshot = ChartDataSnapshot {
+            categories_ref,
+            category_labels,
+            series,
+        };
+        let anchor_top_left = anchor_cell_a1
+            .map(strip_sheet_prefix)
+            .and_then(|s| CellRef::parse_a1(s).ok())
+            .map(|c| (c.row, c.col))
+            .unwrap_or((r1, c2.saturating_add(2)));
+
+        let kind_owned = chart_kind.to_owned();
+        let title_owned = title.map(str::to_owned);
+        self.apply_ooxml_package_patch(anchor, move |bytes| {
+            insert_sheet_chart(
+                bytes,
+                sheet_index,
+                &kind_owned,
+                title_owned.as_deref(),
+                anchor_top_left,
+                &snapshot,
+            )
+        })
+    }
+
+    pub fn step_history(&mut self, redo: bool) -> VibexResult<bool> {
+        if redo {
+            if self.workbook.can_redo() {
+                let res = self
+                    .workbook
+                    .redo(CalculationOptions::default())
+                    .map_err(|e| map_xlsx_error(&e))?;
+                if res.applied {
+                    self.dirty = true;
+                    self.active_column_filters.clear();
+                }
+                return Ok(res.applied);
+            }
+            if let Some(next_bytes) = self.package_redo_stack.pop() {
+                let cur_bytes = self.workbook.save().map_err(|e| map_xlsx_error(&e))?;
+                let active_sheet = self.workbook.active_sheet();
+                let mut reopened = Workbook::open_with_options(&next_bytes, &self.open_options)
+                    .map_err(|e| map_xlsx_error(&e))?;
+                let _ = reopened.recalculate_all(CalculationOptions::default());
+                if (active_sheet.0 as usize) < reopened.sheet_count() {
+                    let _ = reopened.set_active_sheet(active_sheet);
+                }
+                self.package_undo_stack.push(cur_bytes);
+                self.annotations = parse_workbook_annotations(&next_bytes);
+                self.workbook = reopened;
+                self.dirty = true;
+                self.active_column_filters.clear();
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        if self.workbook.can_undo() {
+            let res = self
+                .workbook
+                .undo(CalculationOptions::default())
+                .map_err(|e| map_xlsx_error(&e))?;
+            if res.applied {
+                self.dirty = self.can_undo();
+                self.active_column_filters.clear();
+            }
+            return Ok(res.applied);
+        }
+        if let Some(prev_bytes) = self.package_undo_stack.pop() {
+            let cur_bytes = self.workbook.save().map_err(|e| map_xlsx_error(&e))?;
+            let active_sheet = self.workbook.active_sheet();
+            let mut reopened = Workbook::open_with_options(&prev_bytes, &self.open_options)
+                .map_err(|e| map_xlsx_error(&e))?;
+            let _ = reopened.recalculate_all(CalculationOptions::default());
+            if (active_sheet.0 as usize) < reopened.sheet_count() {
+                let _ = reopened.set_active_sheet(active_sheet);
+            }
+            self.package_redo_stack.push(cur_bytes);
+            self.annotations = parse_workbook_annotations(&prev_bytes);
+            self.workbook = reopened;
+            self.dirty = self.can_undo();
             self.active_column_filters.clear();
+            return Ok(true);
         }
-        Ok(res.applied)
+        Ok(false)
     }
 
     fn set_xlsx_rows_hidden(
@@ -3427,6 +4120,92 @@ impl XlsxEngineSession {
             .map(|w| format!("{:?}", w.code))
             .collect();
         Ok((bytes, warning_codes))
+    }
+}
+
+fn format_sheet_formula_prefix(name: &str) -> String {
+    let needs_quotes = name
+        .chars()
+        .any(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+        || name.is_empty();
+    if needs_quotes {
+        format!("'{}'", name.replace('\'', "''"))
+    } else {
+        name.to_owned()
+    }
+}
+
+fn format_abs_cell_a1(row: u32, col: u32) -> String {
+    let a1 = format_a1(row, col);
+    let split = a1.find(|c: char| c.is_ascii_digit()).unwrap_or(a1.len());
+    format!("${}${}", &a1[..split], &a1[split..])
+}
+
+fn format_abs_range_a1(r1: u32, c1: u32, r2: u32, c2: u32) -> String {
+    if r1 == r2 && c1 == c2 {
+        format_abs_cell_a1(r1, c1)
+    } else {
+        format!(
+            "{}:{}",
+            format_abs_cell_a1(r1, c1),
+            format_abs_cell_a1(r2, c2)
+        )
+    }
+}
+
+fn resolve_cell_validation_options(
+    workbook: &Workbook,
+    active_sheet_id: SheetId,
+    ann: &SheetOoxmlAnnotations,
+    row: u32,
+    col: u32,
+) -> Option<Vec<String>> {
+    let dv = ann.validations.iter().find(|dv| {
+        dv.ranges
+            .iter()
+            .any(|&(r1, c1, r2, c2)| row >= r1 && row <= r2 && col >= c1 && col <= c2)
+    })?;
+    match &dv.source {
+        DataValidationSource::InlineList(opts) if !opts.is_empty() => Some(opts.clone()),
+        DataValidationSource::InlineList(_) => None,
+        DataValidationSource::FormulaRef(formula) => {
+            let (target_sheet_id, range_part) =
+                if let Some((s_part, r_part)) = formula.rsplit_once('!') {
+                    let clean_name = s_part.trim().trim_matches('\'').replace("''", "'");
+                    (
+                        workbook.sheet_id(&clean_name).unwrap_or(active_sheet_id),
+                        r_part,
+                    )
+                } else {
+                    (active_sheet_id, formula.as_str())
+                };
+            let clean_a1 = range_part.replace('$', "");
+            let range = CellRange::parse_a1(&clean_a1).ok()?;
+            let sheet = workbook.sheet(target_sheet_id).ok()?;
+            let r1 = range.start.row.min(range.end.row);
+            let r2 = range.start.row.max(range.end.row);
+            let c1 = range.start.col.min(range.end.col);
+            let c2 = range.start.col.max(range.end.col);
+            let mut opts = Vec::new();
+            for r in r1..=r2.min(r1.saturating_add(199)) {
+                for c in c1..=c2.min(c1.saturating_add(31)) {
+                    if let Some(mc) = sheet.cell(CellRef::new(r, c)) {
+                        let text = match &mc.value {
+                            CellValue::Text { value } => value.trim().to_owned(),
+                            CellValue::Number { value } => format_number(*value),
+                            CellValue::Bool { value } => {
+                                if *value { "TRUE" } else { "FALSE" }.to_owned()
+                            }
+                            _ => String::new(),
+                        };
+                        if !text.is_empty() && !opts.contains(&text) {
+                            opts.push(text);
+                        }
+                    }
+                }
+            }
+            (!opts.is_empty()).then_some(opts)
+        }
     }
 }
 

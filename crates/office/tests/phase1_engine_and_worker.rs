@@ -2434,3 +2434,204 @@ fn batch1_suite_authoring_ops_xlsx_docx_pptx_round_trip() {
             .any(|b| b.rotation_deg == Some(90))
     );
 }
+
+#[test]
+fn batch2_xlsx_data_tools_comments_validations_tab_color_and_charts_round_trip() {
+    let mut wb =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Xlsx, None, None).unwrap();
+    let v0 = wb.snapshot().unwrap().doc_version;
+
+    // 1. Seed a table for multi-key sort, text-to-columns, comment, data validation, tab color & chart.
+    let r1 = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v0,
+            operations: vec![
+                OfficeEditOperation::XlsxSetRangeInputs {
+                    sheet_index: 0,
+                    range_a1: "A1:C5".to_owned(),
+                    inputs: vec![
+                        vec!["Team".into(), "Score".into(), "Name".into()],
+                        vec!["Beta".into(), "50".into(), "Zoe".into()],
+                        vec!["Alpha".into(), "20".into(), "Mia".into()],
+                        vec!["Alpha".into(), "90".into(), "Liam".into()],
+                        vec!["Beta".into(), "80".into(), "Noah".into()],
+                    ],
+                },
+                // Multi-key sort: Team ASC (col_offset 0), then Score DESC (col_offset 1) with header!
+                OfficeEditOperation::XlsxSortRangeMulti {
+                    sheet_index: 0,
+                    range_a1: "A1:C5".to_owned(),
+                    has_header: true,
+                    keys: vec![
+                        vibex_core::OfficeXlsxSortKey {
+                            col_offset: 0,
+                            ascending: true,
+                        },
+                        vibex_core::OfficeXlsxSortKey {
+                            col_offset: 1,
+                            ascending: false,
+                        },
+                    ],
+                },
+                // Text-to-Columns in column E -> splits into E & F & G
+                OfficeEditOperation::XlsxSetRangeInputs {
+                    sheet_index: 0,
+                    range_a1: "E1:E2".to_owned(),
+                    inputs: vec![vec!["Alice, 100, Eng".into()], vec!["Bob, 200, Ops".into()]],
+                },
+                OfficeEditOperation::XlsxSplitTextToColumns {
+                    sheet_index: 0,
+                    range_a1: "E1:E2".to_owned(),
+                    delimiter: ",".to_owned(),
+                    merge_consecutive: false,
+                    trim_whitespace: true,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(r1.applied, "batch2 data ops refusal: {:?}", r1.refusal);
+
+    let vp1 = wb.read_xlsx_viewport(0, 0, 0, 10, 10, None).unwrap();
+    let val_at = |vp: &vibex_core::OfficeSheetViewport, r: u32, c: u32| -> String {
+        vp.cells
+            .iter()
+            .find(|cell| cell.row == r && cell.col == c)
+            .map(|cell| cell.display_value.clone())
+            .unwrap_or_default()
+    };
+    // Header row stays intact; sorted order: Alpha 90, Alpha 20, Beta 80, Beta 50
+    assert_eq!(val_at(&vp1, 0, 0), "Team");
+    assert_eq!(val_at(&vp1, 1, 0), "Alpha");
+    assert_eq!(val_at(&vp1, 1, 1), "90");
+    assert_eq!(val_at(&vp1, 2, 0), "Alpha");
+    assert_eq!(val_at(&vp1, 2, 1), "20");
+    assert_eq!(val_at(&vp1, 3, 0), "Beta");
+    assert_eq!(val_at(&vp1, 3, 1), "80");
+    assert_eq!(val_at(&vp1, 4, 0), "Beta");
+    assert_eq!(val_at(&vp1, 4, 1), "50");
+    // Text-to-Columns split cleanly with numeric parsing
+    assert_eq!(val_at(&vp1, 0, 4), "Alice");
+    assert_eq!(val_at(&vp1, 0, 5), "100");
+    assert_eq!(val_at(&vp1, 0, 6), "Eng");
+    assert_eq!(val_at(&vp1, 1, 4), "Bob");
+    assert_eq!(val_at(&vp1, 1, 5), "200");
+    assert_eq!(val_at(&vp1, 1, 6), "Ops");
+
+    // 2. Apply OOXML-level Batch 2 ops: Tab Color, Cell Comment, Data Validation Dropdown, and Chart Insertion!
+    let r2 = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: r1.doc_version,
+            operations: vec![
+                OfficeEditOperation::XlsxSetSheetTabColor {
+                    sheet_index: 0,
+                    color: Some("#2563EB".to_owned()),
+                },
+                OfficeEditOperation::XlsxSetCellComment {
+                    sheet_index: 0,
+                    cell_a1: "B2".to_owned(),
+                    text: Some("Top Alpha score verified".to_owned()),
+                    author: Some("Reviewer".to_owned()),
+                },
+                OfficeEditOperation::XlsxSetDataValidation {
+                    sheet_index: 0,
+                    range_a1: "D2:D5".to_owned(),
+                    options: Some(vec!["Todo".into(), "Doing".into(), "Done".into()]),
+                    allow_blank: true,
+                },
+                OfficeEditOperation::XlsxInsertChart {
+                    sheet_index: 0,
+                    data_range_a1: "A1:B5".to_owned(),
+                    chart_kind: "column".to_owned(),
+                    title: Some("Team Scores".to_owned()),
+                    anchor_cell_a1: Some("H2".to_owned()),
+                },
+            ],
+        })
+        .unwrap();
+    assert!(r2.applied, "batch2 ooxml ops refusal: {:?}", r2.refusal);
+    assert!(wb.snapshot().unwrap().can_undo);
+
+    // Verify immediate in-memory reflection before save
+    let snap2 = wb.snapshot().unwrap();
+    match &snap2.summary {
+        vibex_core::OfficeFormatSummary::Xlsx(x) => {
+            assert_eq!(x.sheets[0].tab_color.as_deref(), Some("#2563EB"));
+            assert_eq!(x.sheets[0].chart_count, 1);
+        }
+        other => panic!("expected xlsx summary, got {other:?}"),
+    }
+    let vp2 = wb.read_xlsx_viewport(0, 0, 0, 10, 10, None).unwrap();
+    let b2_cell = vp2.cells.iter().find(|c| c.row == 1 && c.col == 1).unwrap();
+    assert_eq!(b2_cell.comment.as_deref(), Some("Top Alpha score verified"));
+    assert_eq!(b2_cell.comment_author.as_deref(), Some("Reviewer"));
+    // Empty cell D2 carries the dropdown validation list!
+    let d2_cell = vp2.cells.iter().find(|c| c.row == 1 && c.col == 3).unwrap();
+    assert_eq!(
+        d2_cell.validation_options.as_deref(),
+        Some(&["Todo".to_owned(), "Doing".to_owned(), "Done".to_owned()][..])
+    );
+    assert_eq!(vp2.charts.len(), 1);
+    assert_eq!(vp2.charts[0].title.as_deref(), Some("Team Scores"));
+    assert_eq!(vp2.charts[0].anchor_from_a1, "H2");
+
+    // 3. Verify Undo & Redo across OOXML package patch + subsequent regular edit + save/reopen round-trip!
+    let snap_after_undo = wb.step_history(false).unwrap(); // Undo chart insertion
+    if let vibex_core::OfficeFormatSummary::Xlsx(x) = &snap_after_undo.summary {
+        assert_eq!(x.sheets[0].chart_count, 0);
+        assert_eq!(x.sheets[0].tab_color.as_deref(), Some("#2563EB"));
+    }
+    let snap_after_redo = wb.step_history(true).unwrap(); // Redo chart insertion
+    if let vibex_core::OfficeFormatSummary::Xlsx(x) = &snap_after_redo.summary {
+        assert_eq!(x.sheets[0].chart_count, 1);
+    }
+
+    // Subsequent regular cell edit MUST preserve tab color, comment, validation, and chart on save!
+    let v_after_redo = wb.snapshot().unwrap().doc_version;
+    let r3 = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v_after_redo,
+            operations: vec![OfficeEditOperation::XlsxSetCellInput {
+                sheet_index: 0,
+                cell_a1: "D2".to_owned(),
+                input: "Done".to_owned(),
+            }],
+        })
+        .unwrap();
+    assert!(r3.applied, "post-ooxml cell edit refusal: {:?}", r3.refusal);
+
+    let (saved_xlsx, verify_xlsx) = wb.save_in_place_bytes().unwrap();
+    assert!(verify_xlsx.passed);
+    let reopened = OfficeDocumentSession::open_bytes(
+        None,
+        Some("batch2.xlsx".to_owned()),
+        None,
+        saved_xlsx,
+        false,
+        None,
+    )
+    .unwrap();
+    if let vibex_core::OfficeFormatSummary::Xlsx(x) = &reopened.snapshot().unwrap().summary {
+        assert_eq!(x.sheets[0].tab_color.as_deref(), Some("#2563EB"));
+        assert_eq!(x.sheets[0].chart_count, 1);
+    }
+    let vp_re = reopened.read_xlsx_viewport(0, 0, 0, 10, 10, None).unwrap();
+    assert_eq!(val_at(&vp_re, 1, 3), "Done");
+    assert_eq!(
+        vp_re
+            .cells
+            .iter()
+            .find(|c| c.row == 1 && c.col == 1)
+            .and_then(|c| c.comment.as_deref()),
+        Some("Top Alpha score verified")
+    );
+    assert_eq!(
+        vp_re
+            .cells
+            .iter()
+            .find(|c| c.row == 1 && c.col == 3)
+            .and_then(|c| c.validation_options.as_deref()),
+        Some(&["Todo".to_owned(), "Doing".to_owned(), "Done".to_owned()][..])
+    );
+    assert_eq!(vp_re.charts.len(), 1);
+    assert_eq!(vp_re.charts[0].title.as_deref(), Some("Team Scores"));
+}

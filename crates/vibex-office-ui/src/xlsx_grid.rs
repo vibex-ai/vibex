@@ -44,6 +44,7 @@ use crate::{
         parse_a1_cell_zero_based, parse_a1_range_zero_based,
     },
     docx_stage::{flow_review_badge, mini_bar_btn},
+    status_bar::OfficeDockPopover,
     theme::{
         FLOATING_BOTTOM_CLEARANCE_PX, FORMULA_BAR_HEIGHT_PX, NAVIGATOR_WIDTH_PX, OfficeTheme,
         REVIEW_DRAWER_WIDTH_PX,
@@ -71,6 +72,8 @@ struct CellBadgeStyle {
     underline: bool,
     strikethrough: bool,
     has_hyperlink: bool,
+    has_comment: bool,
+    has_validation: bool,
     fill_color: Option<Hsla>,
     text_color: Option<Hsla>,
     has_pending: bool,
@@ -269,6 +272,7 @@ struct PreparedViewportGrid {
     multi_col_merged: Arc<HashSet<(u32, u32)>>,
     row_mapping: Arc<VisibleRowMapping>,
     hidden_cols: Arc<HashSet<u32>>,
+    row_heights_pt: Arc<Vec<f32>>,
 }
 
 impl PartialEq for PreparedViewportGrid {
@@ -296,6 +300,7 @@ impl PartialEq for PreparedViewportGrid {
             && Arc::ptr_eq(&self.multi_col_merged, &other.multi_col_merged)
             && self.row_mapping == other.row_mapping
             && self.hidden_cols == other.hidden_cols
+            && Arc::ptr_eq(&self.row_heights_pt, &other.row_heights_pt)
     }
 }
 
@@ -430,8 +435,10 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         let full_anchor = format!("{}!{a1}", vp.sheet_name);
         let has_pending = snap.anchor_has_pending_proposal(&full_anchor);
         let note_num = snap.review_note_number_for_anchor(&full_anchor);
+        let has_comment = cell.comment.is_some();
+        let has_validation = cell.validation_options.is_some();
 
-        if has_pending || note_num.is_some() {
+        if has_pending || note_num.is_some() || has_comment || has_validation {
             badge_cols[lc as usize] = true;
         }
 
@@ -446,6 +453,8 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
 
         if has_pending
             || note_num.is_some()
+            || has_comment
+            || has_validation
             || cell.bold
             || cell.italic
             || cell.underline
@@ -456,7 +465,7 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
             || cell.value_kind == OfficeCellValueKind::Number
         {
             // Keep rich style metadata available for any cell inside a badge column.
-            if has_pending || note_num.is_some() {
+            if has_pending || note_num.is_some() || has_comment || has_validation {
                 badge_map.insert(
                     (cell.row, cell.col),
                     CellBadgeStyle {
@@ -466,6 +475,8 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
                         underline: cell.underline,
                         strikethrough: cell.strikethrough,
                         has_hyperlink: cell.hyperlink.is_some(),
+                        has_comment,
+                        has_validation,
                         fill_color: fill_hsla,
                         text_color: fg_hsla,
                         has_pending,
@@ -561,6 +572,8 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
                         underline: cell.underline,
                         strikethrough: cell.strikethrough,
                         has_hyperlink: cell.hyperlink.is_some(),
+                        has_comment: cell.comment.is_some(),
+                        has_validation: cell.validation_options.is_some(),
                         fill_color: fill_hsla,
                         text_color: fg_hsla,
                         has_pending: false,
@@ -657,6 +670,7 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         multi_col_merged: Arc::new(multi_col_merged),
         row_mapping,
         hidden_cols,
+        row_heights_pt: Arc::new(vp.row_heights_pt.clone()),
     })
 }
 
@@ -1179,6 +1193,25 @@ pub fn plan_xlsx_autofit_columns(
     } else {
         let range_a1 = format!("{}1", col_index_to_letters(target_abs_col));
         (target_abs_col, target_abs_col, range_a1)
+    }
+}
+
+/// Plans Excel-style AutoFit or batch resize row range `(start_row, end_row, range_a1)`
+/// when dragging or double-clicking the divider below `target_excel_row`: if a
+/// multi-row selection covers `target_excel_row`, all selected rows update together.
+pub fn plan_xlsx_autofit_rows(
+    target_excel_row: u32,
+    selection_anchor: Option<&str>,
+) -> (u32, u32, String) {
+    if let Some((r1, _c1, r2, _c2)) = selection_anchor.and_then(parse_a1_range_zero_based)
+        && r2 > r1
+        && (r1..=r2).contains(&target_excel_row)
+    {
+        let range_a1 = format!("A{}:A{}", r1 + 1, r2 + 1);
+        (r1, r2, range_a1)
+    } else {
+        let range_a1 = format!("A{}", target_excel_row + 1);
+        (target_excel_row, target_excel_row, range_a1)
     }
 }
 
@@ -1786,6 +1819,8 @@ pub fn render_persistent_xlsx_stage(
     formula_draft: Signal<String>,
     pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
     format_painter_source: Signal<Option<(usize, String)>>,
+    dock_popover: Signal<OfficeDockPopover>,
+    comment_draft: Signal<String>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -1839,6 +1874,8 @@ pub fn render_persistent_xlsx_stage(
                 active_cell_edit,
                 pending_xlsx_cut,
                 format_painter_source,
+                dock_popover,
+                comment_draft,
                 edit_serial_counter,
                 ai_popover_open,
                 note_popover_open,
@@ -1904,6 +1941,8 @@ fn render_formula_subheader(
     active_cell_edit: Signal<Option<ActiveCellEdit>>,
     pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
     format_painter_source: Signal<Option<(usize, String)>>,
+    dock_popover: Signal<OfficeDockPopover>,
+    comment_draft: Signal<String>,
     edit_serial_counter: Signal<u64>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
@@ -2209,6 +2248,56 @@ fn render_formula_subheader(
             move || format_painter_source.set(None),
         ));
     }
+    if let Some(vp) = snap.xlsx_viewport.as_ref()
+        && let Some((pr, pc)) = snap
+            .selection
+            .as_ref()
+            .and_then(|s| parse_a1_range_zero_based(&s.anchor))
+            .map(|(r, c, _, _)| (r, c))
+            .or(Some((0, 0)))
+        && let Some(active_cell) = vp
+            .cells
+            .iter()
+            .find(|cell| cell.row == pr && cell.col == pc)
+    {
+        if can_edit && active_cell.validation_options.is_some() {
+            let pick_active = dock_popover.get() == OfficeDockPopover::XlsxValidationPick;
+            trailing_quick = trailing_quick.child(mini_bar_btn(
+                locale.tr("Pick ▾", "选值 ▾", "選值 ▾"),
+                None,
+                pick_active,
+                theme,
+                move || {
+                    ai_popover_open.set(false);
+                    note_popover_open.set(false);
+                    if dock_popover.get_untracked() == OfficeDockPopover::XlsxValidationPick {
+                        dock_popover.set(OfficeDockPopover::None);
+                    } else {
+                        dock_popover.set(OfficeDockPopover::XlsxValidationPick);
+                    }
+                },
+            ));
+        }
+        if let Some(comment_body) = active_cell.comment.as_ref() {
+            let preview: String = comment_body.chars().take(14).collect();
+            let full_body = comment_body.clone();
+            let comment_open = dock_popover.get() == OfficeDockPopover::XlsxComment;
+            trailing_quick = trailing_quick.child(mini_bar_btn(
+                &preview,
+                Some(icons::message_square()),
+                comment_open,
+                theme,
+                move || {
+                    if can_edit {
+                        ai_popover_open.set(false);
+                        note_popover_open.set(false);
+                        comment_draft.set(full_body.clone());
+                        dock_popover.set(OfficeDockPopover::XlsxComment);
+                    }
+                },
+            ));
+        }
+    }
     if let Some(cut) = pending_xlsx_cut.get() {
         let cut_target = if cut.sheet_index == snap.active_sheet_index {
             cut.range_a1
@@ -2359,6 +2448,15 @@ struct ActiveColResize {
     abs_col: u32,
     start_w: f32,
     current_w: f32,
+    moved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ActiveRowResize {
+    excel_row: u32,
+    boundary_y: f32,
+    start_pt: f32,
+    current_pt: f32,
     moved: bool,
 }
 
@@ -2624,6 +2722,9 @@ fn mount_persistent_data_table(
     let table_total_h = signal(0.0_f32);
     let active_resize = signal(None::<ActiveColResize>);
     let hovered_divider = signal(None::<usize>);
+    let active_row_resize = signal(None::<ActiveRowResize>);
+    let hovered_row_divider = signal(None::<u32>);
+    let user_row_heights_pt = signal(HashMap::<(usize, u32), (String, f32)>::new());
     // Tracks the latest selected primary `(sheet_index, row, abs_col)` locally
     // at 0 ms so rapid sequences like `ArrowDown -> 5 -> Enter -> 6` immediately
     // target the newly selected cell even before an async snapshot round-trip.
@@ -2765,6 +2866,7 @@ fn mount_persistent_data_table(
             .and_then(|m| m.get(&(excel_row, abs_col)));
 
         let mut box_el = view()
+            .relative()
             .w_full()
             .h_full()
             .px(px(8.0))
@@ -2818,6 +2920,14 @@ fn mount_persistent_data_table(
         box_el = box_el.child(txt);
 
         if let Some(v) = vis {
+            if v.has_validation {
+                box_el = box_el.child(
+                    text("▾")
+                        .text_size(px(10.0))
+                        .text_color(base.fg_muted)
+                        .flex_shrink_0(),
+                );
+            }
             if v.has_pending {
                 box_el = box_el.child(flow_review_badge("P", base.primary, base.primary_fg));
             } else if let Some(n) = v.note_num {
@@ -2826,6 +2936,18 @@ fn mount_persistent_data_table(
                     base.warning,
                     base.canvas_bg,
                 ));
+            }
+            if v.has_comment {
+                box_el = box_el.child(
+                    view()
+                        .absolute()
+                        .top(px(1.5))
+                        .right(px(1.5))
+                        .size(px(5.0))
+                        .rounded(px(1.5))
+                        .bg(base.warning)
+                        .pointer_events(PointerEvents::None),
+                );
             }
         }
 
@@ -2925,6 +3047,7 @@ fn mount_persistent_data_table(
     let b_fill = Arc::clone(&bridge);
     let b_frozen_rows = Arc::clone(&bridge);
     let b_gutter = Arc::clone(&bridge);
+    let b_row_resize = Arc::clone(&bridge);
     let b_rows = Arc::clone(&bridge);
     let b_cols = Arc::clone(&bridge);
     let b_cols_after_resize = bridge;
@@ -4920,6 +5043,279 @@ fn mount_persistent_data_table(
         },
     );
 
+    // Interactive Excel row-header divider drag-resize & double-click AutoFit layer
+    // positioned along the left row-number gutter (`PointerEvents::BoxNone` preserves
+    // row selection clicks while exposing `Cursor::RowResize` on every row border).
+    let last_row_divider_tap: Rc<Cell<Option<(u32, nsh_core::time::Instant)>>> =
+        Rc::new(Cell::new(None));
+    let row_resize_overlay = view()
+        .absolute()
+        .top(px(HEADER_HEIGHT_PX))
+        .left_0()
+        .bottom_0()
+        .w(move || Length::from(px(lead_width_memo.get())))
+        .overflow_hidden()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(dynamic(move || {
+            let Some((
+                doc_version,
+                sheet_index,
+                row_start,
+                row_h,
+                zoom_scale,
+                can_edit,
+                row_mapping,
+                row_heights_pt,
+            )) = prepared.with(|g| {
+                g.as_ref().map(|p| {
+                    (
+                        p.doc_version.clone(),
+                        p.sheet_index,
+                        p.row_start,
+                        p.row_h,
+                        p.zoom_scale,
+                        p.can_edit,
+                        Arc::clone(&p.row_mapping),
+                        Arc::clone(&p.row_heights_pt),
+                    )
+                })
+            })
+            else {
+                return view().into_element();
+            };
+            if !can_edit {
+                return view().into_element();
+            }
+            let sy = scroll_y.get();
+            let th = table_total_h.get();
+            let body_h = (th - HEADER_HEIGHT_PX).max(240.0);
+            let first_vr = (sy / row_h.max(12.0)).floor().max(0.0) as u32;
+            let vis_count = ((body_h / row_h.max(12.0)).ceil() as u32)
+                .saturating_add(1)
+                .min(72);
+            let end_vr = first_vr
+                .saturating_add(vis_count)
+                .min(row_mapping.visible_total_rows);
+
+            let mut handles = view()
+                .relative()
+                .w_full()
+                .h_full()
+                .pointer_events(PointerEvents::BoxNone);
+
+            for vr in first_vr..end_vr {
+                let excel_r = row_mapping.visual_to_excel(vr);
+                let base_bottom_y = ((vr + 1) as f32) * row_h - sy;
+                if base_bottom_y < 4.0 || base_bottom_y > body_h {
+                    continue;
+                }
+                let default_pt = user_row_heights_pt.with_untracked(|map| {
+                    map.get(&(sheet_index, excel_r))
+                        .filter(|(v, _)| v == &doc_version)
+                        .map(|(_, pt)| *pt)
+                        .unwrap_or_else(|| {
+                            excel_r
+                                .checked_sub(row_start)
+                                .and_then(|off| row_heights_pt.get(off as usize).copied())
+                                .unwrap_or(20.0)
+                        })
+                });
+                let b_commit = Arc::clone(&b_row_resize);
+                let tap_cell = Rc::clone(&last_row_divider_tap);
+                let ver_commit = doc_version.clone();
+
+                handles = handles.child(
+                    view()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(base_bottom_y - 4.0))
+                        .h(px(8.0))
+                        .cursor(Cursor::RowResize)
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_enter(move |_: &MouseEvent| {
+                            hovered_row_divider.set(Some(excel_r));
+                        })
+                        .on_mouse_leave(move |_: &MouseEvent| {
+                            if hovered_row_divider.get_untracked() == Some(excel_r) {
+                                hovered_row_divider.set(None);
+                            }
+                        })
+                        .claim_touches(TouchClaim::on_start())
+                        .keep_touches(true)
+                        .on_responder_grant(move |_: &ResponderEvent| {
+                            active_row_resize.set(Some(ActiveRowResize {
+                                excel_row: excel_r,
+                                boundary_y: base_bottom_y,
+                                start_pt: default_pt,
+                                current_pt: default_pt,
+                                moved: false,
+                            }));
+                        })
+                        .on_responder_move(move |e: &ResponderEvent| {
+                            let Some(cur) = active_row_resize.get_untracked() else {
+                                return;
+                            };
+                            let dy = e.gesture.delta.y.0;
+                            let moved = cur.moved || dy.abs() > RESIZE_MOVE_SLOP_PX;
+                            let delta_pt = (dy * 72.0 / 96.0) / zoom_scale.max(0.25);
+                            let next_pt = (cur.start_pt + delta_pt).clamp(14.0, 320.0);
+                            active_row_resize.set(Some(ActiveRowResize {
+                                excel_row: cur.excel_row,
+                                boundary_y: (base_bottom_y + dy).max(8.0),
+                                start_pt: cur.start_pt,
+                                current_pt: next_pt,
+                                moved,
+                            }));
+                        })
+                        .on_responder_release(move |_: &ResponderEvent| {
+                            let Some(done) = active_row_resize.get_untracked() else {
+                                return;
+                            };
+                            active_row_resize.set(None);
+                            let sel_anchor = effective_snap
+                                .with_untracked(|s| s.selection.as_ref().map(|a| a.anchor.clone()));
+                            let (r1, r2, range_a1) =
+                                plan_xlsx_autofit_rows(done.excel_row, sel_anchor.as_deref());
+                            if done.moved {
+                                let final_pt = done.current_pt.round().clamp(14.0, 320.0);
+                                user_row_heights_pt.update(|map| {
+                                    for rr in r1..=r2 {
+                                        map.insert(
+                                            (sheet_index, rr),
+                                            (ver_commit.clone(), final_pt),
+                                        );
+                                    }
+                                });
+                                b_commit.send(OfficeUiCommand::ApplyEdits(vec![
+                                    OfficeEditOperation::XlsxSetRowHeight {
+                                        sheet_index,
+                                        range_a1,
+                                        height_pt: Some(final_pt as u16),
+                                    },
+                                ]));
+                            } else {
+                                let now = nsh_core::time::now();
+                                let prev = tap_cell.take();
+                                if let Some((prev_r, at)) = prev
+                                    && prev_r == done.excel_row
+                                    && now.duration_since(at) < Duration::from_millis(DOUBLE_TAP_MS)
+                                {
+                                    b_commit.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::XlsxAutoFitRows {
+                                            sheet_index,
+                                            range_a1,
+                                        },
+                                    ]));
+                                } else {
+                                    tap_cell.set(Some((done.excel_row, now)));
+                                }
+                            }
+                        })
+                        .on_responder_terminate(move |_: &ResponderEvent| {
+                            active_row_resize.set(None);
+                        })
+                        .child(
+                            view()
+                                .w_full()
+                                .h(px(2.0))
+                                .pointer_events(PointerEvents::None)
+                                .bg(move || {
+                                    let base =
+                                        OfficeTheme::from_snapshot(&effective_snap.get()).base;
+                                    let is_hi = hovered_row_divider.get() == Some(excel_r)
+                                        || active_row_resize
+                                            .get()
+                                            .is_some_and(|r| r.excel_row == excel_r);
+                                    if is_hi {
+                                        base.primary
+                                    } else {
+                                        vibex_nsh_ui::with_alpha(base.primary, 0.0)
+                                    }
+                                }),
+                        ),
+                );
+            }
+            handles.into_element()
+        }));
+
+    // Full-width horizontal row resize guide line & live height pill (`Row N · H pt`).
+    let active_row_resize_guide_overlay = when(
+        move || active_row_resize.get().is_some_and(|r| r.moved),
+        move || {
+            view()
+                .absolute()
+                .top(px(HEADER_HEIGHT_PX))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .overflow_hidden()
+                .pointer_events(PointerEvents::None)
+                .child(
+                    view()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.5))
+                        .top(move || {
+                            Length::from(px(active_row_resize
+                                .get()
+                                .map_or(0.0, |r| r.boundary_y - 0.75)))
+                        })
+                        .bg(move || {
+                            OfficeTheme::from_snapshot(&effective_snap.get())
+                                .base
+                                .primary
+                        }),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .left(move || Length::from(px(lead_width_memo.get() + 6.0)))
+                        .top(move || {
+                            let gy = active_row_resize.get().map_or(0.0, |r| r.boundary_y);
+                            Length::from(px((gy - 24.0).max(4.0)))
+                        })
+                        .h(px(20.0))
+                        .px(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(move || OfficeTheme::from_snapshot(&effective_snap.get()).island_bg)
+                        .border_1()
+                        .border_color(move || {
+                            OfficeTheme::from_snapshot(&effective_snap.get())
+                                .base
+                                .primary
+                        })
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(move || {
+                                active_row_resize
+                                    .get()
+                                    .map(|r| {
+                                        format!(
+                                            "Row {} · {} pt",
+                                            r.excel_row + 1,
+                                            r.current_pt.round() as i32
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tabular_nums()
+                            .text_color(move || {
+                                OfficeTheme::from_snapshot(&effective_snap.get())
+                                    .base
+                                    .primary
+                            }),
+                        ),
+                )
+        },
+    );
+
     view()
         .relative()
         .w_full()
@@ -4975,6 +5371,7 @@ fn mount_persistent_data_table(
         })
         .child(table_el)
         .child(hidden_row_gutter_overlay)
+        .child(row_resize_overlay)
         .child(frozen_rows_overlay)
         .child(freeze_pane_dividers_overlay)
         .child(cut_range_overlay)
@@ -4982,6 +5379,7 @@ fn mount_persistent_data_table(
         .child(in_cell_editor_overlay)
         .child(header_resize_overlay)
         .child(active_resize_guide_overlay)
+        .child(active_row_resize_guide_overlay)
 }
 
 fn sanitize_hex6(raw: &str) -> Option<u32> {
@@ -5071,6 +5469,9 @@ mod tests {
             font_size_pt: None,
             vertical_align: None,
             hyperlink: None,
+            comment: None,
+            comment_author: None,
+            validation_options: None,
         }
     }
 
@@ -5845,5 +6246,58 @@ mod tests {
         assert!(grid.cell_classes[0].class.contains("line-through"));
         assert!(grid.cell_classes[1].class.contains("underline"));
         assert!(grid.cell_classes[1].class.contains("text-[#"));
+    }
+
+    #[test]
+    fn row_autofit_planner_and_comment_validation_badge_promotion_work() {
+        assert_eq!(
+            plan_xlsx_autofit_rows(3, Some("Orders!A2:D5")),
+            (1, 4, "A2:A5".to_owned())
+        );
+        assert_eq!(
+            plan_xlsx_autofit_rows(7, Some("Orders!A2:D5")),
+            (7, 7, "A8".to_owned())
+        );
+
+        let mut commented = sample_cell(0, 0, OfficeCellValueKind::Number, "90");
+        commented.comment = Some("Verified".to_owned());
+        let mut validated = sample_cell(0, 1, OfficeCellValueKind::Empty, "");
+        validated.validation_options = Some(vec!["Todo".to_owned(), "Done".to_owned()]);
+
+        let vp = OfficeSheetViewport {
+            doc_version: "v4".to_owned(),
+            sheet_index: 0,
+            sheet_name: "Batch2".to_owned(),
+            row_start: 0,
+            col_start: 0,
+            row_count: 5,
+            col_count: 3,
+            total_rows: 5,
+            total_cols: 3,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            column_widths_pt: vec![100.0; 3],
+            row_heights_pt: vec![24.0; 5],
+            charts: Vec::new(),
+            selection_stats: None,
+            hidden_rows: Vec::new(),
+            hidden_cols: Vec::new(),
+            auto_filter_range: None,
+            active_column_filter: None,
+            cells: vec![commented, validated],
+        };
+        let snap = OfficeUiSnapshot {
+            document: Some(PtrEqArc::new(sample_doc(Vec::new()))),
+            xlsx_viewport: Some(PtrEqArc::new(vp)),
+            ..OfficeUiSnapshot::default()
+        };
+        let grid = prepare_grid_from_snapshot(&snap).expect("prepared batch2 grid");
+        assert_eq!(grid.badge_cols, vec![true, true, false]);
+        assert!(grid.badge_map.get(&(0, 0)).is_some_and(|b| b.has_comment));
+        assert!(
+            grid.badge_map
+                .get(&(0, 1))
+                .is_some_and(|b| b.has_validation)
+        );
     }
 }

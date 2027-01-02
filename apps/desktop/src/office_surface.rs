@@ -2547,6 +2547,10 @@ impl OfficeSurface {
                     | OfficeEditOperation::XlsxMoveRange { .. }
                     | OfficeEditOperation::XlsxFillRange { .. }
                     | OfficeEditOperation::XlsxRemoveDuplicates { .. }
+                    | OfficeEditOperation::XlsxSortRangeMulti { .. }
+                    | OfficeEditOperation::XlsxSplitTextToColumns { .. }
+                    | OfficeEditOperation::XlsxSetDataValidation { .. }
+                    | OfficeEditOperation::XlsxInsertChart { .. }
             )
         });
         if expand_for_range_op
