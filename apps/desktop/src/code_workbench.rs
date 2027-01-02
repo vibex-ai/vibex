@@ -5142,6 +5142,25 @@ impl CodeWorkbench {
                 )
             });
         }
+        for presentation in self.presentations.values() {
+            match presentation {
+                FilePresentation::Media(surface) => surface.update(cx, |_, cx| cx.notify()),
+                FilePresentation::Pdf(surface) => surface.update(cx, |_, cx| cx.notify()),
+                FilePresentation::Office(surface) => surface.update(cx, |_, cx| cx.notify()),
+                FilePresentation::Data(surface) => surface.update(cx, |_, cx| cx.notify()),
+                FilePresentation::Archive(surface) => surface.update(cx, |_, cx| cx.notify()),
+                FilePresentation::Hex(surface) => surface.update(cx, |_, cx| cx.notify()),
+                FilePresentation::LogStream(surface) => surface.update(cx, |_, cx| cx.notify()),
+                FilePresentation::Loading
+                | FilePresentation::Markdown { .. }
+                | FilePresentation::Image { .. }
+                | FilePresentation::Unsupported(_)
+                | FilePresentation::Error { .. } => {}
+            }
+        }
+        for (_, surface) in self.office_diff_surfaces.values() {
+            surface.update(cx, |_, cx| cx.notify());
+        }
         cx.notify();
     }
 
@@ -13795,7 +13814,14 @@ impl CodeWorkbench {
                 None => {
                     self.presentations.insert(
                         path,
-                        FilePresentation::Unsupported("Unsupported image format".into()),
+                        FilePresentation::Unsupported(
+                            locale::text(
+                                "Unsupported image format",
+                                "不支持的图片格式",
+                                "不支援的圖片格式",
+                            )
+                            .into(),
+                        ),
                     );
                     return;
                 }
@@ -14373,7 +14399,12 @@ impl CodeWorkbench {
                         );
                     }
                     Err(err) => {
-                        this.pending_error = Some(format!("Failed to export SVG: {err}"));
+                        this.pending_error = Some(locale::text_filled(
+                            "Failed to export SVG: {error}",
+                            "导出 SVG 失败：{error}",
+                            "匯出 SVG 失敗：{error}",
+                            &[("error", err.to_string())],
+                        ));
                     }
                 }
                 cx.notify();
@@ -14411,8 +14442,14 @@ impl CodeWorkbench {
             let export_result =
                 crate::markdown_diagrams::rasterize_svg_to_png_bytes(&svg, logical_w, logical_h)
                     .and_then(|png| {
-                        std::fs::write(&target, png)
-                            .map_err(|err| format!("Failed to write PNG: {err}"))
+                        std::fs::write(&target, png).map_err(|err| {
+                            locale::text_filled(
+                                "Failed to write PNG: {error}",
+                                "写入 PNG 失败：{error}",
+                                "寫入 PNG 失敗：{error}",
+                                &[("error", err.to_string())],
+                            )
+                        })
                     });
             let _ = entity.update(cx, |this, cx| {
                 match export_result {
@@ -24440,7 +24477,7 @@ impl CodeWorkbench {
                 crate::markdown_diagrams::StandaloneDiagramEngine::for_path(&path)
                     .map(|e| e.label().to_string())
             })
-            .unwrap_or_else(|| "Diagram".to_string());
+            .unwrap_or_else(|| locale::text("Diagram", "图表", "圖表").to_string());
         let zoom_out_path = path.clone();
         let zoom_in_path = path.clone();
         let zoom_reset_path = path.clone();

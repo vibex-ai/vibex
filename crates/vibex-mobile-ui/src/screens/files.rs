@@ -1326,62 +1326,151 @@ fn file_viewer(
                             .object_fit(nsh_core::ResizeMode::Contain),
                     )
                     .into_element(),
-                FilePreviewKindView::Office(slot) => view()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .child(vibex_office_ui::render_office_workbench_with_bridge(
-                        std::sync::Arc::clone(&slot.0),
-                    ))
-                    .into_element(),
-                FilePreviewKindView::Pdf(slot) => view()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .child(crate::pdf_viewer::render_mobile_pdf_viewer(
-                        std::sync::Arc::clone(&slot.0),
-                    ))
-                    .into_element(),
-                FilePreviewKindView::Data(slot) => view()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .child(vibex_data_ui::render_data_workbench_with_bridge(
-                        std::sync::Arc::clone(&slot.0),
-                    ))
-                    .into_element(),
-                FilePreviewKindView::Archive(slot) => view()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .child(vibex_archive_ui::render_archive_workbench_with_bridge(
-                        std::sync::Arc::clone(&slot.0),
-                    ))
-                    .into_element(),
-                FilePreviewKindView::Media(slot) => view()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .child(vibex_media_ui::render_media_workbench_with_bridge(
-                        std::sync::Arc::clone(&slot.0),
-                    ))
-                    .into_element(),
-                FilePreviewKindView::Hex(slot) => view()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .child(vibex_inspect_ui::render_hex_workbench_with_bridge(
-                        std::sync::Arc::clone(&slot.0),
-                    ))
-                    .into_element(),
-                FilePreviewKindView::LogStream(slot) => view()
-                    .flex_1()
-                    .w_full()
-                    .min_h(px(0.0))
-                    .child(vibex_inspect_ui::render_log_stream_workbench_with_bridge(
-                        std::sync::Arc::clone(&slot.0),
-                    ))
-                    .into_element(),
+                FilePreviewKindView::Office(slot) => {
+                    let active_locale =
+                        vibex_nsh_ui::NshLocale::from_shared(copy::language().locale());
+                    let active_dark = theme::background().l < 0.5;
+                    let latest = slot.0.latest_snapshot();
+                    if latest.locale != active_locale || latest.dark_mode != active_dark {
+                        let mut next = (*latest).clone();
+                        next.locale = active_locale;
+                        next.dark_mode = active_dark;
+                        next.revision = next.revision.saturating_add(1);
+                        slot.0.push_snapshot(std::sync::Arc::new(next));
+                    }
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .child(vibex_office_ui::render_office_workbench_with_bridge(
+                            std::sync::Arc::clone(&slot.0),
+                        ))
+                        .into_element()
+                }
+                FilePreviewKindView::Pdf(slot) => {
+                    let active_locale =
+                        vibex_nsh_ui::NshLocale::from_shared(copy::language().locale());
+                    let active_dark = theme::background().l < 0.5;
+                    let latest = slot.0.latest_snapshot();
+                    if latest.locale != active_locale || latest.dark_mode != active_dark {
+                        let mut next = (*latest).clone();
+                        next.locale = active_locale;
+                        next.dark_mode = active_dark;
+                        next.revision = next.revision.saturating_add(1);
+                        slot.0.push_snapshot(std::sync::Arc::new(next));
+                    }
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .child(crate::pdf_viewer::render_mobile_pdf_viewer(
+                            std::sync::Arc::clone(&slot.0),
+                        ))
+                        .into_element()
+                }
+                FilePreviewKindView::Data(slot) => {
+                    let active_locale =
+                        vibex_nsh_ui::NshLocale::from_shared(copy::language().locale());
+                    let active_dark = theme::background().l < 0.5;
+                    let latest = slot.0.latest_snapshot();
+                    if latest.locale != active_locale || latest.dark_mode != active_dark {
+                        let mut next = (*latest).clone();
+                        next.locale = active_locale;
+                        next.dark_mode = active_dark;
+                        next.revision = next.revision.saturating_add(1);
+                        slot.0.push_snapshot(std::sync::Arc::new(next));
+                    }
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .child(vibex_data_ui::render_data_workbench_with_bridge(
+                            std::sync::Arc::clone(&slot.0),
+                        ))
+                        .into_element()
+                }
+                FilePreviewKindView::Archive(slot) => {
+                    let active_locale =
+                        vibex_nsh_ui::NshLocale::from_shared(copy::language().locale());
+                    let active_dark = theme::background().l < 0.5;
+                    let latest = slot.0.latest_snapshot();
+                    if latest.locale != active_locale || latest.dark_mode != active_dark {
+                        let mut next = (*latest).clone();
+                        next.locale = active_locale;
+                        next.dark_mode = active_dark;
+                        next.revision = next.revision.saturating_add(1);
+                        slot.0.push_snapshot(std::sync::Arc::new(next));
+                    }
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .child(vibex_archive_ui::render_archive_workbench_with_bridge(
+                            std::sync::Arc::clone(&slot.0),
+                        ))
+                        .into_element()
+                }
+                FilePreviewKindView::Media(slot) => {
+                    let active_locale =
+                        vibex_nsh_ui::NshLocale::from_shared(copy::language().locale());
+                    let active_dark = theme::background().l < 0.5;
+                    let latest = slot.0.latest_snapshot();
+                    if latest.locale != active_locale || latest.dark_mode != active_dark {
+                        let mut next = (*latest).clone();
+                        next.locale = active_locale;
+                        next.dark_mode = active_dark;
+                        next.revision = next.revision.saturating_add(1);
+                        slot.0.push_snapshot(std::sync::Arc::new(next));
+                    }
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .child(vibex_media_ui::render_media_workbench_with_bridge(
+                            std::sync::Arc::clone(&slot.0),
+                        ))
+                        .into_element()
+                }
+                FilePreviewKindView::Hex(slot) => {
+                    let active_locale =
+                        vibex_nsh_ui::NshLocale::from_shared(copy::language().locale());
+                    let active_dark = theme::background().l < 0.5;
+                    let latest = slot.0.latest_snapshot();
+                    if latest.locale != active_locale || latest.dark_mode != active_dark {
+                        let mut next = (*latest).clone();
+                        next.locale = active_locale;
+                        next.dark_mode = active_dark;
+                        slot.0.push_snapshot(std::sync::Arc::new(next));
+                    }
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .child(vibex_inspect_ui::render_hex_workbench_with_bridge(
+                            std::sync::Arc::clone(&slot.0),
+                        ))
+                        .into_element()
+                }
+                FilePreviewKindView::LogStream(slot) => {
+                    let active_locale =
+                        vibex_nsh_ui::NshLocale::from_shared(copy::language().locale());
+                    let active_dark = theme::background().l < 0.5;
+                    let latest = slot.0.latest_snapshot();
+                    if latest.locale != active_locale || latest.dark_mode != active_dark {
+                        let mut next = (*latest).clone();
+                        next.locale = active_locale;
+                        next.dark_mode = active_dark;
+                        slot.0.push_snapshot(std::sync::Arc::new(next));
+                    }
+                    view()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
+                        .child(vibex_inspect_ui::render_log_stream_workbench_with_bridge(
+                            std::sync::Arc::clone(&slot.0),
+                        ))
+                        .into_element()
+                }
                 FilePreviewKindView::Binary => surface::empty_state(
                     icon!("file-text"),
                     copy::text(

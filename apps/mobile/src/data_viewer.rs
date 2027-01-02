@@ -25,6 +25,8 @@ use vibex_nsh_ui::NshLocale;
 use crate::session::detach;
 
 fn push_snapshot(bridge: &DataBridge, state: &mut DataUiSnapshot) {
+    state.locale = NshLocale::from_shared(copy::language().locale());
+    state.dark_mode = theme::background().l < 0.5;
     state.revision = state.revision.saturating_add(1);
     bridge.push_snapshot(Arc::new(state.clone()));
 }

@@ -1158,4 +1158,311 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn universal_file_workbench_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        // Core UI keys across DataTable, Archive, Media, Hex, LogStream, Mobile PDF,
+        // Diagrams, Multi-Encoding, Modern Images, and Bot Live Stage Document.
+        let required_keys = [
+            "7z archive",
+            "Apache Parquet columnar file",
+            "Archive contents",
+            "Archive unavailable",
+            "Binary data",
+            "Binary file",
+            "Binary hex preview",
+            "Browse entries",
+            "Buffering",
+            "Byte Inspector",
+            "CSV export is available on Desktop",
+            "Cnt {count}",
+            "Comma (,)",
+            "Compressed",
+            "Compression",
+            "Copied diagram SVG",
+            "Copy SVG",
+            "Delimiter",
+            "Delimiter: Comma (,)",
+            "Delimiter: Pipe (|)",
+            "Delimiter: Semicolon (;)",
+            "Delimiter: Tab (\\t)",
+            "Diagram",
+            "Dispatch to chat",
+            "Dispatched notes to chat",
+            "Document",
+            "ELF 32-bit executable / shared object",
+            "ELF 64-bit executable / shared object",
+            "ELF binary",
+            "Edit cell",
+            "Edit diagram source",
+            "Empty binary file (0 B)",
+            "Empty file",
+            "Encoding",
+            "Enter a hex (0x1A0) or decimal offset",
+            "Enter a read-only SELECT query above and press Run SQL",
+            "Entries",
+            "Entry preview unavailable",
+            "Export CSV",
+            "Export SVG",
+            "Exported CSV",
+            "Exported diagram PNG",
+            "Exported diagram SVG",
+            "Extract",
+            "Extract file",
+            "Extract to workspace",
+            "Extracted {files} files ({size}) to {dir}",
+            "Extracting",
+            "FLAC lossless audio",
+            "Failed to decode binary slice: {error}",
+            "Failed to export CSV: {error}",
+            "Failed to export SVG: {error}",
+            "Failed to write PNG: {error}",
+            "Filter entries",
+            "Filter rows",
+            "Filter stream lines (case-insensitive)",
+            "First row is data",
+            "First row is header",
+            "Format",
+            "GZIP compressed stream",
+            "Head",
+            "Hex inspection task stopped unexpectedly",
+            "ISO BMFF / MP4 container",
+            "Image payload empty",
+            "Inspecting archive",
+            "JPEG image",
+            "JVM Class bytecode",
+            "Key",
+            "Line #",
+            "Loading PDF",
+            "Loading rows",
+            "Loading structured data",
+            "Log stream task stopped unexpectedly",
+            "Mach-O binary",
+            "Mono",
+            "Native media codec unavailable",
+            "No matching entries",
+            "No matching lines in scanned range",
+            "Note at current time",
+            "Notes",
+            "Nullable",
+            "OFFSET",
+            "Offset",
+            "Ogg container",
+            "Open document",
+            "Open in Hex",
+            "Open in system app",
+            "Open structured table view",
+            "PDF document",
+            "PNG image",
+            "Pin note",
+            "Pin notes along the timeline and dispatch them to chat",
+            "Pipe (|)",
+            "Playing",
+            "Preparing media stream",
+            "Preview diagram",
+            "Preview unavailable",
+            "Quote slice to AI",
+            "Quoted log lines to chat",
+            "Quoted slice to chat",
+            "Read-only",
+            "Reading binary slice",
+            "Reading entry",
+            "Rendering page",
+            "Reopen with encoding",
+            "Reset zoom to 100% (Cmd/Ctrl+0)",
+            "Row groups",
+            "Rows",
+            "Run SQL",
+            "SELECT * FROM table LIMIT 100",
+            "SQL queries are available for SQLite databases",
+            "SQLite 3 database",
+            "STREAM",
+            "Save or discard unsaved changes before reopening with another encoding",
+            "Save or discard unsaved changes before switching to Table view",
+            "Save with encoding",
+            "Schema",
+            "Schema definition",
+            "Select a workspace before inspecting binary files",
+            "Select a workspace before streaming log files",
+            "Select any file in the archive tree to inspect its contents without extracting",
+            "Semicolon (;)",
+            "Showing first 256 KB of this entry; extract to workspace to inspect the full file",
+            "Size",
+            "Stereo",
+            "Streaming bounded log window",
+            "Switch to Split or Source view to inspect and edit the diagram syntax.",
+            "System image codec unavailable",
+            "Tab (\\t)",
+            "Table",
+            "Tables & Views",
+            "Tail",
+            "Timestamp marker",
+            "Timestamp notes",
+            "Unable to open data file",
+            "Unable to play media on this host",
+            "Unable to preview PDF",
+            "Unable to render diagram preview",
+            "Uncompressed",
+            "Updating page",
+            "Viewport load failed: {error}",
+            "WAV audio",
+            "WebAssembly binary (WASM)",
+            "Windows PE / DOS executable",
+            "XZ compressed stream",
+            "ZIP container",
+            "Zoom in (Ctrl/Cmd + Wheel)",
+            "Zoom out (Ctrl/Cmd + Wheel)",
+            "Zstandard compressed stream",
+            "[line truncated at 8 KiB]",
+            "non-UTF-8",
+            "{count} ch",
+            "{rows} rows · {ms} ms",
+            "Σ {sum} · Avg {avg} · Cnt {count}",
+        ];
+        // Words or code snippets that legitimately stay identical in some Latin-script languages.
+        let allowed_cognates = [
+            "Compression",
+            "Document",
+            "Format",
+            "Mono",
+            "Notes",
+            "Nullable",
+            "OFFSET",
+            "Offset",
+            "Pipe (|)",
+            "SELECT * FROM table LIMIT 100",
+            "STREAM",
+            "Schema",
+            "Stereo",
+            "Tab (\\t)",
+            "{count} ch",
+        ];
+        let placeholders = [
+            "{files}", "{size}", "{dir}", "{error}", "{count}", "{rows}", "{ms}", "{sum}", "{avg}",
+        ];
+
+        for key in required_keys {
+            let row = crate::locale_copy::row_for(key).unwrap_or_else(|| {
+                panic!("missing locale_copy row for file workbench key {key:?}")
+            });
+            let allow_same = allowed_cognates.contains(&key);
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert!(
+                    !translated.ends_with("...") && !translated.ends_with('…'),
+                    "{key:?} must not end with ellipsis for {locale:?}: {translated:?}"
+                );
+                if !allow_same {
+                    assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                }
+                for placeholder in placeholders {
+                    if key.contains(placeholder) {
+                        assert!(
+                            translated.contains(placeholder),
+                            "{key:?} must preserve {placeholder} for {locale:?}: {translated:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn office_workbench_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let required_keys = [
+            "Reading flow",
+            "A4 pages",
+            "Slide wall",
+            "Exit show",
+            "Review stream",
+            "Send notes to chat ({n})",
+            "AI rewrite",
+            "AI polish",
+            "AI formula",
+            "AI assistant",
+            "Stage proposal",
+            "Keep tracked",
+            "New from template",
+            "Save macro-free copy",
+            "Read-only · Macro isolated",
+            "Fonts ({n})",
+            "Export slide PNG",
+            "Insert picture from workspace",
+            "Insert native PowerPoint table",
+            "Slide layout",
+            "Hide slide",
+            "Show slide",
+            "Table cell R{r}C{c}",
+            "Row {row} · {pt} pt",
+            "Column {col}",
+            "Conditional ▾",
+            "Dropdown list validation",
+            "Text to columns",
+            "Insert inline image from workspace",
+            "Header, Footer & Page Numbers",
+            "Insert Footnote / Endnote",
+            "Office background task stopped unexpectedly",
+            "Office Git diff task stopped unexpectedly",
+            "Please address these anchored review notes as lossless Office edit proposals:",
+            "Please record the following requested change as an advisory review note without altering protected OOXML structures ({code}): {message}",
+        ];
+        let placeholders = [
+            "{n}",
+            "{r}",
+            "{c}",
+            "{row}",
+            "{pt}",
+            "{col}",
+            "{code}",
+            "{message}",
+        ];
+
+        for key in required_keys {
+            let row = crate::locale_copy::row_for(key).unwrap_or_else(|| {
+                panic!("missing locale_copy row for Office workbench key {key:?}")
+            });
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert!(
+                    !translated.ends_with("...") && !translated.ends_with('…'),
+                    "{key:?} must not end with ellipsis for {locale:?}: {translated:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                for placeholder in placeholders {
+                    if key.contains(placeholder) {
+                        assert!(
+                            translated.contains(placeholder),
+                            "{key:?} must preserve {placeholder} for {locale:?}: {translated:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

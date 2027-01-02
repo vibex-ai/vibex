@@ -17,6 +17,12 @@ use vibex_nsh_ui::NshLocale;
 
 use crate::session::detach;
 
+fn push_snapshot(bridge: &HexBridge, state: &mut HexUiSnapshot) {
+    state.locale = NshLocale::from_shared(copy::language().locale());
+    state.dark_mode = theme::background().l < 0.5;
+    bridge.push_snapshot(Arc::new(state.clone()));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_mobile_hex_controller(
     file_backend: Arc<dyn FileBackend>,
@@ -85,8 +91,11 @@ pub(crate) fn spawn_mobile_hex_controller(
                             state.phase = HexContentPhase::Ready;
                         }
                         Err(err) => {
-                            state.phase = HexContentPhase::Error(format!(
-                                "Failed to decode binary slice: {err}"
+                            state.phase = HexContentPhase::Error(copy::fill(
+                                "Failed to decode binary slice: {error}",
+                                "解码二进制切片失败：{error}",
+                                "解碼二進位切片失敗：{error}",
+                                &[("error", err.to_string())],
                             ));
                         }
                     },
@@ -108,7 +117,7 @@ pub(crate) fn spawn_mobile_hex_controller(
             return;
         }
         apply_slice(&mut state, first, 0);
-        bridge.push_snapshot(Arc::new(state.clone()));
+        push_snapshot(&bridge, &mut state);
 
         while let Some(cmd) = cmd_rx.next().await {
             if !alive.get() || file_read_run.get() != run_id {
@@ -118,7 +127,7 @@ pub(crate) fn spawn_mobile_hex_controller(
             match cmd {
                 HexUiCommand::FirstPage => {
                     state.phase = HexContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res = fetch_slice(
                         &file_backend,
                         &workspace_id,
@@ -128,12 +137,12 @@ pub(crate) fn spawn_mobile_hex_controller(
                     )
                     .await;
                     apply_slice(&mut state, res, 0);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 HexUiCommand::PrevPage => {
                     let target = state.offset.saturating_sub(page);
                     state.phase = HexContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res = fetch_slice(
                         &file_backend,
                         &workspace_id,
@@ -143,13 +152,13 @@ pub(crate) fn spawn_mobile_hex_controller(
                     )
                     .await;
                     apply_slice(&mut state, res, 0);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 HexUiCommand::NextPage => {
                     let next = state.offset.saturating_add(page);
                     if next < state.total_size {
                         state.phase = HexContentPhase::Loading;
-                        bridge.push_snapshot(Arc::new(state.clone()));
+                        push_snapshot(&bridge, &mut state);
                         let res = fetch_slice(
                             &file_backend,
                             &workspace_id,
@@ -159,14 +168,14 @@ pub(crate) fn spawn_mobile_hex_controller(
                         )
                         .await;
                         apply_slice(&mut state, res, 0);
-                        bridge.push_snapshot(Arc::new(state.clone()));
+                        push_snapshot(&bridge, &mut state);
                     }
                 }
                 HexUiCommand::LastPage => {
                     if state.total_size > 0 {
                         let target = (state.total_size.saturating_sub(1) / page) * page;
                         state.phase = HexContentPhase::Loading;
-                        bridge.push_snapshot(Arc::new(state.clone()));
+                        push_snapshot(&bridge, &mut state);
                         let res = fetch_slice(
                             &file_backend,
                             &workspace_id,
@@ -176,7 +185,7 @@ pub(crate) fn spawn_mobile_hex_controller(
                         )
                         .await;
                         apply_slice(&mut state, res, 0);
-                        bridge.push_snapshot(Arc::new(state.clone()));
+                        push_snapshot(&bridge, &mut state);
                     }
                 }
                 HexUiCommand::JumpToOffset(raw) => {
@@ -193,12 +202,12 @@ pub(crate) fn spawn_mobile_hex_controller(
                         )
                         .await;
                         apply_slice(&mut state, res, rel);
-                        bridge.push_snapshot(Arc::new(state.clone()));
+                        push_snapshot(&bridge, &mut state);
                     }
                 }
                 HexUiCommand::SelectByte(rel) => {
                     state.selected_rel = rel.min(state.bytes.len().saturating_sub(1));
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 HexUiCommand::StepByte(delta) => {
                     state.selected_rel = if delta < 0 {
@@ -211,30 +220,30 @@ pub(crate) fn spawn_mobile_hex_controller(
                             .saturating_add(delta as usize)
                             .min(state.bytes.len().saturating_sub(1))
                     };
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 HexUiCommand::ToggleInspector => {
                     state.inspector_open = !state.inspector_open;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 HexUiCommand::SetZoom(zoom) => {
                     state.zoom_percent = clamp_inspect_zoom(zoom);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 HexUiCommand::ResetZoom => {
                     state.zoom_percent = 100;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 HexUiCommand::QuoteSelection => {
                     on_quote_to_composer(state.active_anchor());
                 }
                 HexUiCommand::DismissNotice => {
                     state.notice = None;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 HexUiCommand::Retry => {
                     state.phase = HexContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res = fetch_slice(
                         &file_backend,
                         &workspace_id,
@@ -245,7 +254,7 @@ pub(crate) fn spawn_mobile_hex_controller(
                     .await;
                     let keep_sel = state.selected_rel;
                     apply_slice(&mut state, res, keep_sel);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 HexUiCommand::OpenInSystemApp => {}
             }

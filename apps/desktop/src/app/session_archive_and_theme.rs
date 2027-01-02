@@ -6896,6 +6896,9 @@ impl VibexWorkbench {
         });
         self.usage_view.update(cx, |_, cx| cx.notify());
         self.forge_hub_view.update(cx, |_, cx| cx.notify());
+        if let Some((_, _, doc)) = self.bot_shell.stage_manager.docked_document.as_ref() {
+            doc.notify_locale_changed(cx);
+        }
     }
 
     pub(in crate::app) fn set_window_scale_percent(

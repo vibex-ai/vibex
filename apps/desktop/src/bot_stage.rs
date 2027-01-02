@@ -201,6 +201,19 @@ impl BotDockedDocument {
         }
     }
 
+    pub(in crate::app) fn notify_locale_changed(&self, cx: &mut App) {
+        match self {
+            Self::Office(s) => s.update(cx, |_, cx| cx.notify()),
+            Self::Pdf(s) => s.update(cx, |_, cx| cx.notify()),
+            Self::PdfPending(_) => {}
+            Self::Data(s) => s.update(cx, |_, cx| cx.notify()),
+            Self::Archive(s) => s.update(cx, |_, cx| cx.notify()),
+            Self::Media(s) => s.update(cx, |_, cx| cx.notify()),
+            Self::Hex(s) => s.update(cx, |_, cx| cx.notify()),
+            Self::LogStream(s) => s.update(cx, |_, cx| cx.notify()),
+        }
+    }
+
     pub(super) fn render_element(&self) -> AnyElement {
         match self {
             Self::Office(s) => s.clone().into_any_element(),

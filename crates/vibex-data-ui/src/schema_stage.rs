@@ -58,17 +58,17 @@ pub(crate) fn render_schema_stage(
     if let Some(enc) = doc.encoding {
         summary_cards = summary_cards.child(meta_card(
             locale.tr("Encoding", "编码", "編碼"),
-            format!("{enc:?}"),
+            crate::data_encoding_label(enc, locale).to_string(),
             theme,
         ));
     }
     if let Some(delim) = doc.delimiter {
         let label = match delim {
-            ',' => "Comma (,)",
-            '\t' => "Tab (\\t)",
-            ';' => "Semicolon (;)",
-            '|' => "Pipe (|)",
-            _ => "Custom",
+            ',' => locale.tr("Comma (,)", "逗号 (,)", "逗號 (,)"),
+            '\t' => locale.tr("Tab (\\t)", "制表符 (\\t)", "定位字元 (\\t)"),
+            ';' => locale.tr("Semicolon (;)", "分号 (;)", "分號 (;)"),
+            '|' => locale.tr("Pipe (|)", "竖线 (|)", "直線 (|)"),
+            _ => locale.tr("Custom", "自定义", "自訂"),
         };
         summary_cards = summary_cards.child(meta_card(
             locale.tr("Delimiter", "分隔符", "分隔符"),

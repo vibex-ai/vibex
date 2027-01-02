@@ -53,7 +53,11 @@ impl LogStreamDriver {
                 req.workspace_id = workspace_id.ok_or_else(|| {
                     BackendError::unsupported(
                         "workspace_not_selected",
-                        "select a workspace before streaming log files",
+                        locale::text(
+                            "Select a workspace before streaming log files",
+                            "流式查看日志文件前请先选择工作区",
+                            "串流檢視日誌檔案前請先選擇工作區",
+                        ),
                     )
                 })?;
                 facade.file().read_file_lines_window(req).await
@@ -238,7 +242,12 @@ impl LogStreamSurface {
                     }
                     Err(_) => {
                         this.phase = LogStreamContentPhase::Error(
-                            "Log stream task stopped unexpectedly".to_string(),
+                            locale::text(
+                                "Log stream task stopped unexpectedly",
+                                "日志流任务意外中断",
+                                "日誌串流任務意外中斷",
+                            )
+                            .to_string(),
                         );
                     }
                 }

@@ -439,7 +439,12 @@ impl DataSurface {
                         this.notice = Some(format!("{}: {}", err.code, err.message));
                     }
                     Err(err) => {
-                        this.notice = Some(format!("Viewport load failed: {err}"));
+                        this.notice = Some(locale::text_filled(
+                            "Viewport load failed: {error}",
+                            "视口加载失败：{error}",
+                            "檢視區載入失敗：{error}",
+                            &[("error", err.to_string())],
+                        ));
                     }
                 }
                 this.mark_dirty(cx);
@@ -644,7 +649,12 @@ impl DataSurface {
                         );
                     }
                     Err(err) => {
-                        this.notice = Some(format!("Failed to export CSV: {err}"));
+                        this.notice = Some(locale::text_filled(
+                            "Failed to export CSV: {error}",
+                            "导出 CSV 失败：{error}",
+                            "匯出 CSV 失敗：{error}",
+                            &[("error", err.to_string())],
+                        ));
                     }
                 }
                 this.mark_dirty(cx);

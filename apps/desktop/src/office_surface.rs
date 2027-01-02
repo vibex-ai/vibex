@@ -1395,7 +1395,12 @@ impl OfficeSurface {
                     Err(_) => {
                         this.phase = OfficeContentPhase::Error {
                             code: "office_task_cancelled".to_owned(),
-                            message: "Office background task stopped unexpectedly".to_owned(),
+                            message: locale::text(
+                                "Office background task stopped unexpectedly",
+                                "办公文档后台任务意外停止",
+                                "辦公文件背景任務意外停止",
+                            )
+                            .to_owned(),
                         };
                     }
                 }
@@ -1567,7 +1572,12 @@ impl OfficeSurface {
                     Err(_) => {
                         this.phase = OfficeContentPhase::Error {
                             code: "office_diff_cancelled".to_owned(),
-                            message: "Office Git diff task stopped unexpectedly".to_owned(),
+                            message: locale::text(
+                                "Office Git diff task stopped unexpectedly",
+                                "办公文档 Git 差异任务意外停止",
+                                "辦公文件 Git 差異任務意外停止",
+                            )
+                            .to_owned(),
                         };
                     }
                 }
@@ -2014,8 +2024,16 @@ impl OfficeSurface {
                         .format_context_chip(refusal.anchor.as_deref())
                         .unwrap_or_else(|| self.display_title.clone());
                     let prompt = format!(
-                        "{chip}\nPlease record the following requested change as an advisory review note without altering protected OOXML structures ({}): {}",
-                        refusal.code, refusal.message
+                        "{chip}\n{}",
+                        locale::text_filled(
+                            "Please record the following requested change as an advisory review note without altering protected OOXML structures ({code}): {message}",
+                            "请将以下修改建议记录为审阅批注，不要改动受保护的 OOXML 结构（{code}）：{message}",
+                            "請將以下修改建議記錄為審閱註解，不要更動受保護的 OOXML 結構（{code}）：{message}",
+                            &[
+                                ("code", refusal.code.clone()),
+                                ("message", refusal.message.clone()),
+                            ],
+                        )
                     );
                     cx.emit(OfficeSurfaceEvent::AskAgentToEdit {
                         workspace_id: self.workspace_id.clone(),

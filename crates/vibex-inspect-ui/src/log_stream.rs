@@ -276,7 +276,7 @@ fn render_top_bar(
                 .flex_row()
                 .items_center()
                 .child(
-                    text("STREAM")
+                    text(loc.tr("STREAM", "流式日志", "串流日誌"))
                         .text_size(px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .font_family(SharedString::from("monospace"))
@@ -303,7 +303,7 @@ fn render_top_bar(
                 .flex_row()
                 .items_center()
                 .child(
-                    text(encoding_label(snap.encoding))
+                    text(encoding_label(snap.encoding, loc))
                         .text_size(px(10.0))
                         .text_color(base.fg_muted),
                 ),
@@ -661,7 +661,15 @@ fn render_stage(
 
                 let b_sel = Arc::clone(&bridge);
                 let display_line = if line.truncated {
-                    format!("{} [line truncated at 8 KiB]", line.text)
+                    format!(
+                        "{} {}",
+                        line.text,
+                        loc.tr(
+                            "[line truncated at 8 KiB]",
+                            "[行已截断至 8 KiB]",
+                            "[行已截斷至 8 KiB]",
+                        )
+                    )
                 } else {
                     line.text.clone()
                 };
@@ -827,7 +835,7 @@ fn is_warn_line(text: &str) -> bool {
     text.contains(" WARN ") || text.contains("[WARN]") || text.starts_with("WARN")
 }
 
-fn encoding_label(enc: FileEncoding) -> &'static str {
+fn encoding_label(enc: FileEncoding, loc: NshLocale) -> &'static str {
     match enc {
         FileEncoding::Utf8 => "UTF-8",
         FileEncoding::Utf8Bom => "UTF-8 BOM",
@@ -839,7 +847,7 @@ fn encoding_label(enc: FileEncoding) -> &'static str {
         FileEncoding::EucKr => "EUC-KR",
         FileEncoding::Windows1252 => "Win-1252",
         FileEncoding::Latin1 => "Latin-1",
-        FileEncoding::Binary => "Binary",
+        FileEncoding::Binary => loc.tr("Binary", "二进制", "二進位"),
     }
 }
 

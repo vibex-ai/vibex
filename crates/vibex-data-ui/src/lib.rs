@@ -20,9 +20,9 @@ use std::sync::Arc;
 use futures_util::StreamExt as _;
 use nsh_base::button;
 use nsh_core::prelude::*;
-use vibex_core::{DataRelationKind, DataSourceFormat};
+use vibex_core::{DataRelationKind, DataSourceFormat, FileEncoding};
 use vibex_nsh_ui::{
-    bottom_sheet_drawer, icons,
+    NshLocale, bottom_sheet_drawer, icons,
     workbench::{
         COMPACT_BREAKPOINT, LEFT_ISLAND_W, SpatialWorkbenchTheme, ai_pod_button,
         bottom_floating_dock_frame, floating_island_frame, floating_pod_shell, pod_icon_btn,
@@ -672,14 +672,23 @@ fn render_bottom_dock(
 
     let stats_text = snap.selection_stats.as_ref().and_then(|st| {
         if let (Some(sum), Some(avg)) = (st.sum, st.average) {
-            Some(format!(
-                "Σ {} · Avg {} · Cnt {}",
-                format_compact_number(sum),
-                format_compact_number(avg),
-                st.count
+            Some(locale.tr_fmt(
+                "Σ {sum} · Avg {avg} · Cnt {count}",
+                "Σ {sum} · 均值 {avg} · 计数 {count}",
+                "Σ {sum} · 均值 {avg} · 計數 {count}",
+                &[
+                    ("sum", format_compact_number(sum)),
+                    ("avg", format_compact_number(avg)),
+                    ("count", st.count.to_string()),
+                ],
             ))
         } else if st.count > 0 {
-            Some(format!("Cnt {}", st.count))
+            Some(locale.tr_fmt(
+                "Cnt {count}",
+                "计数 {count}",
+                "計數 {count}",
+                &[("count", st.count.to_string())],
+            ))
         } else {
             None
         }
@@ -736,9 +745,9 @@ fn render_bottom_dock(
         if let Some(comp) = d.compression.as_deref() {
             Some(comp.to_string())
         } else if let Some(enc) = d.encoding {
-            Some(format!("{enc:?}"))
+            Some(data_encoding_label(enc, locale).to_string())
         } else if !d.editable {
-            Some("RO".to_string())
+            Some(locale.tr("Read-only", "只读", "唯讀").to_string())
         } else {
             None
         }
@@ -811,10 +820,38 @@ fn render_more_popover(
         ));
 
         for (delim, label) in [
-            (',', "Delimiter: Comma (,)"),
-            ('\t', "Delimiter: Tab (\\t)"),
-            (';', "Delimiter: Semicolon (;)"),
-            ('|', "Delimiter: Pipe (|)"),
+            (
+                ',',
+                locale.tr(
+                    "Delimiter: Comma (,)",
+                    "分隔符：逗号 (,)",
+                    "分隔符：逗號 (,)",
+                ),
+            ),
+            (
+                '\t',
+                locale.tr(
+                    "Delimiter: Tab (\\t)",
+                    "分隔符：制表符 (\\t)",
+                    "分隔符：定位字元 (\\t)",
+                ),
+            ),
+            (
+                ';',
+                locale.tr(
+                    "Delimiter: Semicolon (;)",
+                    "分隔符：分号 (;)",
+                    "分隔符：分號 (;)",
+                ),
+            ),
+            (
+                '|',
+                locale.tr(
+                    "Delimiter: Pipe (|)",
+                    "分隔符：竖线 (|)",
+                    "分隔符：直線 (|)",
+                ),
+            ),
         ] {
             let b_d = Arc::clone(&bridge);
             card = card.child(popover_item_btn(label, theme, move || {
@@ -855,4 +892,20 @@ fn render_more_popover(
         .right(px(12.0))
         .child(card)
         .into_element()
+}
+
+pub(crate) fn data_encoding_label(enc: FileEncoding, locale: NshLocale) -> &'static str {
+    match enc {
+        FileEncoding::Utf8 => "UTF-8",
+        FileEncoding::Utf8Bom => "UTF-8 BOM",
+        FileEncoding::Utf16Le => "UTF-16 LE",
+        FileEncoding::Utf16Be => "UTF-16 BE",
+        FileEncoding::Gb18030 => "GB18030",
+        FileEncoding::Big5 => "Big5",
+        FileEncoding::ShiftJis => "Shift-JIS",
+        FileEncoding::EucKr => "EUC-KR",
+        FileEncoding::Windows1252 => "Windows-1252",
+        FileEncoding::Latin1 => "Latin-1",
+        FileEncoding::Binary => locale.tr("Binary", "二进制", "二進位"),
+    }
 }

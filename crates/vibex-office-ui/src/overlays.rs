@@ -281,25 +281,45 @@ pub fn render_floating_ai_popover(
         OfficeEngineFamily::Pptx => [
             (
                 locale.tr("Sharpen copy", "精炼幻灯片表达", "精煉投影片表達"),
-                "请精炼当前幻灯片文案，突出核心战略论点并保持原有版式层次。",
+                locale.tr(
+                    "Refine the current slide copy to highlight the core strategic takeaway while preserving the existing layout hierarchy.",
+                    "请精炼当前幻灯片文案，突出核心战略论点并保持原有版式层次。",
+                    "請精煉目前投影片文案，突顯核心策略論點並保留原有版面層次。",
+                ),
             ),
             (
                 locale.tr("Executive bullets", "提炼管理层要点", "提煉管理層要點"),
-                "请将当前页内容重组为 3 条高密度管理决策要点。",
+                locale.tr(
+                    "Reorganize the current slide into 3 concise, decision-oriented executive bullets.",
+                    "请将当前页内容重组为 3 条高密度管理决策要点。",
+                    "請將目前頁內容重組為 3 條高密度管理決策要點。",
+                ),
             ),
             (
                 locale.tr("Draft speaker notes", "补全演讲备注", "補全講者備忘稿"),
-                "请根据当前幻灯片内容生成自然专业的演讲者串词备注。",
+                locale.tr(
+                    "Draft natural, professional speaker notes for the current slide.",
+                    "请根据当前幻灯片内容生成自然专业的演讲者串词备注。",
+                    "請根據目前投影片內容產生自然專業的講者串詞備忘稿。",
+                ),
             ),
         ],
         OfficeEngineFamily::Xlsx | OfficeEngineFamily::OdsReadOnly => [
             (
                 locale.tr("Write formula", "生成汇总公式", "產生彙總公式"),
-                "请为当前选区编写无损统计/汇总公式并实时重算。",
+                locale.tr(
+                    "Write lossless summary or statistical formulas for the current selection and recalculate.",
+                    "请为当前选区编写无损统计/汇总公式并实时重算。",
+                    "請為目前選取範圍撰寫無損統計／彙總公式並即時重算。",
+                ),
             ),
             (
                 locale.tr("Spot anomalies", "排查异常数据", "排查異常資料"),
-                "请分析当前工作表选区的数值分布与潜在异常项。",
+                locale.tr(
+                    "Analyze the value distribution in the current worksheet selection and flag potential anomalies.",
+                    "请分析当前工作表选区的数值分布与潜在异常项。",
+                    "請分析目前工作表選取範圍的數值分布與潛在異常項目。",
+                ),
             ),
             (
                 locale.tr(
@@ -307,21 +327,37 @@ pub fn render_floating_ai_popover(
                     "规范数值与表头格式",
                     "規範數值與表頭格式",
                 ),
-                "请规范当前表格区域的表头样式、货币千分位与对齐方式。",
+                locale.tr(
+                    "Standardize header styles, currency/thousand separators, and alignment in the current table range.",
+                    "请规范当前表格区域的表头样式、货币千分位与对齐方式。",
+                    "請規範目前表格區域的標題樣式、貨幣千分位與對齊方式。",
+                ),
             ),
         ],
         _ => [
             (
                 locale.tr("Polish tone", "专业润色措辞", "專業潤飾措辭"),
-                "请在保持原意与格式结构不变的前提下润色当前段落表述。",
+                locale.tr(
+                    "Polish the wording of the current paragraph while keeping the original meaning and formatting structure intact.",
+                    "请在保持原意与格式结构不变的前提下润色当前段落表述。",
+                    "請在保持原意與格式結構不變的前提下潤飾目前段落表述。",
+                ),
             ),
             (
                 locale.tr("Tighten length", "压缩精简篇幅", "壓縮精簡篇幅"),
-                "请将当前内容精简 30%，保留关键约束与执行细节。",
+                locale.tr(
+                    "Tighten the current content by about 30% while keeping key constraints and execution details.",
+                    "请将当前内容精简 30%，保留关键约束与执行细节。",
+                    "請將目前內容精簡 30%，保留關鍵限制與執行細節。",
+                ),
             ),
             (
                 locale.tr("Check consistency", "审查前后一致性", "審查前後一致性"),
-                "请检查当前章节术语、数据与上下文是否存在矛盾或遗漏。",
+                locale.tr(
+                    "Check the current section for contradictions or omissions in terminology, numbers, and context.",
+                    "请检查当前章节术语、数据与上下文是否存在矛盾或遗漏。",
+                    "請檢查目前章節術語、數據與上下文是否存在矛盾或遺漏。",
+                ),
             ),
         ],
     };

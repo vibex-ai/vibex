@@ -5359,13 +5359,18 @@ fn mount_persistent_data_table(
                         .items_center()
                         .child(
                             text(move || {
+                                let loc = effective_snap.get().locale;
                                 active_row_resize
                                     .get()
                                     .map(|r| {
-                                        format!(
-                                            "Row {} · {} pt",
-                                            r.excel_row + 1,
-                                            r.current_pt.round() as i32
+                                        loc.tr_fmt(
+                                            "Row {row} · {pt} pt",
+                                            "第 {row} 行 · {pt} pt",
+                                            "第 {row} 列 · {pt} pt",
+                                            &[
+                                                ("row", (r.excel_row + 1).to_string()),
+                                                ("pt", (r.current_pt.round() as i32).to_string()),
+                                            ],
                                         )
                                     })
                                     .unwrap_or_default()

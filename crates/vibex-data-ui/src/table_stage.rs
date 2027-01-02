@@ -254,7 +254,13 @@ pub(crate) fn render_data_subheader(
         let has_result = snap.sql_result.is_some();
         let timing_label = snap.sql_result.as_ref().map(|r| {
             let trunc = if r.truncated { "+" } else { "" };
-            format!("{}{trunc} rows · {} ms", r.row_count, r.elapsed_ms)
+            let rows = format!("{}{trunc}", r.row_count);
+            locale.tr_fmt(
+                "{rows} rows · {ms} ms",
+                "{rows} 行 · {ms} ms",
+                "{rows} 列 · {ms} ms",
+                &[("rows", rows), ("ms", r.elapsed_ms.to_string())],
+            )
         });
         return view()
             .w_full()

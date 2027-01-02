@@ -23,7 +23,7 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 use vibex_core::{ArchiveEntryKind, ArchiveEntryMeta, ArchiveEntryPreviewKind, FileEncoding};
 use vibex_nsh_ui::{
-    NshTheme, bottom_sheet_drawer, icons,
+    NshLocale, NshTheme, bottom_sheet_drawer, icons,
     theme::with_alpha,
     workbench::{
         COMPACT_BREAKPOINT, FLOATING_BOTTOM_CLEARANCE, FLOATING_EDGE_INSET, SpatialWorkbenchTheme,
@@ -763,7 +763,7 @@ fn render_entry_preview_card(
                 .rounded(px(5.0))
                 .bg(theme.sub_well_bg)
                 .child(
-                    text(encoding_label(enc))
+                    text(encoding_label(enc, loc))
                         .text_size(px(10.0))
                         .text_color(base.fg_secondary),
                 ),
@@ -1050,7 +1050,7 @@ fn info_card(
         .into_element()
 }
 
-fn encoding_label(enc: FileEncoding) -> &'static str {
+fn encoding_label(enc: FileEncoding, loc: NshLocale) -> &'static str {
     match enc {
         FileEncoding::Utf8 => "UTF-8",
         FileEncoding::Utf8Bom => "UTF-8 BOM",
@@ -1062,7 +1062,7 @@ fn encoding_label(enc: FileEncoding) -> &'static str {
         FileEncoding::EucKr => "EUC-KR",
         FileEncoding::Windows1252 => "Windows-1252",
         FileEncoding::Latin1 => "Latin-1",
-        FileEncoding::Binary => "Binary",
+        FileEncoding::Binary => loc.tr("Binary", "二进制", "二進位"),
     }
 }
 

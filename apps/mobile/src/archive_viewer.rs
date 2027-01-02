@@ -19,6 +19,8 @@ use vibex_nsh_ui::NshLocale;
 use crate::session::detach;
 
 fn push_snapshot(bridge: &ArchiveBridge, state: &mut ArchiveUiSnapshot) {
+    state.locale = NshLocale::from_shared(copy::language().locale());
+    state.dark_mode = theme::background().l < 0.5;
     state.revision = state.revision.saturating_add(1);
     bridge.push_snapshot(Arc::new(state.clone()));
 }
@@ -220,11 +222,15 @@ pub(crate) fn spawn_mobile_archive_controller(
                     state.extracting = false;
                     match res {
                         Ok(Ok(out)) => {
-                            state.notice = Some(format!(
-                                "{} ({}) -> {}",
-                                out.extracted_files,
-                                format_human_bytes(out.extracted_bytes),
-                                out.destination_dir
+                            state.notice = Some(copy::fill(
+                                "Extracted {files} files ({size}) to {dir}",
+                                "已解压 {files} 个文件（{size}）到 {dir}",
+                                "已解壓 {files} 個檔案（{size}）至 {dir}",
+                                &[
+                                    ("files", out.extracted_files.to_string()),
+                                    ("size", format_human_bytes(out.extracted_bytes)),
+                                    ("dir", out.destination_dir),
+                                ],
                             ));
                         }
                         Ok(Err(err)) => {

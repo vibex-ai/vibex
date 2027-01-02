@@ -24,6 +24,8 @@ use vibex_remote_client::RemoteMediaLoopbackProxy;
 use crate::session::detach;
 
 fn push_snapshot(bridge: &MediaBridge, state: &mut MediaUiSnapshot) {
+    state.locale = NshLocale::from_shared(copy::language().locale());
+    state.dark_mode = theme::background().l < 0.5;
     state.revision = state.revision.saturating_add(1);
     bridge.push_snapshot(Arc::new(state.clone()));
 }

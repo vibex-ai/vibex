@@ -16,6 +16,12 @@ use vibex_nsh_ui::NshLocale;
 
 use crate::session::detach;
 
+fn push_snapshot(bridge: &LogStreamBridge, state: &mut LogStreamUiSnapshot) {
+    state.locale = NshLocale::from_shared(copy::language().locale());
+    state.dark_mode = theme::background().l < 0.5;
+    bridge.push_snapshot(Arc::new(state.clone()));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_mobile_log_stream_controller(
     file_backend: Arc<dyn FileBackend>,
@@ -113,7 +119,7 @@ pub(crate) fn spawn_mobile_log_stream_controller(
             return;
         }
         apply_window(&mut state, first);
-        bridge.push_snapshot(Arc::new(state.clone()));
+        push_snapshot(&bridge, &mut state);
 
         let step = FILE_LINES_WINDOW_DEFAULT_LINES as u64;
         while let Some(cmd) = cmd_rx.next().await {
@@ -123,7 +129,7 @@ pub(crate) fn spawn_mobile_log_stream_controller(
             match cmd {
                 LogStreamUiCommand::JumpHead => {
                     state.phase = LogStreamContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res = fetch_window(
                         &file_backend,
                         &workspace_id,
@@ -134,22 +140,22 @@ pub(crate) fn spawn_mobile_log_stream_controller(
                     )
                     .await;
                     apply_window(&mut state, res);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::JumpTail => {
                     state.filter_query.clear();
                     state.phase = LogStreamContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res =
                         fetch_window(&file_backend, &workspace_id, &relative_path, 1, true, "")
                             .await;
                     apply_window(&mut state, res);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::PrevWindow => {
                     let target = state.start_line.saturating_sub(step).max(1);
                     state.phase = LogStreamContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res = fetch_window(
                         &file_backend,
                         &workspace_id,
@@ -160,13 +166,13 @@ pub(crate) fn spawn_mobile_log_stream_controller(
                     )
                     .await;
                     apply_window(&mut state, res);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::NextWindow => {
                     if state.has_more {
                         let target = state.end_line.saturating_add(1);
                         state.phase = LogStreamContentPhase::Loading;
-                        bridge.push_snapshot(Arc::new(state.clone()));
+                        push_snapshot(&bridge, &mut state);
                         let res = fetch_window(
                             &file_backend,
                             &workspace_id,
@@ -177,12 +183,12 @@ pub(crate) fn spawn_mobile_log_stream_controller(
                         )
                         .await;
                         apply_window(&mut state, res);
-                        bridge.push_snapshot(Arc::new(state.clone()));
+                        push_snapshot(&bridge, &mut state);
                     }
                 }
                 LogStreamUiCommand::JumpToLine(line) => {
                     state.phase = LogStreamContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res = fetch_window(
                         &file_backend,
                         &workspace_id,
@@ -193,12 +199,12 @@ pub(crate) fn spawn_mobile_log_stream_controller(
                     )
                     .await;
                     apply_window(&mut state, res);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::ApplyFilter(query) => {
                     state.filter_query = query.trim().to_string();
                     state.phase = LogStreamContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res = fetch_window(
                         &file_backend,
                         &workspace_id,
@@ -209,12 +215,12 @@ pub(crate) fn spawn_mobile_log_stream_controller(
                     )
                     .await;
                     apply_window(&mut state, res);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::ClearFilter => {
                     state.filter_query.clear();
                     state.phase = LogStreamContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res = fetch_window(
                         &file_backend,
                         &workspace_id,
@@ -225,7 +231,7 @@ pub(crate) fn spawn_mobile_log_stream_controller(
                     )
                     .await;
                     apply_window(&mut state, res);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::SelectLine(line_no) => {
                     match (state.selected_start_line, state.selected_end_line) {
@@ -238,11 +244,11 @@ pub(crate) fn spawn_mobile_log_stream_controller(
                             state.selected_end_line = Some(line_no);
                         }
                     }
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::Refresh | LogStreamUiCommand::Retry => {
                     state.phase = LogStreamContentPhase::Loading;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                     let res = fetch_window(
                         &file_backend,
                         &workspace_id,
@@ -253,22 +259,22 @@ pub(crate) fn spawn_mobile_log_stream_controller(
                     )
                     .await;
                     apply_window(&mut state, res);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::SetZoom(zoom) => {
                     state.zoom_percent = clamp_inspect_zoom(zoom);
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::ResetZoom => {
                     state.zoom_percent = 100;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::QuoteSelection => {
                     on_quote_to_composer(state.active_anchor());
                 }
                 LogStreamUiCommand::DismissNotice => {
                     state.notice = None;
-                    bridge.push_snapshot(Arc::new(state.clone()));
+                    push_snapshot(&bridge, &mut state);
                 }
                 LogStreamUiCommand::OpenInSystemApp => {}
             }

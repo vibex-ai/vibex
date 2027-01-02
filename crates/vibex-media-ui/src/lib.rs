@@ -264,8 +264,18 @@ fn mount_media_workbench_tree(
                         .data
                         .get("message")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("Unable to play media on this host")
-                        .to_string();
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            snapshot_sig
+                                .get_untracked()
+                                .locale
+                                .tr(
+                                    "Unable to play media on this host",
+                                    "无法在本机播放该媒体",
+                                    "無法在本機播放該媒體",
+                                )
+                                .to_string()
+                        });
                     paused.set(true);
                     buffering.set(false);
                     player_error.set(Some((code, message)));
@@ -872,7 +882,12 @@ fn render_stage_overlay(
             specs.push(match ch {
                 1 => loc.tr("Mono", "单声道", "單聲道").to_string(),
                 2 => loc.tr("Stereo", "立体声", "立體聲").to_string(),
-                n => format!("{n} ch"),
+                n => loc.tr_fmt(
+                    "{count} ch",
+                    "{count} 声道",
+                    "{count} 聲道",
+                    &[("count", n.to_string())],
+                ),
             });
         }
         if let Some(br) = doc.metadata.bitrate_kbps {

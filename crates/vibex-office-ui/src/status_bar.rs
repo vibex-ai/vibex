@@ -258,7 +258,7 @@ fn render_left_sheet_capsule(
                     .child(
                         input()
                             .value(move || sheet_rename_draft.get())
-                            .placeholder("Sheet")
+                            .placeholder(locale.tr("Sheet", "工作表", "工作表"))
                             .placeholder_color(base.fg_muted)
                             .caret_color(base.primary)
                             .text_size(px(11.5))
@@ -968,10 +968,15 @@ fn render_edit_mode_pod(
                     snap.busy,
                     theme,
                     move || {
+                        let seed = locale.tr(
+                            "Enter title or key points",
+                            "输入标题或要点",
+                            "輸入標題或要點",
+                        );
                         b_tb.send(OfficeUiCommand::ApplyEdits(vec![
                             OfficeEditOperation::PptxAddTextBox {
                                 slide_index: slide_idx,
-                                text: "输入标题或要点".to_owned(),
+                                text: seed.to_owned(),
                             },
                         ]));
                     },
@@ -2540,11 +2545,12 @@ pub fn render_dock_popover_overlay(
                     locale.tr("New paragraph", "插入新段落", "插入新段落"),
                     theme,
                     move || {
+                        let seed = locale.tr("New paragraph text", "新段落内容", "新段落內容");
                         dock_popover.set(OfficeDockPopover::None);
                         b_para.send(OfficeUiCommand::ApplyEdits(vec![
                             OfficeEditOperation::DocxInsertParagraph {
                                 after_anchor: a_para.clone(),
-                                text: "新段落内容".to_owned(),
+                                text: seed.to_owned(),
                                 style_id: None,
                             },
                         ]));
@@ -5015,13 +5021,20 @@ pub fn render_dock_popover_overlay(
 
             let mut quick_row = view().w_full().flex_row().flex_wrap().gap(px(4.0));
             for (preset_val, lbl) in [
-                ("是, 否", locale.tr("Yes/No", "是 / 否", "是 / 否")),
                 (
-                    "待办, 进行中, 已完成",
+                    locale.tr("Yes, No", "是, 否", "是, 否"),
+                    locale.tr("Yes/No", "是 / 否", "是 / 否"),
+                ),
+                (
+                    locale.tr(
+                        "To do, In progress, Done",
+                        "待办, 进行中, 已完成",
+                        "待辦, 進行中, 已完成",
+                    ),
                     locale.tr("Status", "任务状态", "任務狀態"),
                 ),
                 (
-                    "高, 中, 低",
+                    locale.tr("High, Medium, Low", "高, 中, 低", "高, 中, 低"),
                     locale.tr("Priority", "高 / 中 / 低", "高 / 中 / 低"),
                 ),
             ] {
@@ -5833,25 +5846,25 @@ pub fn render_dock_popover_overlay(
             for (preset, text_seed, fill_opt, label) in [
                 (
                     "roundRect",
-                    Some("核心结论"),
+                    Some(locale.tr("Key takeaway", "核心结论", "核心結論")),
                     Some("#EEF2FF"),
                     locale.tr("Rounded card", "圆角卡片矩形", "圓角卡片矩形"),
                 ),
                 (
                     "rect",
-                    Some("模块标题"),
+                    Some(locale.tr("Section title", "模块标题", "模組標題")),
                     Some("#EEF2FF"),
                     locale.tr("Rectangle", "标准矩形", "標準矩形"),
                 ),
                 (
                     "ellipse",
-                    Some("重点"),
+                    Some(locale.tr("Highlight", "重点", "重點")),
                     Some("#FEF3C7"),
                     locale.tr("Ellipse badge", "椭圆节点", "橢圓節點"),
                 ),
                 (
                     "rightArrow",
-                    Some("演进方向"),
+                    Some(locale.tr("Next step", "演进方向", "演進方向")),
                     Some("#DCFCE7"),
                     locale.tr("Right arrow", "流向箭头", "流向箭頭"),
                 ),
@@ -5863,19 +5876,19 @@ pub fn render_dock_popover_overlay(
                 ),
                 (
                     "diamond",
-                    Some("决策"),
+                    Some(locale.tr("Decision", "决策", "決策")),
                     Some("#FFE4E6"),
                     locale.tr("Diamond", "决策菱形", "決策菱形"),
                 ),
                 (
                     "star5",
-                    Some("亮点"),
+                    Some(locale.tr("Key point", "亮点", "亮點")),
                     Some("#FEF3C7"),
                     locale.tr("Five-point star", "五角星标记", "五角星標記"),
                 ),
                 (
                     "wedgeRoundRectCallout",
-                    Some("关键批注"),
+                    Some(locale.tr("Callout note", "关键批注", "關鍵註解")),
                     Some("#EEF2FF"),
                     locale.tr("Callout bubble", "说明气泡", "說明氣泡"),
                 ),
@@ -6654,6 +6667,7 @@ fn active_xlsx_cell_state(snap: &OfficeUiSnapshot) -> Option<&vibex_core::Office
 fn resolve_column_filter_summary(
     vp: &OfficeSheetViewport,
     target_col: u32,
+    locale: vibex_nsh_ui::NshLocale,
 ) -> OfficeColumnFilterSummary {
     if let Some(summary) = vp.active_column_filter.as_ref()
         && summary.col == target_col
@@ -6666,7 +6680,14 @@ fn resolve_column_filter_summary(
         .iter()
         .find(|c| c.row == 0 && c.col == target_col && !c.display_value.trim().is_empty())
         .map(|c| c.display_value.clone())
-        .unwrap_or_else(|| format!("Column {col_letter}"));
+        .unwrap_or_else(|| {
+            locale.tr_fmt(
+                "Column {col}",
+                "第 {col} 列",
+                "第 {col} 欄",
+                &[("col", col_letter.clone())],
+            )
+        });
     let hidden_set: HashSet<u32> = vp.hidden_rows.iter().copied().collect();
     let mut counts: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let data_end = vp.total_rows.saturating_sub(1).max(1);
@@ -6749,7 +6770,7 @@ fn render_xlsx_column_filter_popover(
         .target_col
         .get()
         .min(total_cols.saturating_sub(1));
-    let summary = resolve_column_filter_summary(vp, target_col);
+    let summary = resolve_column_filter_summary(vp, target_col, locale);
     let doc_ver = vp.doc_version.clone();
     let hidden_rows_cnt = vp.hidden_rows.len();
 

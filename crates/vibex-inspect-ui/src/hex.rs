@@ -145,6 +145,11 @@ pub struct ByteInterpretation {
 
 /// Decodes scalar interpretations starting at `slice[0]` for the Byte Interpreter Island.
 pub fn interpret_bytes(slice: &[u8]) -> ByteInterpretation {
+    interpret_bytes_for_locale(slice, NshLocale::En)
+}
+
+/// Decodes scalar interpretations starting at `slice[0]` with locale-aware labels.
+pub fn interpret_bytes_for_locale(slice: &[u8], loc: NshLocale) -> ByteInterpretation {
     let na = "—".to_string();
     let Some(&b0) = slice.first() else {
         return ByteInterpretation {
@@ -237,7 +242,10 @@ pub fn interpret_bytes(slice: &[u8]) -> ByteInterpretation {
                     })
                     .unwrap_or_else(|| format!("0x{b0:02X}"))
             } else {
-                format!("0x{b0:02X} (non-UTF-8)")
+                format!(
+                    "0x{b0:02X} ({})",
+                    loc.tr("non-UTF-8", "非 UTF-8", "非 UTF-8")
+                )
             }
         }
     };
@@ -448,7 +456,7 @@ fn render_top_bar(
                 .flex_row()
                 .items_center()
                 .child(
-                    text(snap.magic_label.clone())
+                    text(localize_magic_label(loc, &snap.magic_label))
                         .text_size(px(10.5))
                         .text_color(base.fg_secondary)
                         .truncate(),
@@ -693,7 +701,7 @@ fn render_stage(
                     .items_center()
                     .gap(px(14.0))
                     .child(
-                        text("OFFSET")
+                        text(loc.tr("OFFSET", "偏移", "偏移"))
                             .w(px(80.0 * scale))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -922,7 +930,7 @@ fn render_inspector_island(
     } else {
         &[]
     };
-    let interp = interpret_bytes(slice);
+    let interp = interpret_bytes_for_locale(slice, loc);
     let abs_off = snap.selected_abs_offset();
 
     let b_prev = Arc::clone(&bridge);
@@ -932,7 +940,7 @@ fn render_inspector_island(
     let rows: [(&str, String); 13] = [
         ("UInt8", interp.u8_val),
         ("Int8", interp.i8_val),
-        ("Binary", interp.bits),
+        (loc.tr("Binary", "二进制", "二進位"), interp.bits),
         ("UInt16 (LE)", interp.u16_le),
         ("Int16 (LE)", interp.i16_le),
         ("UInt16 (BE)", interp.u16_be),
@@ -1059,7 +1067,7 @@ fn render_inspector_island(
 
     if compact {
         let trailing = (!snap.magic_label.is_empty()).then(|| {
-            text(snap.magic_label.clone())
+            text(localize_magic_label(loc, &snap.magic_label))
                 .text_size(px(10.5))
                 .text_color(base.fg_muted)
                 .truncate()
@@ -1186,6 +1194,97 @@ fn render_bottom_dock(
     bottom_floating_dock_frame(left_pod, center_pod, right_pod)
 }
 
+fn localize_magic_label(loc: NshLocale, raw: &str) -> String {
+    match raw {
+        "ELF 64-bit executable / shared object" => loc
+            .tr(
+                "ELF 64-bit executable / shared object",
+                "ELF 64 位可执行文件 / 共享库",
+                "ELF 64 位元可執行檔 / 共享函式庫",
+            )
+            .to_string(),
+        "ELF 32-bit executable / shared object" => loc
+            .tr(
+                "ELF 32-bit executable / shared object",
+                "ELF 32 位可执行文件 / 共享库",
+                "ELF 32 位元可執行檔 / 共享函式庫",
+            )
+            .to_string(),
+        "ELF binary" => loc
+            .tr("ELF binary", "ELF 二进制文件", "ELF 二進位檔案")
+            .to_string(),
+        "JVM Class bytecode" => loc
+            .tr(
+                "JVM Class bytecode",
+                "JVM Class 字节码",
+                "JVM Class 位元組碼",
+            )
+            .to_string(),
+        "Mach-O binary" => loc
+            .tr("Mach-O binary", "Mach-O 二进制文件", "Mach-O 二進位檔案")
+            .to_string(),
+        "Windows PE / DOS executable" => loc
+            .tr(
+                "Windows PE / DOS executable",
+                "Windows PE / DOS 可执行文件",
+                "Windows PE / DOS 可執行檔",
+            )
+            .to_string(),
+        "WebAssembly binary (WASM)" => loc
+            .tr(
+                "WebAssembly binary (WASM)",
+                "WebAssembly 二进制 (WASM)",
+                "WebAssembly 二進位 (WASM)",
+            )
+            .to_string(),
+        "SQLite 3 database" => loc
+            .tr("SQLite 3 database", "SQLite 3 数据库", "SQLite 3 資料庫")
+            .to_string(),
+        "PDF document" => loc.tr("PDF document", "PDF 文档", "PDF 文件").to_string(),
+        "Apache Parquet columnar file" => loc
+            .tr(
+                "Apache Parquet columnar file",
+                "Apache Parquet 列式文件",
+                "Apache Parquet 欄式檔案",
+            )
+            .to_string(),
+        "7z archive" => loc.tr("7z archive", "7z 压缩包", "7z 壓縮檔").to_string(),
+        "XZ compressed stream" => loc
+            .tr("XZ compressed stream", "XZ 压缩流", "XZ 壓縮串流")
+            .to_string(),
+        "Zstandard compressed stream" => loc
+            .tr(
+                "Zstandard compressed stream",
+                "Zstandard 压缩流",
+                "Zstandard 壓縮串流",
+            )
+            .to_string(),
+        "GZIP compressed stream" => loc
+            .tr("GZIP compressed stream", "GZIP 压缩流", "GZIP 壓縮串流")
+            .to_string(),
+        "ZIP container" => loc.tr("ZIP container", "ZIP 容器", "ZIP 容器").to_string(),
+        "PNG image" => loc.tr("PNG image", "PNG 图像", "PNG 影像").to_string(),
+        "JPEG image" => loc.tr("JPEG image", "JPEG 图像", "JPEG 影像").to_string(),
+        "FLAC lossless audio" => loc
+            .tr("FLAC lossless audio", "FLAC 无损音频", "FLAC 無損音訊")
+            .to_string(),
+        "Ogg container" => loc.tr("Ogg container", "Ogg 容器", "Ogg 容器").to_string(),
+        "WAV audio" => loc.tr("WAV audio", "WAV 音频", "WAV 音訊").to_string(),
+        "ISO BMFF / MP4 container" => loc
+            .tr(
+                "ISO BMFF / MP4 container",
+                "ISO BMFF / MP4 容器",
+                "ISO BMFF / MP4 容器",
+            )
+            .to_string(),
+        "Empty file" => loc.tr("Empty file", "空文件", "空檔案").to_string(),
+        "Binary data" => loc
+            .tr("Binary data", "二进制数据", "二進位資料")
+            .to_string(),
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1208,5 +1307,34 @@ mod tests {
         assert_eq!(parse_hex_or_dec_offset("deadbeef"), Some(0xDEAD_BEEF));
         assert_eq!(parse_hex_or_dec_offset("4096"), Some(4096));
         assert_eq!(parse_hex_or_dec_offset("   "), None);
+    }
+
+    #[test]
+    fn hex_magic_and_non_utf8_labels_localize_across_shipped_languages() {
+        let non_utf8 = [0xFFu8];
+        assert_eq!(
+            interpret_bytes_for_locale(&non_utf8, NshLocale::ZhCn).utf8_preview,
+            "0xFF (非 UTF-8)"
+        );
+        assert_eq!(
+            interpret_bytes_for_locale(&non_utf8, NshLocale::Ja).utf8_preview,
+            "0xFF (非 UTF-8)"
+        );
+        assert_eq!(
+            interpret_bytes_for_locale(&non_utf8, NshLocale::De).utf8_preview,
+            "0xFF (kein UTF-8)"
+        );
+        assert_eq!(
+            localize_magic_label(NshLocale::ZhCn, "WebAssembly binary (WASM)"),
+            "WebAssembly 二进制 (WASM)"
+        );
+        assert_eq!(
+            localize_magic_label(NshLocale::Ja, "SQLite 3 database"),
+            "SQLite 3 データベース"
+        );
+        assert_eq!(
+            localize_magic_label(NshLocale::Ru, "7z archive"),
+            "Архив 7z"
+        );
     }
 }

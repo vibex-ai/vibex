@@ -53,7 +53,11 @@ impl HexDriver {
                 let ws = workspace_id.ok_or_else(|| {
                     BackendError::unsupported(
                         "workspace_not_selected",
-                        "select a workspace before inspecting binary files",
+                        locale::text(
+                            "Select a workspace before inspecting binary files",
+                            "检查二进制文件前请先选择工作区",
+                            "檢查二進位檔案前請先選擇工作區",
+                        ),
                     )
                 })?;
                 facade
@@ -229,8 +233,11 @@ impl HexSurface {
                                 this.phase = HexContentPhase::Ready;
                             }
                             Err(err) => {
-                                this.phase = HexContentPhase::Error(format!(
-                                    "Failed to decode binary slice: {err}"
+                                this.phase = HexContentPhase::Error(locale::text_filled(
+                                    "Failed to decode binary slice: {error}",
+                                    "解码二进制切片失败：{error}",
+                                    "解碼二進位切片失敗：{error}",
+                                    &[("error", err.to_string())],
                                 ));
                             }
                         }
@@ -240,7 +247,12 @@ impl HexSurface {
                     }
                     Err(_) => {
                         this.phase = HexContentPhase::Error(
-                            "Hex inspection task stopped unexpectedly".to_string(),
+                            locale::text(
+                                "Hex inspection task stopped unexpectedly",
+                                "十六进制检查任务意外中断",
+                                "十六進位檢查任務意外中斷",
+                            )
+                            .to_string(),
                         );
                     }
                 }

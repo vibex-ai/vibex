@@ -1049,6 +1049,8 @@ fn apply_mobile_bundle(state: &mut OfficeUiSnapshot, bundle: HydratedMobileBundl
 }
 
 fn push_next(bridge: &OfficeBridge, state: &mut OfficeUiSnapshot) {
+    state.locale = NshLocale::from_shared(copy::language().locale());
+    state.dark_mode = theme::background().l < 0.5;
     state.revision = state.revision.saturating_add(1);
     bridge.push_snapshot(Arc::new(state.clone()));
 }

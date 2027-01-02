@@ -1040,7 +1040,7 @@ fn render_flow_paragraph_block(
                 .alt_text
                 .as_deref()
                 .or(img.filename.as_deref())
-                .unwrap_or("Image");
+                .unwrap_or_else(|| locale.tr("Image", "图片", "圖片"));
 
             let preview_el: AnyElement = if let Some(url) = img.preview_data_url.as_ref() {
                 let src = ImageSrc::from(url.clone()).size(Size {
