@@ -346,6 +346,35 @@ impl BotCanvasManager {
             .is_some_and(|slot| slot.revision != revision || slot.is_dark != is_dark)
     }
 
+    pub(super) fn hash_observation_state_for_session(
+        &self,
+        session_id: &VibexSessionId,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash as _, Hasher as _};
+
+        self.seq.hash(hasher);
+        self.active_side_surface_id().hash(hasher);
+        self.loading.len().hash(hasher);
+        self.errors.len().hash(hasher);
+        let mut slot_acc = 0u64;
+        let mut slot_count = 0usize;
+        for (sid, slot) in &self.slots {
+            if slot.meta.session_id == *session_id {
+                let mut sh = DefaultHasher::new();
+                sid.hash(&mut sh);
+                slot.revision.hash(&mut sh);
+                slot.is_dark.hash(&mut sh);
+                slot.measured_height_px.map(f32::to_bits).hash(&mut sh);
+                slot_acc = slot_acc.wrapping_add(sh.finish());
+                slot_count += 1;
+            }
+        }
+        slot_count.hash(hasher);
+        slot_acc.hash(hasher);
+    }
+
     pub(super) fn inline_states_for_session(
         &self,
         session_id: &VibexSessionId,

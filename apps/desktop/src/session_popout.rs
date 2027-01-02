@@ -7,8 +7,10 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash as _, Hasher as _},
     rc::Rc,
+    sync::Arc,
 };
 
 use gpui::{
@@ -23,10 +25,13 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
-use vibex_core::{AgentSessionState, BotExpressionState, BotId, VibexSessionId};
+use vibex_core::{
+    AgentSession, AgentSessionState, BotExpressionState, BotId, TimelineItem, TimelinePayload,
+    VibexSessionId,
+};
 
 use super::{
-    VibexWorkbench, bot_nsh_host::BotPopoutNshState, bot_wiring::BotSpaceTarget,
+    SessionView, VibexWorkbench, bot_nsh_host::BotPopoutNshState, bot_wiring::BotSpaceTarget,
     release_application_id, window_icon,
 };
 use crate::{locale, theme};
@@ -220,14 +225,20 @@ impl SessionPopoutManager {
 
     pub(crate) fn notify_all_host_views(&self, cx: &mut App) {
         for entry in self.windows.values() {
-            entry.host_view.update(cx, |_, cx| cx.notify());
+            entry.host_view.update(cx, |view, cx| {
+                view.invalidate_observation_cache();
+                cx.notify();
+            });
         }
     }
 
     pub(crate) fn notify_bot_host_views(&self, cx: &mut App) {
         for (target, entry) in &self.windows {
             if target.is_bot() {
-                entry.host_view.update(cx, |_, cx| cx.notify());
+                entry.host_view.update(cx, |view, cx| {
+                    view.invalidate_observation_cache();
+                    cx.notify();
+                });
             }
         }
     }
@@ -262,6 +273,7 @@ impl SessionPopoutManager {
             self.active_targets.insert(new_target.clone());
             entry.host_view.update(cx, |view, cx| {
                 view.target = new_target.clone();
+                view.invalidate_observation_cache();
                 cx.notify();
             });
             self.windows.insert(new_target, entry);
@@ -380,6 +392,7 @@ pub(crate) struct SessionPopoutWindow {
     window_title: String,
     focus_handle: FocusHandle,
     bot_nsh_state: Option<BotPopoutNshState>,
+    last_observed_digest: u64,
 }
 
 impl Focusable for SessionPopoutWindow {
@@ -397,7 +410,16 @@ impl SessionPopoutWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        cx.observe(&workbench, |_, _, cx| cx.notify()).detach();
+        cx.observe(&workbench, |this, workbench, cx| {
+            let next_digest = workbench
+                .read(cx)
+                .popout_observation_digest(&this.target, cx);
+            if next_digest != this.last_observed_digest {
+                this.last_observed_digest = next_digest;
+                cx.notify();
+            }
+        })
+        .detach();
         let bot_nsh_state = if target.is_bot() {
             Some(workbench.update(cx, |wb, cx| {
                 wb.create_bot_popout_nsh_state(&target, window, cx)
@@ -405,6 +427,7 @@ impl SessionPopoutWindow {
         } else {
             None
         };
+        let last_observed_digest = workbench.read(cx).popout_observation_digest(&target, cx);
         window.defer(cx, {
             let focus_handle = focus_handle.clone();
             move |window, cx| {
@@ -421,6 +444,14 @@ impl SessionPopoutWindow {
             window_title,
             focus_handle,
             bot_nsh_state,
+            last_observed_digest,
+        }
+    }
+
+    fn invalidate_observation_cache(&mut self) {
+        self.last_observed_digest = self.last_observed_digest.wrapping_add(1);
+        if let Some(state) = self.bot_nsh_state.as_mut() {
+            state.last_snapshot_digest = None;
         }
     }
 
@@ -486,9 +517,18 @@ impl Render for SessionPopoutWindow {
             }
             bot_target => {
                 let target_clone = bot_target.clone();
+                let snapshot_digest = workbench
+                    .read(cx)
+                    .popout_observation_digest(&target_clone, cx);
                 let app_view = if let Some(state) = self.bot_nsh_state.as_mut() {
                     workbench.update(cx, |wb, cx| {
-                        wb.sync_bot_popout_nsh_state(&target_clone, state, window, cx);
+                        wb.sync_bot_popout_nsh_state(
+                            &target_clone,
+                            state,
+                            snapshot_digest,
+                            window,
+                            cx,
+                        );
                     });
                     state.app_view.clone()
                 } else {
@@ -670,6 +710,10 @@ impl Render for SessionPopoutWindow {
                         ),
                 ),
         );
+
+        self.last_observed_digest = workbench
+            .read(cx)
+            .popout_observation_digest(&self.target, cx);
 
         v_flex()
             .id("session-popout-window")
@@ -1501,6 +1545,1215 @@ impl VibexWorkbench {
             SessionPopoutTarget::BotPeer { .. } | SessionPopoutTarget::ProjectSession(_) => None,
         }
     }
+
+    /// Computes a target-scoped O(1) observation digest covering every input
+    /// read when rendering `target` inside [`SessionPopoutWindow`] while
+    /// staying strictly invariant to unrelated main-window activity (typing,
+    /// hovering, other sessions streaming, or right-rail / Forge / Office work).
+    pub(in crate::app) fn popout_observation_digest(
+        &self,
+        target: &SessionPopoutTarget,
+        cx: &App,
+    ) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.hash_popout_shared_inputs(target, cx, &mut h);
+        match target {
+            SessionPopoutTarget::ProjectSession(session_id) => {
+                self.hash_project_session_popout_inputs(session_id, &mut h);
+            }
+            SessionPopoutTarget::BotDirect { bot_id, session_id } => {
+                self.hash_bot_direct_popout_inputs(bot_id, session_id.as_ref(), &mut h);
+            }
+            SessionPopoutTarget::BotRoom { room_id } => {
+                self.hash_bot_room_popout_inputs(room_id, &mut h);
+            }
+            SessionPopoutTarget::BotPeer {
+                instance_id,
+                bot_id,
+            } => {
+                self.hash_bot_peer_popout_inputs(instance_id, bot_id, &mut h);
+            }
+        }
+        h.finish()
+    }
+
+    fn session_view_ref(&self, session_id: &VibexSessionId) -> Option<&SessionView> {
+        if self.view_session_id.as_ref() == Some(session_id) {
+            Some(&self.view)
+        } else {
+            self.session_views.get(session_id.as_str())
+        }
+    }
+
+    fn hash_popout_shared_inputs(
+        &self,
+        target: &SessionPopoutTarget,
+        cx: &App,
+        h: &mut impl std::hash::Hasher,
+    ) {
+        target.hash(h);
+        self.session_popouts.is_open(target).hash(h);
+
+        let header = self.resolve_popout_header_meta(target);
+        header.title.hash(h);
+        header.subtitle.hash(h);
+        (header.status_tone as u8).hash(h);
+        header.is_bot.hash(h);
+
+        crate::locale::shared_locale().tag().hash(h);
+
+        let appearance = &self.ui_state.appearance;
+        std::mem::discriminant(&appearance.theme).hash(h);
+        std::mem::discriminant(&appearance.locale).hash(h);
+        appearance.window_scale_percent.hash(h);
+        appearance.interface_font.family.hash(h);
+        appearance.interface_font.size.hash(h);
+        appearance.interface_font.weight.hash(h);
+        appearance.code_font.family.hash(h);
+        appearance.code_font.size.hash(h);
+        appearance.code_font.weight.hash(h);
+        appearance.reduced_motion.hash(h);
+        appearance.pause_inactive_animation.hash(h);
+        appearance.high_contrast.hash(h);
+        appearance.theme_selection.light.hash(h);
+        appearance.theme_selection.dark.hash(h);
+        appearance.sidebar_frosted_glass.hash(h);
+        appearance.sidebar_frosted_glass_opacity_percent.hash(h);
+        appearance.terminal_ligatures.hash(h);
+        appearance.terminal_opacity_percent.hash(h);
+        std::mem::discriminant(&appearance.surface_style).hash(h);
+
+        let theme = cx.theme();
+        theme.is_dark().hash(h);
+        theme.font_family.hash(h);
+        theme.mono_font_family.hash(h);
+        f32::from(theme.font_size).to_bits().hash(h);
+        hash_hsla(theme.background, h);
+        hash_hsla(theme.foreground, h);
+        hash_hsla(theme.primary, h);
+        hash_hsla(theme.sidebar, h);
+        crate::motion::reduced_motion(cx).hash(h);
+
+        crate::platform::font_table_generation().hash(h);
+
+        self.authority_generation.hash(h);
+        std::mem::discriminant(&self.runtime_status).hash(h);
+        self.agent_catalog_generation.hash(h);
+        self.runtime_catalog
+            .as_ref()
+            .map(|catalog| Arc::as_ptr(catalog) as usize)
+            .hash(h);
+        self.runtime_catalog_is_provisional.hash(h);
+        self.runtime_provider_profiles.len().hash(h);
+        for profile in &self.runtime_provider_profiles {
+            profile.id.hash(h);
+            profile.display_name.hash(h);
+            profile.default_model.hash(h);
+            profile.configured_models.len().hash(h);
+        }
+        std::mem::discriminant(&self.ui_state.session.content_width).hash(h);
+        self.ui_state.session.predict_session_input.hash(h);
+        self.remote_image_cache_revision.hash(h);
+        self.ui_state.composer.favorite_runtime_models.len().hash(h);
+        self.ui_state.composer.route_group_order.hash(h);
+        self.speech_state
+            .snapshot
+            .download
+            .as_ref()
+            .map(|d| (d.downloaded_bytes, d.total_bytes))
+            .hash(h);
+    }
+
+    fn hash_project_session_popout_inputs(
+        &self,
+        session_id: &VibexSessionId,
+        h: &mut impl std::hash::Hasher,
+    ) {
+        let sid = session_id.as_str();
+        let session = self.registered_session(sid);
+        session.is_some().hash(h);
+        if let Some(session) = session {
+            hash_agent_session_summary(session, h);
+            if session.is_terminal() {
+                self.session_terminal_surfaces.contains_key(sid).hash(h);
+                (self.terminal_session_restart_pending.as_deref() == Some(sid)).hash(h);
+                self.session_terminal_error.hash(h);
+                (self.session_terminal_focus_request.as_deref() == Some(sid)).hash(h);
+            }
+            if let Some(ws_ctx) = self.workspace_contexts.get(session.workspace_id.as_str()) {
+                true.hash(h);
+                ws_ctx.project_name.hash(h);
+                ws_ctx.workspace_root.hash(h);
+                ws_ctx.branch.hash(h);
+                ws_ctx.managed_worktree_id.hash(h);
+                ws_ctx.git_available.hash(h);
+                ws_ctx.git_dirty.hash(h);
+                ws_ctx
+                    .worktree_lifecycle_state
+                    .as_ref()
+                    .map(std::mem::discriminant)
+                    .hash(h);
+            } else {
+                false.hash(h);
+            }
+            if let Some((project, ws)) = self
+                .workspaces
+                .iter()
+                .find(|(_, ws)| ws.id == session.workspace_id)
+            {
+                project.name.hash(h);
+                ws.root_path.hash(h);
+                std::mem::discriminant(&ws.mode).hash(h);
+            }
+        }
+
+        // Child / subagent sessions parented directly to `session_id`.
+        if let Some(node) = self.delegated_tree.get(sid) {
+            true.hash(h);
+            node.child_count.hash(h);
+            node.active_descendants.hash(h);
+            node.blocked_descendants.hash(h);
+            node.updated_at_ms.hash(h);
+        } else {
+            false.hash(h);
+        }
+        let mut child_count = 0usize;
+        for (child_id, node) in &self.delegated_tree {
+            if node
+                .parent_session_ref
+                .as_ref()
+                .is_some_and(|parent| parent.id.as_str() == sid)
+            {
+                child_count += 1;
+                child_id.hash(h);
+                node.title.hash(h);
+                node.task_phase.as_ref().map(std::mem::discriminant).hash(h);
+                node.blocked_on.as_ref().map(std::mem::discriminant).hash(h);
+                node.active_descendants.hash(h);
+                node.blocked_descendants.hash(h);
+                node.updated_at_ms.hash(h);
+                if let Some(child_session) = self.delegated_sessions.get(child_id) {
+                    hash_agent_session_summary(child_session, h);
+                }
+            }
+        }
+        child_count.hash(h);
+
+        // Per-session runtime selection overrides and popover state.
+        self.optimistic_runtime_selections.get(sid).hash(h);
+        self.runtime_selection_requests_in_flight
+            .contains(sid)
+            .hash(h);
+        self.runtime_selection_initializations_in_flight
+            .contains(sid)
+            .hash(h);
+        self.runtime_selection_uninitialized_sessions
+            .contains(sid)
+            .hash(h);
+        self.runtime_selection_cancellations_in_flight
+            .contains(sid)
+            .hash(h);
+        let runtime_menu_for_this = self.composer_runtime_menu_open
+            && self.composer_runtime_menu_session_id.as_ref() == Some(session_id);
+        runtime_menu_for_this.hash(h);
+        if runtime_menu_for_this {
+            std::mem::discriminant(&self.composer_runtime_menu_view).hash(h);
+            self.composer_runtime_menu_agent_id.hash(h);
+            self.composer_runtime_menu_auth_source.hash(h);
+            self.runtime_provider_favorites_view.hash(h);
+            self.runtime_provider_collapsed_groups.len().hash(h);
+            self.runtime_menu_closing_since.is_some().hash(h);
+        }
+
+        // Workbench-level per-session state strictly scoped to `session_id`.
+        self.agent_action_pending.hash(h);
+        self.session_group_view_loads.contains(sid).hash(h);
+        self.session_group_view_errors.get(sid).hash(h);
+        self.pending_agent_turn_session_ids.contains(sid).hash(h);
+        if let Some(reqs) = self.pending_user_request_ids.get(sid) {
+            reqs.len().hash(h);
+            for req_id in reqs {
+                req_id.hash(h);
+            }
+        } else {
+            0usize.hash(h);
+        }
+        if let Some(opt_msgs) = self.optimistic_user_messages.get(sid) {
+            opt_msgs.len().hash(h);
+            for msg in opt_msgs {
+                msg.item_id.hash(h);
+                msg.after_sequence.hash(h);
+                msg.submitted_at_ms.hash(h);
+                msg.text.len().hash(h);
+                msg.attachments.len().hash(h);
+            }
+        } else {
+            0usize.hash(h);
+        }
+        self.turn_stall_watches
+            .get(sid)
+            .map(|watch| (watch.last_activity_ms, watch.dismissed))
+            .hash(h);
+        if let Some(draft) = self.composer_drafts.get(sid) {
+            true.hash(h);
+            draft.content.text().hash(h);
+            draft.attachments.len().hash(h);
+            draft.attachment_serial.hash(h);
+            draft.command_entry.as_ref().map(|c| c.id.as_str()).hash(h);
+            draft.schedule.is_some().hash(h);
+        } else {
+            false.hash(h);
+        }
+        let mut queued_count = 0usize;
+        for msg in &self.composer_queue {
+            if msg.session_id == *session_id {
+                queued_count += 1;
+                msg.id.hash(h);
+                msg.text.len().hash(h);
+                msg.attachments.len().hash(h);
+                msg.scheduled_at_ms.hash(h);
+            }
+        }
+        queued_count.hash(h);
+        self.composer_queue_paused_session_ids.contains(sid).hash(h);
+        self.composer_queue_manual_session_ids.contains(sid).hash(h);
+        self.composer_queue_dispatch_fences
+            .contains_key(sid)
+            .hash(h);
+        self.native_steering_supported_session_ids
+            .contains(sid)
+            .hash(h);
+        self.in_flight_interrupt_sessions.contains(sid).hash(h);
+        matches!(
+            &self.message_schedule_open,
+            Some(super::message_schedule::MessageScheduleTarget::Session(s)) if s == session_id
+        )
+        .hash(h);
+        matches!(
+            &self.prompt_drafts_open,
+            Some(super::composer_drafts::PromptDraftTarget::Session(s)) if s == session_id
+        )
+        .hash(h);
+
+        let mut elicitation_count = 0usize;
+        for (req_id, form_sid) in &self.elicitation.form_sessions {
+            if form_sid == session_id {
+                elicitation_count += 1;
+                req_id.hash(h);
+                self.elicitation.drafts.contains_key(req_id).hash(h);
+            }
+        }
+        elicitation_count.hash(h);
+
+        self.auto_continue_session_ids.contains(sid).hash(h);
+        self.auto_continue_paused_session_ids.contains(sid).hash(h);
+        self.auto_continue_paused_turn_session_ids
+            .contains(sid)
+            .hash(h);
+        self.auto_continue_turn_statuses
+            .get(sid)
+            .map(|st| {
+                (
+                    st.session_updated_at_ms,
+                    st.ended_normally,
+                    st.confirmed_no_turn,
+                    st.explicitly_cancelled,
+                )
+            })
+            .hash(h);
+        self.auto_continue_countdowns
+            .get(sid)
+            .map(|cd| (cd.session_updated_at_ms, cd.remaining_seconds))
+            .hash(h);
+        self.failover_countdown
+            .as_ref()
+            .map(|cd| (cd.prompt.id.as_str(), cd.remaining_seconds))
+            .hash(h);
+        self.failover_notices.len().hash(h);
+        if let Some(last) = self.failover_notices.last() {
+            last.expires_at_ms.hash(h);
+            last.message.hash(h);
+        }
+        self.composer_delegations.contains_key(sid).hash(h);
+        if let Some(controls) = self.session_active_controls.get(sid) {
+            (controls.browser, controls.computer, controls.phone).hash(h);
+        }
+        self.pending_timeline_turn_measurements
+            .get(sid)
+            .is_some_and(|m| !m.is_empty())
+            .hash(h);
+
+        // Search highlight only if this session is the active search target.
+        if self.selected_session_id.as_ref() == Some(session_id) {
+            self.session_search_highlight_item_id.hash(h);
+            self.session_search_highlight_query.hash(h);
+        }
+
+        // Speech dictation state strictly for this Project session.
+        match &self.speech_state.snapshot.dictation {
+            vibex_speech::SpeechDictationPhase::Recording {
+                target: vibex_speech::SpeechDictationTarget::ProjectComposer { session_id: t },
+                ..
+            } if t.as_deref() == Some(sid) => {
+                1u8.hash(h);
+                self.speech_state.elapsed_ms.hash(h);
+            }
+            vibex_speech::SpeechDictationPhase::Transcribing {
+                target: vibex_speech::SpeechDictationTarget::ProjectComposer { session_id: t },
+            }
+            | vibex_speech::SpeechDictationPhase::PreparingModel {
+                target: vibex_speech::SpeechDictationTarget::ProjectComposer { session_id: t },
+                ..
+            } if t.as_deref() == Some(sid) => {
+                2u8.hash(h);
+            }
+            _ => {
+                0u8.hash(h);
+            }
+        }
+
+        // Turn-level translations strictly for this session.
+        let mut turn_translations = 0usize;
+        for ((tr_sid, row_id), entry) in &self.translation_state.turn_row_entries {
+            if tr_sid == sid {
+                turn_translations += 1;
+                row_id.hash(h);
+                std::mem::discriminant(&entry.state).hash(h);
+            }
+        }
+        turn_translations.hash(h);
+
+        // SessionView state (live `self.view` when active, parked `self.session_views` otherwise).
+        let Some(view) = self.session_view_ref(session_id) else {
+            false.hash(h);
+            return;
+        };
+        true.hash(h);
+        hash_timeline_summary(&view.timeline, h);
+
+        view.agent_loading.hash(h);
+        view.agent_turn_pending.hash(h);
+        view.agent_error.hash(h);
+        if let Some(rt) = &view.runtime_selection {
+            true.hash(h);
+            rt.desired.hash(h);
+            rt.effective.hash(h);
+            std::mem::discriminant(&rt.status).hash(h);
+            rt.session_revision.hash(h);
+            rt.selection_revision.hash(h);
+            rt.activation_generation.hash(h);
+            rt.pending_switch_id.hash(h);
+            rt.actionable_error.is_some().hash(h);
+        } else {
+            false.hash(h);
+        }
+        if let Some(usage) = &view.token_usage {
+            true.hash(h);
+            usage.input_tokens.hash(h);
+            usage.output_tokens.hash(h);
+            usage.total_tokens.hash(h);
+            usage.context_window_used_tokens.hash(h);
+            usage.context_window_size_tokens.hash(h);
+        } else {
+            false.hash(h);
+        }
+        view.session_turn_usage.len().hash(h);
+        view.agent_generation_stats.is_some().hash(h);
+        view.timeline_has_older.hash(h);
+        view.timeline_starts_mid_turn.hash(h);
+        view.timeline_live_gap_sequence.hash(h);
+        view.timeline_older_in_flight.hash(h);
+        view.timeline_detail_in_flight.len().hash(h);
+
+        view.timeline_pending_turn_heights.len().hash(h);
+        view.timeline_scroll_to_latest_pending.hash(h);
+        view.timeline_scroll_anchor_pending.hash(h);
+        view.timeline_disclosure_animating.hash(h);
+        view.timeline_disclosure_settle_frames.hash(h);
+        view.timeline_bottom_control.visible.hash(h);
+        view.timeline_bottom_control.mounted.hash(h);
+        f32::from(view.pending_timeline_reveal_delta)
+            .to_bits()
+            .hash(h);
+        view.turn_preview_rail_visible.hash(h);
+        view.turn_preview_active_index.hash(h);
+        view.rail_turn_index
+            .as_ref()
+            .map(|r| Rc::as_ptr(r) as usize)
+            .hash(h);
+        view.rail_turn_index_loading.hash(h);
+
+        view.collapsed_timeline_rows.len().hash(h);
+        hash_bool_btree(&view.reasoning_expansion, h);
+        hash_bool_btree(&view.timeline_process_expansion, h);
+        hash_bool_btree(&view.timeline_command_expansion, h);
+        hash_bool_btree(&view.timeline_file_changes_expansion, h);
+        hash_bool_btree(&view.timeline_body.reveal, h);
+        view.pending_user_message_edit.is_some().hash(h);
+        view.inline_user_message_edit
+            .as_ref()
+            .map(|e| (e.row_id.as_str(), e.attachments.len()))
+            .hash(h);
+        view.attachment_image_preview.is_some().hash(h);
+
+        // Composer UI state owned by this session view.
+        view.composer_attachments.len().hash(h);
+        view.composer_attachment_serial.hash(h);
+        view.composer_command_entry
+            .as_ref()
+            .map(|c| c.id.as_str())
+            .hash(h);
+        view.composer_suggestions.entries.len().hash(h);
+        view.composer_suggestions.phrases.len().hash(h);
+        view.composer_suggestions.delegations.len().hash(h);
+        view.composer_suggestions.sessions.len().hash(h);
+        view.composer_suggestions.loading.hash(h);
+        view.composer_suggestions.request_serial.hash(h);
+        view.composer_suggestions.context.is_some().hash(h);
+        std::mem::discriminant(&view.composer_suggestions.tab).hash(h);
+        view.composer_expanded.hash(h);
+        view.composer_run_tray_collapsed.hash(h);
+        if let Some(rephrase) = &view.composer_rephrase {
+            true.hash(h);
+            rephrase.hash_observation_state(h);
+        } else {
+            false.hash(h);
+        }
+        view.composer_plan.goal_editing.hash(h);
+        view.composer_plan.expanded.is_some().hash(h);
+        view.composer_plan.dismissed.len().hash(h);
+        view.dismissed_predicted_inputs.len().hash(h);
+        view.composer_queue_editing_id.hash(h);
+        view.composer_queue_edit_attachments.len().hash(h);
+        view.composer_queue_edit_in_composer
+            .map(|e| e.message_id)
+            .hash(h);
+        view.composer_terminals.len().hash(h);
+        view.selected_composer_terminal_id.hash(h);
+        view.composer_terminal_mode.hash(h);
+        view.composer_terminal_panel_open.hash(h);
+        view.composer_terminal_panel_mounted.hash(h);
+        view.composer_terminal_expanded.hash(h);
+        view.composer_terminal_height.to_bits().hash(h);
+
+        // UI surfaces belonging strictly to this session (from its cached map).
+        if let Some(cached_surfaces) = view.timeline_resolved_ui_surfaces_cache.borrow().as_ref() {
+            cached_surfaces.surfaces.len().hash(h);
+            for (surface_id, surface) in cached_surfaces.surfaces.iter() {
+                surface_id.hash(h);
+                surface.payload.revision.hash(h);
+                std::mem::discriminant(&surface.effective_status).hash(h);
+                let sid_str = surface_id.as_str();
+                let snap_key = format!(
+                    "{}:{}",
+                    surface.payload.surface_id, surface.payload.revision
+                );
+                self.ui_surface_snapshots
+                    .get(&snap_key)
+                    .map(std::mem::discriminant)
+                    .hash(h);
+                self.ui_surface_inline_loading.contains(sid_str).hash(h);
+                self.ui_surface_inline_activated.contains(sid_str).hash(h);
+                self.ui_surface_measured_heights.get(sid_str).hash(h);
+            }
+        }
+    }
+
+    fn hash_bot_common_inputs(&self, h: &mut impl std::hash::Hasher) {
+        self.bot_host_label().hash(h);
+        self.bot_host_is_offline().hash(h);
+        self.bot_shell.action_error_revision.hash(h);
+        self.bot_shell.copy_notice.hash(h);
+        self.bot_shell.export_notice.hash(h);
+        self.ui_state.bot_sidebar.inspector_width.hash(h);
+        std::mem::discriminant(&self.ui_state.bot_sidebar.topic_sort_mode).hash(h);
+        self.bot_shell.live_platform_capabilities.is_some().hash(h);
+    }
+
+    fn hash_bot_composer_scope(&self, scope_key: &str, h: &mut impl std::hash::Hasher) {
+        self.bot_shell.composer_drafts.get(scope_key).hash(h);
+        if let Some(atts) = self.bot_shell.composer_attachments.get(scope_key) {
+            atts.len().hash(h);
+            for att in atts {
+                att.label.hash(h);
+                att.uri.hash(h);
+                att.mime_type.hash(h);
+            }
+        } else {
+            0usize.hash(h);
+        }
+        if let Some(queue) = self.bot_shell.composer_queue.get(scope_key) {
+            queue.len().hash(h);
+            for item in queue {
+                item.id.hash(h);
+                item.text.hash(h);
+                item.attachments.len().hash(h);
+                item.created_at_ms.hash(h);
+            }
+        } else {
+            0usize.hash(h);
+        }
+        self.bot_shell
+            .composer_queue_paused
+            .contains(scope_key)
+            .hash(h);
+        self.bot_shell.in_flight_queue_steers.get(scope_key).hash(h);
+        self.bot_shell
+            .pending_queue_steer_after_interrupt
+            .get(scope_key)
+            .hash(h);
+        self.bot_shell
+            .pending_reply_quote
+            .as_ref()
+            .filter(|(_, k, _, _)| k == scope_key)
+            .map(|(seq, _, _, _)| *seq)
+            .hash(h);
+        self.bot_shell
+            .pending_dictation_insert
+            .as_ref()
+            .filter(|(_, k, _, _)| k == scope_key)
+            .map(|(seq, _, _, _)| *seq)
+            .hash(h);
+        match &self.speech_state.snapshot.dictation {
+            vibex_speech::SpeechDictationPhase::Recording {
+                target: vibex_speech::SpeechDictationTarget::BotComposer { scope_key: k },
+                ..
+            } if k == scope_key => {
+                1u8.hash(h);
+                self.speech_state.elapsed_ms.hash(h);
+            }
+            vibex_speech::SpeechDictationPhase::Transcribing {
+                target: vibex_speech::SpeechDictationTarget::BotComposer { scope_key: k },
+            }
+            | vibex_speech::SpeechDictationPhase::PreparingModel {
+                target: vibex_speech::SpeechDictationTarget::BotComposer { scope_key: k },
+                ..
+            } if k == scope_key => {
+                2u8.hash(h);
+            }
+            _ => {
+                0u8.hash(h);
+            }
+        }
+    }
+
+    fn hash_bot_direct_popout_inputs(
+        &self,
+        bot_id: &BotId,
+        explicit_session_id: Option<&VibexSessionId>,
+        h: &mut impl std::hash::Hasher,
+    ) {
+        self.hash_bot_common_inputs(h);
+
+        let bot = self.bot_shell.bots.iter().find(|b| &b.id == bot_id);
+        bot.is_some().hash(h);
+        if let Some(bot) = bot {
+            bot.name.hash(h);
+            bot.slug.hash(h);
+            bot.description.hash(h);
+            bot.paused.hash(h);
+            bot.updated_at_ms.hash(h);
+            bot.archived_at_ms.hash(h);
+            bot.soul_sha256.hash(h);
+            std::mem::discriminant(&bot.avatar.kind).hash(h);
+            std::mem::discriminant(&bot.avatar.tile_color).hash(h);
+            bot.avatar.outfit.hash(h);
+            bot.avatar.revision.hash(h);
+            std::mem::discriminant(&bot.reply_style).hash(h);
+            std::mem::discriminant(&bot.autonomy_preset).hash(h);
+            hash_session_safety(&bot.safety, h);
+            bot.default_runtime.hash(h);
+            bot.home_session_id.hash(h);
+            bot.accepted_offers.len().hash(h);
+            bot.first_look_completed.hash(h);
+            bot.allowed_project_ids.len().hash(h);
+            bot.skill_project_ids.len().hash(h);
+            let live_cfg = self
+                .ui_state
+                .bot_live_config_for(bot_id, bot.autonomy_preset);
+            std::mem::discriminant(&live_cfg.backend).hash(h);
+            std::mem::discriminant(&live_cfg.default_mode).hash(h);
+            std::mem::discriminant(&live_cfg.default_capture_scope).hash(h);
+            live_cfg.speak_replies.hash(h);
+            live_cfg.pointer_copilot_enabled.hash(h);
+        }
+
+        if let Some(status) = self.bot_shell.statuses.iter().find(|s| &s.bot.id == bot_id) {
+            true.hash(h);
+            std::mem::discriminant(&status.expression).hash(h);
+            status.unread_count.hash(h);
+            status.authority_host_label.hash(h);
+            status.quota_resume_at_ms.hash(h);
+            status.first_look.is_some().hash(h);
+            status.active_workers.len().hash(h);
+            for w in &status.active_workers {
+                w.delegation_id.hash(h);
+                w.status.hash(h);
+                w.needs_attention.hash(h);
+                w.human_controlled.hash(h);
+                w.updated_at_ms.hash(h);
+            }
+            status.managed_sessions.len().hash(h);
+            for ms in &status.managed_sessions {
+                ms.session_id.hash(h);
+                std::mem::discriminant(&ms.session_state).hash(h);
+            }
+            status.needs_you.len().hash(h);
+            for ny in &status.needs_you {
+                ny.id.hash(h);
+                ny.title.hash(h);
+            }
+            status.pending_waits.len().hash(h);
+            for wait in &status.pending_waits {
+                wait.id.hash(h);
+                wait.attempt.hash(h);
+            }
+            status.open_items.len().hash(h);
+            for item in &status.open_items {
+                item.id.hash(h);
+                item.title.hash(h);
+                std::mem::discriminant(&item.status).hash(h);
+            }
+            status.pending_offers.len().hash(h);
+            for offer in &status.pending_offers {
+                offer.offer_id.hash(h);
+                offer.accepted.hash(h);
+                offer.dismissed.hash(h);
+            }
+        } else {
+            false.hash(h);
+        }
+
+        self.bot_shell.unread_bot_counts.get(bot_id).hash(h);
+        self.bot_shell.optimistic_bot_runtimes.get(bot_id).hash(h);
+        self.bot_shell.fresh_chat_undo_targets.get(bot_id).hash(h);
+        (self.bot_shell.takeoff_pending_live_bot_id.as_ref() == Some(bot_id)).hash(h);
+        (self.bot_shell.returning_live_bot_id.as_ref() == Some(bot_id)).hash(h);
+        self.bot_shell
+            .live_avatar_landed
+            .as_ref()
+            .filter(|(_, bid)| bid == bot_id)
+            .map(|(seq, _)| *seq)
+            .hash(h);
+        self.bot_shell
+            .active_live_copilot
+            .as_ref()
+            .filter(|live| &live.bot_id == bot_id)
+            .map(|live| (live.seq, std::mem::discriminant(&live.phase), live.speaking))
+            .hash(h);
+
+        // Selected detail panels for this Bot only.
+        if let Some(mem) = self
+            .bot_shell
+            .selected_memory
+            .as_ref()
+            .filter(|m| &m.bot_id == bot_id)
+        {
+            true.hash(h);
+            mem.home_dir.hash(h);
+            mem.global_bytes.hash(h);
+            mem.thread_session_id.hash(h);
+            mem.thread_lines.hash(h);
+        } else {
+            false.hash(h);
+        }
+        if let Some(report) = self
+            .bot_shell
+            .selected_dream_report
+            .as_ref()
+            .filter(|r| &r.bot_id == bot_id)
+        {
+            true.hash(h);
+            report.generated_at_ms.hash(h);
+            report.candidates.len().hash(h);
+            report.applied_count.hash(h);
+        } else {
+            false.hash(h);
+        }
+        if let Some(digest) = self
+            .bot_shell
+            .selected_today_digest
+            .as_ref()
+            .filter(|d| d.bot_id.as_ref() == Some(bot_id))
+        {
+            true.hash(h);
+            digest.generated_at_ms.hash(h);
+            digest.delivered.len().hash(h);
+            digest.blockers.len().hash(h);
+        } else {
+            false.hash(h);
+        }
+        if self.bot_shell.selected_bot_id.as_ref() == Some(bot_id) {
+            true.hash(h);
+            self.bot_shell.selected_routines.len().hash(h);
+            for routine in &self.bot_shell.selected_routines {
+                routine.id.hash(h);
+                std::mem::discriminant(&routine.status).hash(h);
+                routine.next_run_at_ms.hash(h);
+                routine.updated_at_ms.hash(h);
+            }
+            self.bot_shell.selected_routine_runs.len().hash(h);
+            let mut runs_acc = 0u64;
+            for (tid, run) in &self.bot_shell.selected_routine_runs {
+                let mut rh = DefaultHasher::new();
+                tid.hash(&mut rh);
+                run.id.hash(&mut rh);
+                std::mem::discriminant(&run.status).hash(&mut rh);
+                runs_acc = runs_acc.wrapping_add(rh.finish());
+            }
+            runs_acc.hash(h);
+            self.bot_shell.selected_suggestions.len().hash(h);
+        } else {
+            false.hash(h);
+        }
+        (self.bot_shell.selected_closed_items_bot_id.as_ref() == Some(bot_id)).hash(h);
+        if self.bot_shell.selected_closed_items_bot_id.as_ref() == Some(bot_id) {
+            self.bot_shell.selected_closed_items.len().hash(h);
+        }
+        if self.bot_shell.nsh_workspace_bot_id.as_ref() == Some(bot_id) {
+            self.bot_shell.nsh_workspace_dir.hash(h);
+            self.bot_shell.nsh_workspace_files.len().hash(h);
+        }
+
+        // Topics belonging to this Bot.
+        if let Some(topics) = self.bot_shell.home_sessions_by_bot.get(bot_id) {
+            topics.len().hash(h);
+            for topic in topics {
+                topic.session_id.hash(h);
+                topic.title.hash(h);
+                std::mem::discriminant(&topic.state).hash(h);
+                topic.updated_at_ms.hash(h);
+                topic.archived_at_ms.hash(h);
+                topic.pending_context_reset_at_ms.hash(h);
+                self.bot_shell
+                    .unread_session_counts
+                    .get(&topic.session_id)
+                    .hash(h);
+                if let Some(s) = self.registered_session(topic.session_id.as_str()) {
+                    std::mem::discriminant(&s.state).hash(h);
+                    s.updated_at_ms.hash(h);
+                }
+            }
+        } else {
+            0usize.hash(h);
+        }
+
+        // Active direct topic session, composer scope, and timeline.
+        let effective_sid = explicit_session_id
+            .cloned()
+            .or_else(|| self.bot_shell.active_session_id_for_bot(bot_id));
+        effective_sid.hash(h);
+        self.bot_shell.sending_bot_ids.contains(bot_id).hash(h);
+        effective_sid
+            .as_ref()
+            .is_some_and(|sid| self.bot_shell.sending_session_ids.contains(sid))
+            .hash(h);
+
+        let scope_key = self
+            .bot_shell
+            .direct_scope_key_for_bot(bot_id, explicit_session_id);
+        self.hash_bot_composer_scope(&scope_key, h);
+
+        let suppressed = self.bot_shell.active_suppressed_permission_request_ids();
+        suppressed.len().hash(h);
+        for id in &suppressed {
+            id.hash(h);
+        }
+
+        if let Some(sid) = effective_sid.as_ref() {
+            if let Some(session) = self.registered_session(sid.as_str()) {
+                hash_agent_session_summary(session, h);
+            }
+            if let Some(btw) = self.bot_shell.selected_btw_by_session.get(sid) {
+                true.hash(h);
+                btw.question.hash(h);
+                btw.answer.len().hash(h);
+                btw.created_at_ms.hash(h);
+            } else {
+                false.hash(h);
+            }
+            self.bot_shell
+                .canvas_manager
+                .hash_observation_state_for_session(sid, h);
+            if let Some(view) = self.session_view_ref(sid) {
+                true.hash(h);
+                hash_timeline_summary(&view.timeline, h);
+                view.timeline_has_older.hash(h);
+                (view.timeline_older_in_flight > 0).hash(h);
+                view.agent_loading.hash(h);
+                view.dismissed_predicted_inputs.len().hash(h);
+                // If the tail item is a UiSurface, track its snapshot status.
+                if let Some(TimelineItem {
+                    payload: TimelinePayload::UiSurface(surface),
+                    ..
+                }) = view.timeline.items.last()
+                {
+                    let key = format!("{}:{}", surface.surface_id, surface.revision);
+                    self.ui_surface_snapshots
+                        .get(&key)
+                        .map(std::mem::discriminant)
+                        .hash(h);
+                }
+            } else {
+                false.hash(h);
+                // Loading check reads `agent_loading` when no cached view exists.
+                (self.selected_session_id.as_ref() == Some(sid)).hash(h);
+                self.agent_loading.hash(h);
+            }
+        }
+    }
+
+    fn hash_bot_room_popout_inputs(&self, room_id: &str, h: &mut impl std::hash::Hasher) {
+        self.hash_bot_common_inputs(h);
+
+        let room = self.bot_shell.bot_rooms.iter().find(|r| r.id == room_id);
+        room.is_some().hash(h);
+        if let Some(room) = room {
+            room.id.hash(h);
+            room.title.hash(h);
+            room.lead_bot_id.hash(h);
+            std::mem::discriminant(&room.reply_mode).hash(h);
+            room.last_addressed_bot_id.hash(h);
+            room.updated_at_ms.hash(h);
+            room.member_bot_ids.hash(h);
+            room.member_refs.hash(h);
+
+            // Member Bot summaries (only Bots participating in this room).
+            for member_bot_id in &room.member_bot_ids {
+                if let Some(status) = self
+                    .bot_shell
+                    .statuses
+                    .iter()
+                    .find(|s| &s.bot.id == member_bot_id)
+                {
+                    status.bot.name.hash(h);
+                    status.bot.paused.hash(h);
+                    status.bot.updated_at_ms.hash(h);
+                    status.bot.avatar.revision.hash(h);
+                    std::mem::discriminant(&status.expression).hash(h);
+                }
+            }
+            for mref in &room.member_refs {
+                if let Some(iid) = mref.instance_id.as_ref() {
+                    if let Some(peer) = self
+                        .bot_shell
+                        .peer_instances
+                        .iter()
+                        .find(|p| p.instance_id == *iid)
+                    {
+                        peer.online.hash(h);
+                        peer.display_name.hash(h);
+                    }
+                    if let Some(remote_bot) = self
+                        .bot_shell
+                        .remote_peer_bots
+                        .get(iid.as_str())
+                        .and_then(|bots| bots.iter().find(|b| b.bot_id == mref.bot_id))
+                    {
+                        remote_bot.name.hash(h);
+                        remote_bot.paused.hash(h);
+                    }
+                }
+            }
+        }
+
+        if let Some(unreachable) = self.bot_shell.room_unreachable_members.get(room_id) {
+            unreachable.hash(h);
+        }
+        let mut shared_items_count = 0usize;
+        for item in &self.bot_shell.selected_room_shared_items {
+            if item.room_id == room_id {
+                shared_items_count += 1;
+                item.id.hash(h);
+                item.title.hash(h);
+                std::mem::discriminant(&item.status).hash(h);
+            }
+        }
+        shared_items_count.hash(h);
+
+        // Room messages: len + head id + tail digest.
+        let room_msgs = self
+            .bot_shell
+            .room_messages_cache
+            .get(room_id)
+            .map(Vec::as_slice)
+            .or_else(|| {
+                (self.bot_shell.space_target.as_ref()
+                    == Some(&BotSpaceTarget::Room(room_id.to_string())))
+                .then_some(self.bot_shell.selected_room_messages.as_slice())
+            })
+            .unwrap_or(&[]);
+        room_msgs.len().hash(h);
+        if let Some(first) = room_msgs.first() {
+            first.id.hash(h);
+        }
+        if let Some(last) = room_msgs.last() {
+            last.id.hash(h);
+            last.created_at_ms.hash(h);
+            last.sender_label.hash(h);
+            last.text.len().hash(h);
+            hash_str_tail(&last.text, h);
+        }
+
+        self.bot_shell.room_messages_has_older_for(room_id).hash(h);
+        (self.bot_shell.loading_room_messages_id.as_deref() == Some(room_id)).hash(h);
+        (self.bot_shell.loading_older_room_messages_id.as_deref() == Some(room_id)).hash(h);
+        self.bot_shell.sending_room_ids.contains(room_id).hash(h);
+        self.bot_shell.unread_room_counts.get(room_id).hash(h);
+
+        // Streaming room replies for `room_id` (order-independent hash).
+        let mut streaming_count = 0usize;
+        let mut streaming_acc = 0u64;
+        for ((rid, bid), (sender_label, text)) in &self.bot_shell.room_streaming_replies {
+            if rid == room_id {
+                streaming_count += 1;
+                let mut sh = DefaultHasher::new();
+                bid.hash(&mut sh);
+                sender_label.hash(&mut sh);
+                text.len().hash(&mut sh);
+                hash_str_tail(text, &mut sh);
+                streaming_acc = streaming_acc.wrapping_add(sh.finish());
+            }
+        }
+        streaming_count.hash(h);
+        streaming_acc.hash(h);
+
+        let scope_key = vibex_bot_ui::BotSpaceSnapshot::room_scope_key(room_id);
+        self.hash_bot_composer_scope(&scope_key, h);
+    }
+
+    fn hash_bot_peer_popout_inputs(
+        &self,
+        instance_id: &str,
+        bot_id: &BotId,
+        h: &mut impl std::hash::Hasher,
+    ) {
+        self.hash_bot_common_inputs(h);
+
+        if let Some(peer) = self
+            .bot_shell
+            .peer_instances
+            .iter()
+            .find(|p| p.instance_id.as_str() == instance_id)
+        {
+            true.hash(h);
+            peer.display_name.hash(h);
+            peer.online.hash(h);
+            std::mem::discriminant(&peer.trust_tier).hash(h);
+            std::mem::discriminant(&peer.transport_kind).hash(h);
+            peer.last_seen_at_ms.hash(h);
+        } else {
+            false.hash(h);
+        }
+
+        if let Some(remote_bot) = self
+            .bot_shell
+            .remote_peer_bots
+            .get(instance_id)
+            .and_then(|bots| bots.iter().find(|b| &b.bot_id == bot_id))
+        {
+            true.hash(h);
+            remote_bot.name.hash(h);
+            remote_bot.slug.hash(h);
+            remote_bot.description.hash(h);
+            remote_bot.paused.hash(h);
+            remote_bot.avatar_id.hash(h);
+            remote_bot.avatar_color.hash(h);
+            remote_bot.avatar.as_ref().map(|a| a.revision).hash(h);
+            std::mem::discriminant(&remote_bot.autonomy_preset).hash(h);
+        } else {
+            false.hash(h);
+        }
+
+        let peer_msgs = self
+            .bot_shell
+            .peer_direct_messages_cache
+            .get(&(instance_id.to_string(), bot_id.clone()))
+            .map(Vec::as_slice)
+            .or_else(|| {
+                matches!(
+                    self.bot_shell.space_target.as_ref(),
+                    Some(BotSpaceTarget::PeerBot {
+                        instance_id: cur_i,
+                        bot_id: cur_b,
+                    }) if cur_i == instance_id && cur_b == bot_id
+                )
+                .then_some(self.bot_shell.peer_direct_messages.as_slice())
+            })
+            .unwrap_or(&[]);
+        peer_msgs.len().hash(h);
+        if let Some(first) = peer_msgs.first() {
+            first.id.hash(h);
+        }
+        // Hash the tail window (last 4 messages) in O(1) so out-of-order phase
+        // or reply updates near the live tail always invalidate the digest.
+        for msg in peer_msgs.iter().rev().take(4) {
+            msg.id.hash(h);
+            std::mem::discriminant(&msg.phase).hash(h);
+            msg.updated_at_ms.hash(h);
+            msg.prompt_text.len().hash(h);
+            if let Some(reply) = &msg.reply_text {
+                true.hash(h);
+                reply.len().hash(h);
+                hash_str_tail(reply, h);
+            } else {
+                false.hash(h);
+            }
+            msg.error_text.hash(h);
+        }
+
+        self.bot_shell.peer_direct_sending.hash(h);
+    }
+}
+
+fn hash_hsla(color: gpui::Hsla, h: &mut impl std::hash::Hasher) {
+    color.h.to_bits().hash(h);
+    color.s.to_bits().hash(h);
+    color.l.to_bits().hash(h);
+    color.a.to_bits().hash(h);
+}
+
+fn hash_session_safety(safety: &vibex_core::AgentSessionSafety, h: &mut impl std::hash::Hasher) {
+    std::mem::discriminant(&safety.permission_mode).hash(h);
+    safety.ask_on_risk.hash(h);
+    safety.bypass_all_permissions.hash(h);
+}
+
+fn hash_bool_btree(map: &std::collections::BTreeMap<String, bool>, h: &mut impl std::hash::Hasher) {
+    map.len().hash(h);
+    for (k, v) in map {
+        k.hash(h);
+        v.hash(h);
+    }
+}
+
+/// O(1) bounded string content digest (length + first 64 bytes + last 64 bytes).
+fn hash_str_tail(s: &str, h: &mut impl std::hash::Hasher) {
+    let bytes = s.as_bytes();
+    bytes.len().hash(h);
+    let head_len = bytes.len().min(64);
+    bytes[..head_len].hash(h);
+    if bytes.len() > 64 {
+        let tail_start = bytes.len() - 64;
+        bytes[tail_start..].hash(h);
+    }
+}
+
+fn hash_agent_session_summary(session: &AgentSession, h: &mut impl std::hash::Hasher) {
+    session.id.hash(h);
+    session.title.hash(h);
+    session.project_id.hash(h);
+    session.workspace_id.hash(h);
+    session.workspace_root.hash(h);
+    std::mem::discriminant(&session.workspace_mode).hash(h);
+    session.agent_id.hash(h);
+    std::mem::discriminant(&session.state).hash(h);
+    hash_session_safety(&session.safety, h);
+    session.updated_at_ms.hash(h);
+    session.last_message_at_ms.hash(h);
+    session.archived_at_ms.hash(h);
+    session.deleted_at_ms.hash(h);
+    std::mem::discriminant(&session.transport).hash(h);
+    if let Some(terminal) = session.terminal.as_deref() {
+        true.hash(h);
+        terminal.terminal_id.hash(h);
+        std::mem::discriminant(&terminal.activity).hash(h);
+        terminal.observed_at_ms.hash(h);
+        terminal.cli_title.hash(h);
+    } else {
+        false.hash(h);
+    }
+}
+
+fn hash_timeline_summary(
+    timeline: &vibex_desktop_model::TimelineModel,
+    h: &mut impl std::hash::Hasher,
+) {
+    timeline.session_id.hash(h);
+    timeline.revision.hash(h);
+    timeline.items.len().hash(h);
+    timeline.authoritative_end_sequence.hash(h);
+    timeline.needs_authoritative_refetch.hash(h);
+    timeline
+        .leading_turn_start
+        .as_ref()
+        .map(|s| s.timestamp_ms)
+        .hash(h);
+    if let Some(first) = timeline.items.first() {
+        first.id.hash(h);
+        first.sequence.hash(h);
+        first.timestamp_ms.hash(h);
+        std::mem::discriminant(&first.payload_depth).hash(h);
+    }
+    if let Some(last) = timeline.items.last() {
+        hash_timeline_tail_item(last, h);
+    }
+}
+
+fn hash_timeline_tail_item(item: &TimelineItem, h: &mut impl std::hash::Hasher) {
+    item.id.hash(h);
+    item.sequence.hash(h);
+    item.timestamp_ms.hash(h);
+    std::mem::discriminant(&item.kind).hash(h);
+    std::mem::discriminant(&item.payload_depth).hash(h);
+    match &item.payload {
+        TimelinePayload::UserMessage(msg) => {
+            hash_str_tail(&msg.text, h);
+            msg.attachments.len().hash(h);
+        }
+        TimelinePayload::AgentMessageDelta(delta) => {
+            delta.chunk_index.hash(h);
+            hash_str_tail(&delta.text_delta, h);
+        }
+        TimelinePayload::AgentMessage(msg) => {
+            msg.is_final.hash(h);
+            hash_str_tail(&msg.text, h);
+        }
+        TimelinePayload::Reasoning(reasoning) => {
+            hash_str_tail(&reasoning.text, h);
+        }
+        TimelinePayload::ToolCall(tool) => {
+            tool.tool_call_id.hash(h);
+            std::mem::discriminant(&tool.status).hash(h);
+            tool.summary.len().hash(h);
+            tool.output_summary.as_deref().map(str::len).hash(h);
+        }
+        TimelinePayload::Command(cmd) => {
+            cmd.command.hash(h);
+            std::mem::discriminant(&cmd.status).hash(h);
+            cmd.exit_code.hash(h);
+            cmd.output_summary.as_deref().map(str::len).hash(h);
+        }
+        TimelinePayload::FileOperation(op) => {
+            op.path.hash(h);
+            std::mem::discriminant(&op.operation).hash(h);
+            op.summary.len().hash(h);
+        }
+        TimelinePayload::PermissionRequest(req) => {
+            req.id.hash(h);
+            std::mem::discriminant(&req.status).hash(h);
+        }
+        TimelinePayload::ElicitationRequest(req) => {
+            req.id.hash(h);
+            std::mem::discriminant(&req.status).hash(h);
+        }
+        TimelinePayload::UiSurface(surface) => {
+            surface.surface_id.hash(h);
+            surface.revision.hash(h);
+            std::mem::discriminant(&surface.status).hash(h);
+        }
+        TimelinePayload::Error(err) => {
+            err.message.hash(h);
+        }
+        TimelinePayload::Plan(plan) => {
+            plan.steps.len().hash(h);
+        }
+        TimelinePayload::TodoUpdate(todo) => {
+            todo.title.hash(h);
+            todo.items.len().hash(h);
+        }
+        _ => {}
+    }
 }
 
 /// Applies or clears OS-level always-on-top z-order on a pop-out window.
@@ -1947,5 +3200,216 @@ mod tests {
         assert_eq!(matched.address, "0x222");
         assert!(matched.floating);
         assert!(!matched.pinned);
+    }
+
+    fn digest_timeline(model: &vibex_desktop_model::TimelineModel) -> u64 {
+        let mut h = DefaultHasher::new();
+        hash_timeline_summary(model, &mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn timeline_summary_digest_is_stable_at_rest_and_sensitive_to_tail_deltas() {
+        let sid = VibexSessionId::parse("session_digest_1").unwrap();
+        let mut model = vibex_desktop_model::TimelineModel::default();
+        let d0 = digest_timeline(&model);
+        assert_eq!(d0, digest_timeline(&model));
+
+        let delta_item = TimelineItem {
+            id: vibex_core::TimelineItemId::parse("item_tail_1").unwrap(),
+            session_id: sid.clone(),
+            sequence: 1,
+            timestamp_ms: 1_000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessageDelta,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::AgentMessageDelta(vibex_core::AgentMessageDeltaPayload {
+                text_delta: "Hello".to_string(),
+                chunk_index: 1,
+                phase: None,
+            }),
+        };
+        model.replace_authoritative(sid.clone(), vec![delta_item.clone()]);
+        let d1 = digest_timeline(&model);
+        assert_ne!(d0, d1, "appending a timeline item must change digest");
+
+        let mut grown_item = delta_item;
+        grown_item.payload =
+            TimelinePayload::AgentMessageDelta(vibex_core::AgentMessageDeltaPayload {
+                text_delta: "Hello, world!".to_string(),
+                chunk_index: 2,
+                phase: None,
+            });
+        model.replace_authoritative(sid, vec![grown_item]);
+        let d2 = digest_timeline(&model);
+        assert_ne!(d1, d2, "streaming delta growth at tail must change digest");
+    }
+
+    #[test]
+    fn str_tail_digest_tracks_head_tail_and_length_changes() {
+        let hash_one = |s: &str| {
+            let mut h = DefaultHasher::new();
+            hash_str_tail(s, &mut h);
+            h.finish()
+        };
+        let long_a = format!("{}MIDDLE_A{}", "a".repeat(80), "z".repeat(80));
+        let long_b = format!("{}MIDDLE_A{}!", "a".repeat(80), "z".repeat(80));
+        let long_c = format!("{}MIDDLE_A{}", "a".repeat(80), "y".repeat(80));
+        assert_eq!(hash_one(&long_a), hash_one(&long_a));
+        assert_ne!(hash_one(&long_a), hash_one(&long_b));
+        assert_ne!(hash_one(&long_a), hash_one(&long_c));
+    }
+
+    #[gpui::test]
+    fn popout_observation_digest_is_invariant_to_unrelated_sessions_and_sensitive_to_target(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            gpui_component::init(cx);
+            let wb = cx.new(|cx| VibexWorkbench::new(window, cx));
+            gpui_component::Root::new(wb, window, cx)
+        });
+        let wb = cx.update(|window, cx| {
+            let root = window
+                .root::<gpui_component::Root>()
+                .flatten()
+                .expect("root view mounted");
+            root.read(cx)
+                .view()
+                .clone()
+                .downcast::<VibexWorkbench>()
+                .expect("workbench root")
+        });
+
+        let sid_a = VibexSessionId::parse("session_popout_a").unwrap();
+        let sid_b = VibexSessionId::parse("session_popout_b").unwrap();
+        let target_a = SessionPopoutTarget::ProjectSession(sid_a.clone());
+
+        cx.update(|_, cx| {
+            wb.update(cx, |this, _| {
+                let make_session = |sid: &VibexSessionId, title: &str| AgentSession {
+                    id: sid.clone(),
+                    title: title.to_string(),
+                    project_id: vibex_core::ProjectId::parse("proj_1").unwrap(),
+                    workspace_id: vibex_core::WorkspaceId::parse("ws_1").unwrap(),
+                    workspace_root: "/tmp/ws".to_string(),
+                    workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+                    agent_id: vibex_core::AgentId::parse("claude").unwrap(),
+                    state: AgentSessionState::Idle,
+                    safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    last_message_at_ms: 100,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    tools: vibex_core::SessionToolSettings::default(),
+                    transport: vibex_core::SessionTransport::default(),
+                    terminal: None,
+                };
+                this.sessions = vec![
+                    make_session(&sid_a, "Popout A"),
+                    make_session(&sid_b, "Main Window B"),
+                ];
+                // Main window is viewing Session B while Session A is parked in `session_views`.
+                this.view_session_id = Some(sid_b.clone());
+                this.selected_session_id = Some(sid_b.clone());
+                let mut view_a = SessionView::new(this.ui_state.session.content_width);
+                view_a.timeline.session_id = Some(sid_a.clone());
+                this.session_views
+                    .insert(sid_a.as_str().to_string(), view_a);
+                this.session_popouts.active_targets.insert(target_a.clone());
+            });
+        });
+
+        let baseline = cx.update(|_, cx| wb.read(cx).popout_observation_digest(&target_a, cx));
+
+        // Unrelated main-window mutations: typing in Session B, streaming in Session B,
+        // toggling preview/right rail, changing another Bot room.
+        cx.update(|_, cx| {
+            wb.update(cx, |this, _| {
+                this.sessions[1].title = "Main Window B (edited)".to_string();
+                this.sessions[1].state = AgentSessionState::Running;
+                this.sessions[1].updated_at_ms = 500;
+                this.view.timeline.revision = this.view.timeline.revision.wrapping_add(1);
+                this.view.agent_turn_pending = true;
+                this.pending_agent_turn_session_ids
+                    .insert(sid_b.as_str().to_string());
+                this.composer_drafts.save(
+                    sid_b.as_str(),
+                    crate::app::ComposerDraft {
+                        content: gpui_component::input::InputContent::new("typing in main window"),
+                        attachments: Vec::new(),
+                        command_entry: None,
+                        attachment_serial: 1,
+                        schedule: None,
+                    },
+                );
+                this.code_preview_visible = !this.code_preview_visible;
+                this.bot_shell
+                    .composer_drafts
+                    .insert("room:unrelated".to_string(), "hi room".to_string());
+            });
+        });
+        let after_unrelated =
+            cx.update(|_, cx| wb.read(cx).popout_observation_digest(&target_a, cx));
+        assert_eq!(
+            baseline, after_unrelated,
+            "unrelated main-window mutations must leave ProjectSession popout digest unchanged"
+        );
+
+        // Target-scoped mutation on Session A must immediately invalidate the digest.
+        cx.update(|_, cx| {
+            wb.update(cx, |this, _| {
+                if let Some(view_a) = this.session_views.get_mut(sid_a.as_str()) {
+                    view_a.timeline.revision = view_a.timeline.revision.wrapping_add(1);
+                }
+            });
+        });
+        let after_target_timeline =
+            cx.update(|_, cx| wb.read(cx).popout_observation_digest(&target_a, cx));
+        assert_ne!(
+            baseline, after_target_timeline,
+            "target session timeline update must change popout digest"
+        );
+
+        // BotRoom popout digest invariance vs sensitivity.
+        let room_target = SessionPopoutTarget::BotRoom {
+            room_id: "room_1".to_string(),
+        };
+        let room_baseline =
+            cx.update(|_, cx| wb.read(cx).popout_observation_digest(&room_target, cx));
+        cx.update(|_, cx| {
+            wb.update(cx, |this, _| {
+                this.bot_shell
+                    .composer_drafts
+                    .insert("room:room_2".to_string(), "other room draft".to_string());
+                this.bot_shell.sending_room_ids.insert("room_2".to_string());
+            });
+        });
+        let room_after_unrelated =
+            cx.update(|_, cx| wb.read(cx).popout_observation_digest(&room_target, cx));
+        assert_eq!(
+            room_baseline, room_after_unrelated,
+            "unrelated BotRoom activity must not change room_1 popout digest"
+        );
+
+        cx.update(|_, cx| {
+            wb.update(cx, |this, _| {
+                this.bot_shell.room_streaming_replies.insert(
+                    ("room_1".to_string(), BotId::parse("bot_alpha").unwrap()),
+                    ("Alpha".to_string(), "Streaming reply...".to_string()),
+                );
+            });
+        });
+        let room_after_streaming =
+            cx.update(|_, cx| wb.read(cx).popout_observation_digest(&room_target, cx));
+        assert_ne!(
+            room_baseline, room_after_streaming,
+            "streaming reply in target room must change BotRoom popout digest"
+        );
     }
 }

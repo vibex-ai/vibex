@@ -1181,23 +1181,22 @@ impl VibexWorkbench {
                                     .w(px(28.0))
                                     .h(px(28.0))
                                     .p(px(0.0))
-                                    .child(
-                                        crate::animated_icon::AnimatedIcon::new(
-                                            if collapse_is_restore {
-                                                crate::animated_icon::AnimatedIconKind::ChevronsLeftRight
-                                            } else {
-                                                crate::animated_icon::AnimatedIconKind::ChevronsRightLeft
-                                            },
-                                            if collapse_disabled {
-                                                0.0
-                                            } else {
-                                                motion::icon_hover_t(
-                                                    "sidebar-toolbar-icon:collapse-all",
-                                                )
-                                            },
-                                        )
-                                        .size(px(14.0)),
-                                    )
+                                    .child({
+                                        let kind = if collapse_is_restore {
+                                            crate::animated_icon::AnimatedIconKind::ChevronsLeftRight
+                                        } else {
+                                            crate::animated_icon::AnimatedIconKind::ChevronsRightLeft
+                                        };
+                                        if collapse_disabled {
+                                            crate::animated_icon::AnimatedIcon::new(kind, 0.0)
+                                        } else {
+                                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                kind,
+                                                "sidebar-toolbar-icon:collapse-all",
+                                            )
+                                        }
+                                        .size(px(14.0))
+                                    })
                                     .tooltip(collapse_label)
                                     .disabled(collapse_disabled)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1246,16 +1245,17 @@ impl VibexWorkbench {
                                         .h(px(28.0))
                                         .p(px(0.0))
                                         .child(
-                                            crate::animated_icon::AnimatedIcon::new(
-                                                crate::animated_icon::AnimatedIconKind::Plus,
-                                                if new_project_disabled {
-                                                    0.0
-                                                } else {
-                                                    motion::icon_hover_t(
-                                                        "sidebar-toolbar-icon:new-project",
-                                                    )
-                                                },
-                                            )
+                                            if new_project_disabled {
+                                                crate::animated_icon::AnimatedIcon::new(
+                                                    crate::animated_icon::AnimatedIconKind::Plus,
+                                                    0.0,
+                                                )
+                                            } else {
+                                                crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                    crate::animated_icon::AnimatedIconKind::Plus,
+                                                    "sidebar-toolbar-icon:new-project",
+                                                )
+                                            }
                                             .size(px(14.0)),
                                         )
                                         .tooltip(strings.sidebar_new_project)

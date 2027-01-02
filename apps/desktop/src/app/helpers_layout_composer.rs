@@ -10448,93 +10448,146 @@ pub(in crate::app) fn composite_over(source: Hsla, destination: Hsla) -> Hsla {
     })
 }
 
-pub(in crate::app) fn mobile_pair_icon(hovered: bool, cx: &App) -> AnyElement {
-    // Tauri parity: 24-unit viewBox phone at 20px display size — outer bounds
-    // 13.33 x 18.33, stroke 1.67, corner radius 2.5, dot centered near the bottom.
-    let width = px(13.33);
-    let height = px(18.33);
-    let border = px(1.67);
-    let radius = px(2.5);
-    let hover_t = if cx.reduce_motion() {
-        0.0
-    } else {
-        motion::icon_hover_t("titlebar-icon:mobile-pair")
-    };
-    let dot_lift = (hover_t * std::f32::consts::PI).sin() * 0.85;
-    let dot_grow = motion::EASE_IN_OUT.eval(hover_t) * 0.35;
-    let dot_diameter = 1.8 + dot_grow;
-    let dot_size = px(dot_diameter);
-    let dot_left = px((13.33 - dot_diameter) / 2.0);
-    let dot_bottom = px(2.4 + dot_lift);
-    let foreground = cx.theme().foreground;
-    if !hovered {
-        return div()
+const MOBILE_PAIR_HOVER_KEY: &str = "titlebar-icon:mobile-pair";
+
+/// Isolated fixed-size `.cached()` view hosting the title-bar Pair Mobile icon
+/// so both its hover dot morph and hover gradient sweep splice in place without
+/// rebuilding `TitleBarView` or `VibexWorkbench`.
+struct MobilePairIconHost;
+
+impl Render for MobilePairIconHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Tauri parity: 24-unit viewBox phone at 20px display size — outer bounds
+        // 13.33 x 18.33, stroke 1.67, corner radius 2.5, dot centered near the bottom.
+        let width = px(13.33);
+        let height = px(18.33);
+        let border = px(1.67);
+        let radius = px(2.5);
+        let hovered = motion::hover_target_active(MOBILE_PAIR_HOVER_KEY);
+        let hover_t = if cx.reduce_motion() {
+            0.0
+        } else {
+            motion::icon_hover_t(MOBILE_PAIR_HOVER_KEY)
+        };
+        motion::schedule_icon_hover_frame(
+            window.window_handle().window_id(),
+            MOBILE_PAIR_HOVER_KEY,
+            cx.entity_id(),
+            window,
+        );
+        let dot_lift = (hover_t * std::f32::consts::PI).sin() * 0.85;
+        let dot_grow = motion::EASE_IN_OUT.eval(hover_t) * 0.35;
+        let dot_diameter = 1.8 + dot_grow;
+        let dot_size = px(dot_diameter);
+        let dot_left = px((13.33 - dot_diameter) / 2.0);
+        let dot_bottom = px(2.4 + dot_lift);
+        let foreground = cx.theme().foreground;
+        if !hovered {
+            return div()
+                .relative()
+                .w(width)
+                .h(height)
+                .rounded(radius)
+                .border(border)
+                .border_color(foreground.opacity(0.75))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(2.4 + dot_lift - 1.67))
+                        .left(px((13.33 - dot_diameter) / 2.0 - 1.67))
+                        .size(dot_size)
+                        .rounded_full()
+                        .bg(foreground.opacity(0.75)),
+                )
+                .into_any_element();
+        }
+        // Hover: the border fades into a moving four-stop gradient (Tauri animates the
+        // gradient transform over 2.4s). Simulated with a gradient-filled outer layer
+        // and an interior filled with the ghost-hover background composited over the
+        // title bar, leaving a 1.67px gradient ring.
+        let hover_background = if cx.theme().is_dark() {
+            cx.theme().secondary.lighten(0.1).opacity(0.8)
+        } else {
+            cx.theme().secondary.darken(0.1).opacity(0.8)
+        };
+        let interior = composite_over(hover_background, cx.theme().sidebar);
+        div()
             .relative()
             .w(width)
             .h(height)
-            .rounded(radius)
-            .border(border)
-            .border_color(foreground.opacity(0.75))
+            .child(div().absolute().inset_0().rounded(radius).with_animation(
+                "mobile-pair-gradient",
+                motion::synced_repeating_animation(
+                    MOBILE_PAIR_GRADIENT_DURATION,
+                    REPEATING_ANIMATION_MAX_FPS,
+                ),
+                move |this, delta| {
+                    let position = delta * MOBILE_PAIR_GRADIENT.len() as f32;
+                    this.bg(linear_gradient(
+                        135.0,
+                        linear_color_stop(mobile_pair_gradient_color(position), 0.0),
+                        linear_color_stop(mobile_pair_gradient_color(position + 1.0), 1.0),
+                    ))
+                },
+            ))
             .child(
                 div()
                     .absolute()
-                    .bottom(px(2.4 + dot_lift - 1.67))
-                    .left(px((13.33 - dot_diameter) / 2.0 - 1.67))
+                    .top(border)
+                    .left(border)
+                    .right(border)
+                    .bottom(border)
+                    .rounded(px(1.2))
+                    .bg(interior),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(dot_bottom)
+                    .left(dot_left)
                     .size(dot_size)
                     .rounded_full()
-                    .bg(foreground.opacity(0.75)),
+                    .bg(foreground.opacity(0.9)),
             )
-            .into_any_element();
+            .into_any_element()
     }
-    // Hover: the border fades into a moving four-stop gradient (Tauri animates the
-    // gradient transform over 2.4s). Simulated with a gradient-filled outer layer
-    // and an interior filled with the ghost-hover background composited over the
-    // title bar, leaving a 1.67px gradient ring.
-    let hover_background = if cx.theme().is_dark() {
-        cx.theme().secondary.lighten(0.1).opacity(0.8)
-    } else {
-        cx.theme().secondary.darken(0.1).opacity(0.8)
-    };
-    let interior = composite_over(hover_background, cx.theme().sidebar);
-    div()
-        .relative()
-        .w(width)
-        .h(height)
-        .child(div().absolute().inset_0().rounded(radius).with_animation(
-            "mobile-pair-gradient",
-            motion::synced_repeating_animation(
-                MOBILE_PAIR_GRADIENT_DURATION,
-                REPEATING_ANIMATION_MAX_FPS,
-            ),
-            move |this, delta| {
-                let position = delta * MOBILE_PAIR_GRADIENT.len() as f32;
-                this.bg(linear_gradient(
-                    135.0,
-                    linear_color_stop(mobile_pair_gradient_color(position), 0.0),
-                    linear_color_stop(mobile_pair_gradient_color(position + 1.0), 1.0),
-                ))
-            },
-        ))
-        .child(
-            div()
-                .absolute()
-                .top(border)
-                .left(border)
-                .right(border)
-                .bottom(border)
-                .rounded(px(1.2))
-                .bg(interior),
-        )
-        .child(
-            div()
-                .absolute()
-                .bottom(dot_bottom)
-                .left(dot_left)
-                .size(dot_size)
-                .rounded_full()
-                .bg(foreground.opacity(0.9)),
-        )
-        .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct MobilePairIcon;
+
+impl RenderOnce for MobilePairIcon {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let host_id = ElementId::Name(SharedString::from("hover-icon:titlebar-icon:mobile-pair"));
+        let entity = window.with_global_id(host_id, |global_id, window| {
+            window.with_element_state::<Entity<MobilePairIconHost>, _>(global_id, |state, _| {
+                match state {
+                    Some(entity) => (entity.clone(), entity),
+                    None => {
+                        let entity = cx.new(|_| MobilePairIconHost);
+                        (entity.clone(), entity)
+                    }
+                }
+            })
+        });
+        motion::register_hover_icon_host(
+            window.window_handle().window_id(),
+            MOBILE_PAIR_HOVER_KEY,
+            entity.entity_id(),
+        );
+        entity
+            .cached(
+                StyleRefinement::default()
+                    .flex_none()
+                    .w(px(13.33))
+                    .h(px(18.33)),
+            )
+            .into_any_element()
+    }
+}
+
+pub(in crate::app) fn mobile_pair_icon() -> AnyElement {
+    MobilePairIcon.into_any_element()
 }
 
 // ---------------------------------------------------------------------------

@@ -442,12 +442,17 @@ impl VibexWorkbench {
             .w_full()
             .flex()
             .justify_center()
-            .on_hover(cx.listener(|this, hovered, _, cx| {
+            .on_hover(cx.listener(|this, hovered, window, cx| {
                 motion::set_hover(
                     "activity-rail-icon:projects",
                     *hovered,
                     cx.reduce_motion(),
                     cx.entity_id(),
+                );
+                motion::notify_hover_icon_host(
+                    window.window_handle().window_id(),
+                    "activity-rail-icon:projects",
+                    cx,
                 );
                 this.handle_sidebar_hover(SidebarHoverSource::RailProjects, *hovered, cx);
                 cx.notify();
@@ -496,12 +501,17 @@ impl VibexWorkbench {
                 .w_full()
                 .flex()
                 .justify_center()
-                .on_hover(cx.listener(|this, hovered, _, cx| {
+                .on_hover(cx.listener(|this, hovered, window, cx| {
                     motion::set_hover(
                         "activity-rail-icon:bots",
                         *hovered,
                         cx.reduce_motion(),
                         cx.entity_id(),
+                    );
+                    motion::notify_hover_icon_host(
+                        window.window_handle().window_id(),
+                        "activity-rail-icon:bots",
+                        cx,
                     );
                     this.handle_sidebar_hover(SidebarHoverSource::RailBots, *hovered, cx);
                     cx.notify();

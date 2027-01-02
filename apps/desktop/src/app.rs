@@ -1021,7 +1021,6 @@ pub struct VibexWorkbench {
     /// Records what the HUD measures into the diagnostics folder for as long as
     /// the Developer switch is on. Dropping the task stops the sampling.
     fps_monitor_recorder: Option<Task<()>>,
-    pair_button_hovered: bool,
     update_snapshot: UpdateSnapshot,
     /// Whether the title-bar update panel is open. The panel opens only from
     /// the title-bar entry and stays open until the user closes it or the

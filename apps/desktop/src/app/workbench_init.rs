@@ -578,7 +578,6 @@ impl VibexWorkbench {
             fps_hud_offset: FpsHudOffset::default(),
             fps_hud_drag: None,
             fps_monitor_recorder: None,
-            pair_button_hovered: false,
             update_snapshot: UpdateSnapshot::default(),
             update_panel_open: false,
             update_auto_download_version: None,

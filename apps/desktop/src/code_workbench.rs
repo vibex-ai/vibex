@@ -21213,14 +21213,16 @@ impl CodeWorkbench {
                     };
                     if let Some(kind) = animated_kind {
                         let hover_key = SharedString::from(format!("preview-empty-icon:{row_id}"));
-                        let progress = if row_enabled {
-                            crate::motion::icon_hover_t(hover_key.as_ref())
+                        let icon = if row_enabled {
+                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                kind,
+                                hover_key.as_ref(),
+                            )
                         } else {
-                            0.0
+                            crate::animated_icon::AnimatedIcon::new(kind, 0.0)
                         };
                         (
-                            crate::animated_icon::AnimatedIcon::new(kind, progress)
-                                .size(px(15.0))
+                            icon.size(px(15.0))
                                 .text_color(icon_color)
                                 .into_any_element(),
                             Some((hover_owner, hover_key)),
@@ -21636,15 +21638,14 @@ impl CodeWorkbench {
             cx.theme().muted_foreground.opacity(0.45)
         };
         let hover_key = SharedString::from(format!("preview-empty-icon:{id}"));
-        let progress = if enabled {
-            crate::motion::icon_hover_t(hover_key.as_ref())
+        let icon = if enabled {
+            crate::animated_icon::AnimatedIcon::for_hover_key(kind, hover_key.as_ref())
         } else {
-            0.0
+            crate::animated_icon::AnimatedIcon::new(kind, 0.0)
         };
         Self::render_preview_empty_custom_action_row(
             id,
-            crate::animated_icon::AnimatedIcon::new(kind, progress)
-                .size(px(15.0))
+            icon.size(px(15.0))
                 .text_color(icon_color)
                 .into_any_element(),
             SharedString::from(label),
@@ -38967,14 +38968,17 @@ impl CodeRightRail {
                     .w_6()
                     .p(px(0.0))
                     .child(
-                        crate::animated_icon::AnimatedIcon::new(
-                            crate::animated_icon::AnimatedIconKind::FilePlus,
-                            if create_disabled {
-                                0.0
-                            } else {
-                                crate::motion::icon_hover_t(NEW_FILE_HOVER_KEY)
-                            },
-                        )
+                        if create_disabled {
+                            crate::animated_icon::AnimatedIcon::new(
+                                crate::animated_icon::AnimatedIconKind::FilePlus,
+                                0.0,
+                            )
+                        } else {
+                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                crate::animated_icon::AnimatedIconKind::FilePlus,
+                                NEW_FILE_HOVER_KEY,
+                            )
+                        }
                         .size(px(15.0))
                         .text_color(icon_color),
                     )
@@ -38997,14 +39001,17 @@ impl CodeRightRail {
                     .w_6()
                     .p(px(0.0))
                     .child(
-                        crate::animated_icon::AnimatedIcon::new(
-                            crate::animated_icon::AnimatedIconKind::FolderPlus,
-                            if create_disabled {
-                                0.0
-                            } else {
-                                crate::motion::icon_hover_t(NEW_FOLDER_HOVER_KEY)
-                            },
-                        )
+                        if create_disabled {
+                            crate::animated_icon::AnimatedIcon::new(
+                                crate::animated_icon::AnimatedIconKind::FolderPlus,
+                                0.0,
+                            )
+                        } else {
+                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                crate::animated_icon::AnimatedIconKind::FolderPlus,
+                                NEW_FOLDER_HOVER_KEY,
+                            )
+                        }
                         .size(px(15.0))
                         .text_color(icon_color),
                     )
@@ -39027,14 +39034,17 @@ impl CodeRightRail {
                     .w_6()
                     .p(px(0.0))
                     .child(
-                        crate::animated_icon::AnimatedIcon::new(
-                            crate::animated_icon::AnimatedIconKind::RotateCcw,
-                            if workspace_available {
-                                crate::motion::icon_hover_t(REFRESH_HOVER_KEY)
-                            } else {
-                                0.0
-                            },
-                        )
+                        if workspace_available {
+                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                crate::animated_icon::AnimatedIconKind::RotateCcw,
+                                REFRESH_HOVER_KEY,
+                            )
+                        } else {
+                            crate::animated_icon::AnimatedIcon::new(
+                                crate::animated_icon::AnimatedIconKind::RotateCcw,
+                                0.0,
+                            )
+                        }
                         .size(px(15.0))
                         .text_color(icon_color),
                     )
@@ -39056,14 +39066,17 @@ impl CodeRightRail {
                     .w_6()
                     .p(px(0.0))
                     .child(
-                        crate::animated_icon::AnimatedIcon::new(
-                            crate::animated_icon::AnimatedIconKind::Ellipsis,
-                            if workspace_available {
-                                crate::motion::icon_hover_t(OPTIONS_HOVER_KEY)
-                            } else {
-                                0.0
-                            },
-                        )
+                        if workspace_available {
+                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                crate::animated_icon::AnimatedIconKind::Ellipsis,
+                                OPTIONS_HOVER_KEY,
+                            )
+                        } else {
+                            crate::animated_icon::AnimatedIcon::new(
+                                crate::animated_icon::AnimatedIconKind::Ellipsis,
+                                0.0,
+                            )
+                        }
                         .size(px(15.0))
                         .text_color(icon_color),
                     )

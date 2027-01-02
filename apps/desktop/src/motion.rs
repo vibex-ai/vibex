@@ -37,7 +37,7 @@
 //! the gpui default) must survive the animation untouched.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -46,7 +46,7 @@ use gpui::{
     Animation, AnimationElement, AnyElement, App, AppContext as _, Bounds, Context, Element,
     ElementId, Empty, Entity, EntityId, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement as _, IntoElement, LayoutId, ParentElement as _, Pixels, Render, Rgba,
-    SharedString, Style, StyleRefinement, Styled, Window, div, fill, point, px, size,
+    SharedString, Style, StyleRefinement, Styled, Window, WindowId, div, fill, point, px, size,
 };
 use gpui_component::StyledExt as _;
 use vibex_ui::icon_hover::{IconHover, MORPH_DURATION};
@@ -351,6 +351,17 @@ where
 /// the entry drops, letting a remount start clean.
 const HOVER_LEASE: Duration = Duration::from_millis(400);
 
+/// Maximum number of distinct hover keys retained in [`HoverFades::icon_hosts`]
+/// so long-lived scrolling timelines never leak stale icon host registrations.
+const MAX_HOVER_ICON_HOSTS: usize = 2_048;
+
+/// Maximum number of simultaneously mounted windows tracked per hover icon key.
+const MAX_ICON_HOST_WINDOWS_PER_KEY: usize = 4;
+
+/// Maximum number of distinct hover keys remembered in
+/// [`HoverFades::color_fade_keys`].
+const MAX_COLOR_FADE_KEYS: usize = 2_048;
+
 /// One element's hover fade: progress runs `origin → target` over
 /// [`HOVER_FADE`], re-anchored at `origin` whenever the pointer flips
 /// direction mid-flight so the blend is continuous.
@@ -367,9 +378,13 @@ struct FadeEntry {
     /// The view whose render reads this fade. A flip notifies it, and it is the
     /// view that gets the follow-up frame while the fade is mid-flight.
     owner: EntityId,
-    /// True once [`HoverFades::icon_value_at`] reads this entry, keeping
-    /// follow-up frames running through the icon transition.
+    /// True once [`HoverFades::icon_value_at`] reads this entry or an isolated
+    /// icon host is registered for the key, keeping follow-up frames running
+    /// through the icon transition.
     uses_icon_morph: bool,
+    /// True once [`HoverFades::value_at`] / [`hover_t`] reads this key, meaning
+    /// the parent owner also animates a color blend alongside any icon host.
+    uses_color_fade: bool,
 }
 
 impl FadeEntry {
@@ -382,10 +397,8 @@ impl FadeEntry {
         lerp(self.origin, self.target, HOVER_FADE.curve.eval(raw))
     }
 
-    fn settled(&self, now: Instant, fade_duration: Duration) -> bool {
-        let fade_settled = self.origin == self.target
-            || now.saturating_duration_since(self.started) >= fade_duration;
-        fade_settled && (!self.uses_icon_morph || !self.icon.is_animating(now))
+    fn fade_settled(&self, now: Instant, fade_duration: Duration) -> bool {
+        self.origin == self.target || now.saturating_duration_since(self.started) >= fade_duration
     }
 
     fn prune(&self, now: Instant, settled: bool) -> bool {
@@ -411,11 +424,129 @@ impl FadeEntry {
 #[derive(Default)]
 pub struct HoverFades {
     entries: HashMap<String, FadeEntry>,
+    /// Isolated `.cached()` hover-icon host entities keyed by hover key,
+    /// storing `(window_id, entity_id, generation)` so main and pop-out windows
+    /// mounting the same key route notifications independently.
+    icon_hosts: HashMap<String, Vec<(WindowId, EntityId, u64)>>,
+    icon_host_generation: u64,
+    /// Bounded set of hover keys that read [`hover_t`] / [`Self::value_at`].
+    color_fade_keys: HashSet<String>,
+    color_fade_order: VecDeque<String>,
 }
 
 impl HoverFades {
     fn duration() -> Duration {
         HOVER_FADE.total().mul_f32(speed_scale())
+    }
+
+    fn has_icon_host(&self, key: &str) -> bool {
+        self.icon_hosts
+            .get(key)
+            .is_some_and(|hosts| !hosts.is_empty())
+    }
+
+    fn record_color_fade_key(&mut self, key: &str) {
+        if self.color_fade_keys.contains(key) {
+            return;
+        }
+        while self.color_fade_keys.len() >= MAX_COLOR_FADE_KEYS {
+            let Some(evicted) = self.color_fade_order.pop_front() else {
+                break;
+            };
+            self.color_fade_keys.remove(&evicted);
+        }
+        let owned = key.to_string();
+        self.color_fade_order.push_back(owned.clone());
+        self.color_fade_keys.insert(owned);
+    }
+
+    /// Registers an isolated `.cached()` hover-icon host entity for
+    /// `(window_id, key)`, updating an existing entry for the same window in
+    /// place and bounding both per-key window slots and total retained keys.
+    pub fn register_icon_host(&mut self, window_id: WindowId, key: &str, entity_id: EntityId) {
+        self.icon_host_generation = self.icon_host_generation.wrapping_add(1);
+        let generation = self.icon_host_generation;
+        if let Some(hosts) = self.icon_hosts.get_mut(key) {
+            if let Some(slot) = hosts.iter_mut().find(|(w, _, _)| *w == window_id) {
+                slot.1 = entity_id;
+                slot.2 = generation;
+                return;
+            }
+            if hosts.len() >= MAX_ICON_HOST_WINDOWS_PER_KEY {
+                if let Some((oldest_idx, _)) = hosts
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (_, _, slot_gen))| *slot_gen)
+                {
+                    hosts[oldest_idx] = (window_id, entity_id, generation);
+                }
+            } else {
+                hosts.push((window_id, entity_id, generation));
+            }
+            return;
+        }
+        if self.icon_hosts.len() >= MAX_HOVER_ICON_HOSTS {
+            let target_len = MAX_HOVER_ICON_HOSTS.saturating_sub(256);
+            let mut key_ages: Vec<(u64, String)> = self
+                .icon_hosts
+                .iter()
+                .map(|(k, hosts)| {
+                    let newest = hosts
+                        .iter()
+                        .map(|(_, _, slot_gen)| *slot_gen)
+                        .max()
+                        .unwrap_or(0);
+                    (newest, k.clone())
+                })
+                .collect();
+            key_ages.sort_unstable_by_key(|(slot_gen, _)| *slot_gen);
+            let remove_count = self.icon_hosts.len().saturating_sub(target_len).max(1);
+            for (_, old_key) in key_ages.into_iter().take(remove_count) {
+                self.icon_hosts.remove(&old_key);
+            }
+        }
+        self.icon_hosts
+            .insert(key.to_string(), vec![(window_id, entity_id, generation)]);
+    }
+
+    /// Returns the isolated icon host registered for `(window_id, key)`, if any.
+    pub fn icon_host_for_window(&self, window_id: WindowId, key: &str) -> Option<EntityId> {
+        self.icon_hosts
+            .get(key)?
+            .iter()
+            .find(|(w, _, _)| *w == window_id)
+            .map(|(_, id, _)| *id)
+    }
+
+    /// Whether `key` has been read via [`hover_t`] / [`Self::value_at`].
+    pub fn uses_color_fade(&self, key: &str) -> bool {
+        self.color_fade_keys.contains(key)
+            || self
+                .entries
+                .get(key)
+                .is_some_and(|entry| entry.uses_color_fade)
+    }
+
+    /// Resolves which view entities should be notified on a hover edge for
+    /// `(window_id, key)`:
+    /// - Pure-icon key with a registered host: ONLY the icon host.
+    /// - Dual-use key (`hover_t` + `icon_hover_t`): both `owner` and the icon
+    ///   host (deduped).
+    /// - Unregistered key: `owner`.
+    pub fn notify_targets_for_window(
+        &self,
+        window_id: WindowId,
+        key: &str,
+        owner: EntityId,
+    ) -> [Option<EntityId>; 2] {
+        let icon_id = self.icon_host_for_window(window_id, key);
+        let uses_color_fade = self.uses_color_fade(key);
+        match icon_id {
+            Some(icon_id) if !uses_color_fade => [Some(icon_id), None],
+            Some(icon_id) if icon_id == owner => [Some(owner), None],
+            Some(icon_id) => [Some(owner), Some(icon_id)],
+            None => [Some(owner), None],
+        }
     }
 
     /// Pointer entered (`hovered`) or left the element behind `key`. Reduced
@@ -435,7 +566,10 @@ impl HoverFades {
             return; // never-hovered element reporting a leave — nothing to do
         }
         let current = existing.map(|e| e.value(now, duration)).unwrap_or(0.0);
-        let uses_icon_morph = existing.is_some_and(|e| e.uses_icon_morph);
+        let uses_icon_morph =
+            existing.is_some_and(|e| e.uses_icon_morph) || self.has_icon_host(key);
+        let uses_color_fade =
+            existing.is_some_and(|e| e.uses_color_fade) || self.color_fade_keys.contains(key);
         let mut icon = existing.map_or_else(IconHover::default, |entry| entry.icon);
         icon.set_hover(hovered, reduced, now, MORPH_DURATION.mul_f32(speed_scale()));
         let origin = if reduced { target } else { current };
@@ -450,15 +584,34 @@ impl HoverFades {
                 seen: now,
                 owner,
                 uses_icon_morph,
+                uses_color_fade,
             },
         );
     }
 
-    /// Hover progress (0..1) for `key` at `now`; stamps liveness.
+    /// Records a hover flip for `(window_id, key)` and returns the routed
+    /// notification targets (pure-icon host vs dual owner + host vs owner).
+    pub fn set_for_window_at(
+        &mut self,
+        window_id: WindowId,
+        key: &str,
+        hovered: bool,
+        reduced: bool,
+        owner: EntityId,
+        now: Instant,
+    ) -> [Option<EntityId>; 2] {
+        self.set_at(key, hovered, reduced, owner, now);
+        self.notify_targets_for_window(window_id, key, owner)
+    }
+
+    /// Hover progress (0..1) for `key` at `now`; stamps liveness and marks
+    /// `key` as using a parent color fade.
     pub fn value_at(&mut self, key: &str, now: Instant) -> f32 {
+        self.record_color_fade_key(key);
         match self.entries.get_mut(key) {
             Some(entry) => {
                 entry.seen = now;
+                entry.uses_color_fade = true;
                 entry.value(now, Self::duration())
             }
             None => 0.0,
@@ -479,6 +632,31 @@ impl HoverFades {
         }
     }
 
+    /// Whether `key` currently has an active hovered target (`target == 1.0`).
+    pub fn hover_target_active(&self, key: &str) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.target > 0.5)
+    }
+
+    /// Per-icon-host frame check: returns `true` while the icon morph for `key`
+    /// is mid-flight so the isolated host requests its own next frame, and
+    /// prunes settled rest entries once their cooldown elapses.
+    pub fn tick_icon_host_at(&mut self, _window_id: WindowId, key: &str, now: Instant) -> bool {
+        let duration = Self::duration();
+        let Some(entry) = self.entries.get(key).copied() else {
+            return false;
+        };
+        if entry.icon.is_animating(now) {
+            return true;
+        }
+        let fade_settled = entry.fade_settled(now, duration);
+        if entry.target == 0.0 && fade_settled && !entry.icon.is_cooling_down(now) {
+            self.entries.remove(key);
+        }
+        false
+    }
+
     /// Once-per-frame bookkeeping (call exactly once per frame from the window
     /// root): prune entries that settled back to rest or went a full lease
     /// unread (unmounted), and hand every owner whose fade is still mid-flight
@@ -486,8 +664,22 @@ impl HoverFades {
     pub fn tick_at(&mut self, now: Instant, mut schedule: impl FnMut(EntityId)) {
         let duration = Self::duration();
         let mut active: Vec<EntityId> = Vec::new();
-        self.entries.retain(|_, entry| {
-            let settled = entry.settled(now, duration);
+        let icon_hosts = &self.icon_hosts;
+        self.entries.retain(|key, entry| {
+            let has_icon_host = icon_hosts.get(key).is_some_and(|hosts| !hosts.is_empty());
+            let fade_settled = entry.fade_settled(now, duration);
+            let icon_animating = entry.icon.is_animating(now);
+            if has_icon_host {
+                let cooling_down = entry.icon.is_cooling_down(now);
+                if !cooling_down && entry.target == 0.0 && fade_settled && !icon_animating {
+                    return false;
+                }
+                if entry.uses_color_fade && !fade_settled && !active.contains(&entry.owner) {
+                    active.push(entry.owner);
+                }
+                return true;
+            }
+            let settled = fade_settled && (!entry.uses_icon_morph || !icon_animating);
             if entry.prune(now, settled) {
                 return false;
             }
@@ -512,11 +704,25 @@ impl HoverFades {
     ) {
         let duration = Self::duration();
         let mut active = false;
-        self.entries.retain(|_, entry| {
+        let icon_hosts = &self.icon_hosts;
+        self.entries.retain(|key, entry| {
             if entry.owner != owner {
                 return true;
             }
-            let settled = entry.settled(now, duration);
+            let has_icon_host = icon_hosts.get(key).is_some_and(|hosts| !hosts.is_empty());
+            let fade_settled = entry.fade_settled(now, duration);
+            let icon_animating = entry.icon.is_animating(now);
+            if has_icon_host {
+                let cooling_down = entry.icon.is_cooling_down(now);
+                if !cooling_down && entry.target == 0.0 && fade_settled && !icon_animating {
+                    return false;
+                }
+                if entry.uses_color_fade && !fade_settled {
+                    active = true;
+                }
+                return true;
+            }
+            let settled = fade_settled && (!entry.uses_icon_morph || !icon_animating);
             if entry.prune(now, settled) {
                 return false;
             }
@@ -584,6 +790,38 @@ pub fn icon_hover_t(key: &str) -> f32 {
     HOVER_FADES.with(|fades| fades.borrow_mut().icon_value_at(key, Instant::now()))
 }
 
+/// Whether `key` currently has an active hovered target (`target == 1.0`).
+pub fn hover_target_active(key: &str) -> bool {
+    HOVER_FADES.with(|fades| fades.borrow().hover_target_active(key))
+}
+
+/// Registers an isolated `.cached()` hover-icon host entity for `(window_id, key)`.
+pub fn register_hover_icon_host(window_id: WindowId, key: &str, entity_id: EntityId) {
+    HOVER_FADES.with(|fades| {
+        fades
+            .borrow_mut()
+            .register_icon_host(window_id, key, entity_id);
+    });
+}
+
+/// Schedules the next frame for an isolated hover-icon host entity while its
+/// icon morph is mid-flight.
+pub fn schedule_icon_hover_frame(
+    window_id: WindowId,
+    key: &str,
+    icon_entity: EntityId,
+    window: &mut Window,
+) {
+    let active = HOVER_FADES.with(|fades| {
+        fades
+            .borrow_mut()
+            .tick_icon_host_at(window_id, key, Instant::now())
+    });
+    if active {
+        window.on_next_frame(move |_, cx| cx.notify(icon_entity));
+    }
+}
+
 /// Record a hover flip for `key` (reduced motion snaps). `owner` is the view
 /// whose render reads the fade; it is the one notified when the blend must
 /// advance.
@@ -595,12 +833,23 @@ pub fn set_hover(key: &str, hovered: bool, reduced: bool, owner: EntityId) {
     });
 }
 
+/// Notifies the registered hover-icon host for `(window_id, key)`, if any.
+/// Used by custom `.on_hover` listeners that call [`set_hover`] directly
+/// alongside extra hover side effects.
+pub fn notify_hover_icon_host(window_id: WindowId, key: &str, cx: &mut App) {
+    let icon_id = HOVER_FADES.with(|fades| fades.borrow().icon_host_for_window(window_id, key));
+    if let Some(icon_id) = icon_id {
+        cx.notify(icon_id);
+    }
+}
+
 /// An `.on_hover` listener driving the fade for `key` — pair with
 /// [`hover_t`]/[`hover_blend`] reads of the same key in the same element.
 ///
 /// `owner` is the view being rendered when the listener is built (normally
-/// `cx.entity_id()`): the flip notifies that view instead of calling
-/// `Window::refresh`, so cached sibling subtrees survive a hover.
+/// `cx.entity_id()`): pure-icon keys registered via [`register_hover_icon_host`]
+/// notify ONLY their isolated `.cached()` icon host, dual-use keys notify both
+/// `owner` and the icon host, and plain color fades notify `owner`.
 pub fn hover_listener(
     owner: EntityId,
     key: impl Into<SharedString>,
@@ -610,12 +859,22 @@ pub fn hover_listener(
     // only for the duration of its render, and the flip arrives later during
     // event dispatch, when no scope is active.
     let owner = scoped_hover_owner().unwrap_or(owner);
-    move |hovered, _window, cx| {
-        set_hover(&key, *hovered, cx.reduce_motion(), owner);
+    move |hovered, window, cx| {
+        let targets = HOVER_FADES.with(|fades| {
+            fades.borrow_mut().set_for_window_at(
+                window.window_handle().window_id(),
+                &key,
+                *hovered,
+                cx.reduce_motion(),
+                owner,
+                Instant::now(),
+            )
+        });
         // Event-dispatch context: `request_animation_frame` is draw-phase-only,
-        // and `Window::refresh` would defeat every `.cached()` subtree. Notify
-        // the owning view; [`schedule_hover_frames`] keeps the fade advancing.
-        cx.notify(owner);
+        // and `Window::refresh` would defeat every `.cached()` subtree.
+        for target in targets.into_iter().flatten() {
+            cx.notify(target);
+        }
     }
 }
 
@@ -3045,6 +3304,158 @@ mod tests {
         tick_owners(&mut fades, ms(600));
         assert!(fades.entries.is_empty(), "unread entry evicted");
         assert_eq!(fades.value_at("menu-row", ms(600)), 0.0);
+    }
+
+    #[test]
+    fn hover_fades_routes_pure_icon_only_to_icon_host_and_skips_owner_ticks() {
+        let mut fades = HoverFades::default();
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let w1 = WindowId::from(1);
+        let parent_owner = EntityId::from(100_u64);
+        let icon_host = EntityId::from(200_u64);
+
+        fades.register_icon_host(w1, "toolbar:search", icon_host);
+        let targets = fades.set_for_window_at(w1, "toolbar:search", true, false, parent_owner, t0);
+        assert_eq!(
+            targets,
+            [Some(icon_host), None],
+            "pure-icon hover must notify ONLY the isolated icon host"
+        );
+
+        // Parent owner ticks must not schedule parent_owner while only the icon morphs.
+        let mut scheduled = Vec::new();
+        fades.tick_owner_at(parent_owner, ms(50), |id| scheduled.push(id));
+        assert!(scheduled.is_empty(), "tick_owner_at must not wake parent");
+        fades.tick_at(ms(50), |id| scheduled.push(id));
+        assert!(scheduled.is_empty(), "tick_at must not wake parent");
+
+        // Icon host drives its own frames.
+        assert!(fades.tick_icon_host_at(w1, "toolbar:search", ms(50)));
+        assert!(fades.icon_value_at("toolbar:search", ms(50)) > 0.0);
+
+        // Sitting hovered well past HOVER_LEASE must NOT evict the cached icon entry.
+        fades.tick_at(ms(1_500), |id| scheduled.push(id));
+        assert!(
+            fades.entries.contains_key("toolbar:search"),
+            "hovered cached icon entry must survive past HOVER_LEASE"
+        );
+        assert!(!fades.tick_icon_host_at(w1, "toolbar:search", ms(1_500)));
+
+        // Leave notifies ONLY icon_host and keeps entry until fade + icon + cooldown finish.
+        let leave_targets =
+            fades.set_for_window_at(w1, "toolbar:search", false, false, parent_owner, ms(1_500));
+        assert_eq!(leave_targets, [Some(icon_host), None]);
+        fades.tick_owner_at(parent_owner, ms(1_660), |id| scheduled.push(id));
+        assert!(scheduled.is_empty());
+        assert!(
+            fades.entries.contains_key("toolbar:search"),
+            "entry must survive while icon is still animating after fade settles"
+        );
+        assert!(fades.tick_icon_host_at(w1, "toolbar:search", ms(1_660)));
+
+        // After morph + leave cooldown complete at rest, entry is pruned.
+        assert!(!fades.tick_icon_host_at(w1, "toolbar:search", ms(2_000)));
+        assert!(
+            fades.entries.is_empty(),
+            "settled rest entry must prune once icon morph and cooldown end"
+        );
+    }
+
+    #[test]
+    fn hover_fades_routes_dual_use_key_to_both_owner_and_icon_host() {
+        let mut fades = HoverFades::default();
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let w1 = WindowId::from(1);
+        let parent_owner = EntityId::from(100_u64);
+        let icon_host = EntityId::from(200_u64);
+
+        // Parent reads hover_t(key) before first hover -> marks key as dual-use.
+        assert_eq!(fades.value_at("composer:attach", t0), 0.0);
+        fades.register_icon_host(w1, "composer:attach", icon_host);
+
+        let targets = fades.set_for_window_at(w1, "composer:attach", true, false, parent_owner, t0);
+        assert_eq!(targets, [Some(parent_owner), Some(icon_host)]);
+
+        // Deduped when icon_host == owner.
+        assert_eq!(
+            fades.notify_targets_for_window(w1, "composer:attach", icon_host),
+            [Some(icon_host), None]
+        );
+
+        // While color fade is mid-flight, parent_owner is scheduled; once color fade settles
+        // at 200ms while the 300ms icon morph continues, parent_owner stops ticking.
+        let mut scheduled = Vec::new();
+        fades.tick_owner_at(parent_owner, ms(50), |id| scheduled.push(id));
+        assert_eq!(scheduled, vec![parent_owner]);
+        scheduled.clear();
+        fades.tick_owner_at(parent_owner, ms(200), |id| scheduled.push(id));
+        assert!(scheduled.is_empty());
+        assert!(fades.tick_icon_host_at(w1, "composer:attach", ms(200)));
+
+        // Preserves uses_color_fade across subsequent set_at flips.
+        let leave_targets =
+            fades.set_for_window_at(w1, "composer:attach", false, false, parent_owner, ms(400));
+        assert_eq!(leave_targets, [Some(parent_owner), Some(icon_host)]);
+    }
+
+    #[test]
+    fn hover_fades_routes_independently_per_window_and_enforces_capacity_bounds() {
+        let mut fades = HoverFades::default();
+        let w1 = WindowId::from(1);
+        let w2 = WindowId::from(2);
+        let w3 = WindowId::from(3);
+        let parent_owner = EntityId::from(10_u64);
+        let icon_w1 = EntityId::from(21_u64);
+        let icon_w2 = EntityId::from(22_u64);
+        let icon_w1_updated = EntityId::from(29_u64);
+
+        fades.register_icon_host(w1, "shared:icon", icon_w1);
+        fades.register_icon_host(w2, "shared:icon", icon_w2);
+        assert_eq!(
+            fades.notify_targets_for_window(w1, "shared:icon", parent_owner),
+            [Some(icon_w1), None]
+        );
+        assert_eq!(
+            fades.notify_targets_for_window(w2, "shared:icon", parent_owner),
+            [Some(icon_w2), None]
+        );
+        assert_eq!(
+            fades.notify_targets_for_window(w3, "shared:icon", parent_owner),
+            [Some(parent_owner), None]
+        );
+
+        // Updating an existing WindowId replaces its EntityId in place.
+        fades.register_icon_host(w1, "shared:icon", icon_w1_updated);
+        assert_eq!(fades.icon_hosts["shared:icon"].len(), 2);
+        assert_eq!(
+            fades.icon_host_for_window(w1, "shared:icon"),
+            Some(icon_w1_updated)
+        );
+
+        // Per-key window count stays bounded to MAX_ICON_HOST_WINDOWS_PER_KEY.
+        for idx in 3..=8u64 {
+            fades.register_icon_host(WindowId::from(idx), "shared:icon", EntityId::from(idx + 50));
+        }
+        assert!(fades.icon_hosts["shared:icon"].len() <= MAX_ICON_HOST_WINDOWS_PER_KEY);
+
+        // Total icon_hosts keys stay bounded to MAX_HOVER_ICON_HOSTS and keep newest keys.
+        for i in 0..(MAX_HOVER_ICON_HOSTS + 128) {
+            fades.register_icon_host(w1, &format!("scroll-key:{i}"), EntityId::from(i as u64 + 1));
+        }
+        assert!(fades.icon_hosts.len() <= MAX_HOVER_ICON_HOSTS);
+        let last_key = format!("scroll-key:{}", MAX_HOVER_ICON_HOSTS + 127);
+        assert!(fades.icon_host_for_window(w1, &last_key).is_some());
+
+        // color_fade_keys stays bounded to MAX_COLOR_FADE_KEYS and keeps newest keys.
+        let now = Instant::now();
+        for i in 0..(MAX_COLOR_FADE_KEYS + 128) {
+            let _ = fades.value_at(&format!("fade-key:{i}"), now);
+        }
+        assert!(fades.color_fade_keys.len() <= MAX_COLOR_FADE_KEYS);
+        let last_fade = format!("fade-key:{}", MAX_COLOR_FADE_KEYS + 127);
+        assert!(fades.uses_color_fade(&last_fade));
     }
 
     #[test]

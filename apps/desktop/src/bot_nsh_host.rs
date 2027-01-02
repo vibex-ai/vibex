@@ -597,6 +597,7 @@ pub(super) struct BotPopoutNshState {
     pub last_font_scale: f32,
     pub last_nsh_locale: Option<nsh_core::platform::Locale>,
     pub last_snapshot: Option<Arc<BotSpaceSnapshot>>,
+    pub last_snapshot_digest: Option<u64>,
     caches: BotNshProjectionCaches,
     pub revision: u64,
 }
@@ -1150,6 +1151,7 @@ impl VibexWorkbench {
             }
         });
 
+        let initial_digest = self.popout_observation_digest(target, cx);
         BotPopoutNshState {
             app_view,
             bridge,
@@ -1159,6 +1161,7 @@ impl VibexWorkbench {
             last_font_scale: font_scale,
             last_nsh_locale: nsh_locale,
             last_snapshot: Some(initial),
+            last_snapshot_digest: Some(initial_digest),
             caches,
             revision: 1,
         }
@@ -1168,16 +1171,28 @@ impl VibexWorkbench {
         &mut self,
         target: &super::session_popout::SessionPopoutTarget,
         state: &mut BotPopoutNshState,
+        snapshot_digest: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.maybe_drain_bot_composer_queue(cx);
         let is_dark = cx.theme().is_dark();
         let reduced_motion = crate::motion::reduced_motion(cx);
         let animations_paused =
             reduced_motion || crate::motion::pauses_while_inactive(!window.is_window_active());
         state.bridge.set_animations_paused(animations_paused);
         state.bridge.set_reduced_motion(reduced_motion);
+
+        // Reuse the cached `Arc<BotSpaceSnapshot>` without rebuilding when the
+        // target-scoped pop-out digest and dark-mode bit are unchanged (e.g.
+        // window focus, blur, or resize repaints).
+        if state.last_snapshot_digest == Some(snapshot_digest)
+            && state.last_dark == is_dark
+            && state.last_snapshot.is_some()
+        {
+            return;
+        }
+
+        self.maybe_drain_bot_composer_queue(cx);
 
         let mut snapshot = self.build_bot_space_snapshot_inner(Some(target), &mut state.caches, cx);
         let ui_scale = snapshot.appearance.ui_scale();
@@ -1245,6 +1260,7 @@ impl VibexWorkbench {
             state.last_snapshot = Some(Arc::clone(&next_snap));
             state.bridge.push_snapshot(next_snap);
         }
+        state.last_snapshot_digest = Some(self.popout_observation_digest(target, cx));
     }
 
     /// Renders the NSH Bot main stage (`Chat / Group / Studio / Editor` + optional

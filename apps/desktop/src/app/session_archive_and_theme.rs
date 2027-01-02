@@ -11784,16 +11784,17 @@ impl VibexWorkbench {
                                                         .tooltip(strings.go_back)
                                                         .disabled(!can_go_back)
                                                         .child(
-                                                            crate::animated_icon::AnimatedIcon::new(
-                                                                crate::animated_icon::AnimatedIconKind::ArrowLeft,
-                                                                if can_go_back {
-                                                                    motion::icon_hover_t(
-                                                                        "titlebar-icon:navigate-back",
-                                                                    )
-                                                                } else {
-                                                                    0.0
-                                                                },
-                                                            )
+                                                            if can_go_back {
+                                                                crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                                    crate::animated_icon::AnimatedIconKind::ArrowLeft,
+                                                                    "titlebar-icon:navigate-back",
+                                                                )
+                                                            } else {
+                                                                crate::animated_icon::AnimatedIcon::new(
+                                                                    crate::animated_icon::AnimatedIconKind::ArrowLeft,
+                                                                    0.0,
+                                                                )
+                                                            }
                                                             .size(px(TITLE_BAR_CONTROL_ICON_SIZE)),
                                                         )
                                                         .on_click(cx.listener(
@@ -11816,16 +11817,17 @@ impl VibexWorkbench {
                                                         .tooltip(strings.go_forward)
                                                         .disabled(!can_go_forward)
                                                         .child(
-                                                            crate::animated_icon::AnimatedIcon::new(
-                                                                crate::animated_icon::AnimatedIconKind::ArrowRight,
-                                                                if can_go_forward {
-                                                                    motion::icon_hover_t(
-                                                                        "titlebar-icon:navigate-forward",
-                                                                    )
-                                                                } else {
-                                                                    0.0
-                                                                },
-                                                            )
+                                                            if can_go_forward {
+                                                                crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                                    crate::animated_icon::AnimatedIconKind::ArrowRight,
+                                                                    "titlebar-icon:navigate-forward",
+                                                                )
+                                                            } else {
+                                                                crate::animated_icon::AnimatedIcon::new(
+                                                                    crate::animated_icon::AnimatedIconKind::ArrowRight,
+                                                                    0.0,
+                                                                )
+                                                            }
                                                             .size(px(TITLE_BAR_CONTROL_ICON_SIZE)),
                                                         )
                                                         .on_click(cx.listener(
@@ -12278,18 +12280,10 @@ impl VibexWorkbench {
                             .child(
                                 div()
                                     .id("pair-mobile-hover")
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        motion::set_hover(
-                                            "titlebar-icon:mobile-pair",
-                                            *hovered,
-                                            cx.reduce_motion(),
-                                            cx.entity_id(),
-                                        );
-                                        if this.pair_button_hovered != *hovered {
-                                            this.pair_button_hovered = *hovered;
-                                            cx.notify();
-                                        }
-                                    }))
+                                    .on_hover(motion::hover_listener(
+                                        cx.entity_id(),
+                                        "titlebar-icon:mobile-pair",
+                                    ))
                                     .child(
                                         Button::new("pair-mobile")
                                             .small()
@@ -12298,7 +12292,7 @@ impl VibexWorkbench {
                                             .size(px(32.0))
                                             .px_0()
                                             .tooltip(strings.pair_mobile)
-                                            .child(mobile_pair_icon(self.pair_button_hovered, cx))
+                                            .child(mobile_pair_icon())
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_pairing(window, cx)
                                             })),

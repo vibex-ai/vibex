@@ -15,13 +15,16 @@
 //! its exact original resting silhouette and stroke weight with zero extra
 //! container chrome.
 
+use std::cell::{Cell, RefCell};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, EntityId, FillOptions, FillRule, Hsla, InteractiveElement as _,
-    IntoElement, LineCap, LineJoin, ParentElement as _, PathBuilder, PathStyle, Pixels, Point,
-    RenderOnce, SharedString, StatefulInteractiveElement as _, StrokeOptions, Styled as _,
-    Transformation, Window, canvas, div, point, px, radians, size,
+    AnyElement, App, AppContext as _, Bounds, Context, ElementId, Entity, EntityId, FillOptions,
+    FillRule, Hsla, InteractiveElement as _, IntoElement, LineCap, LineJoin, ParentElement as _,
+    PathBuilder, PathStyle, Pixels, Point, Render, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, StrokeOptions, StyleRefinement, Styled as _, Transformation,
+    Window, canvas, div, point, px, radians, size,
 };
 use gpui_component::{Icon, IconName};
 
@@ -121,6 +124,45 @@ pub enum AnimatedIconKind {
     ChevronsRight,
 }
 
+/// Payload shared between parent draw and [`HoverIconHost`] via element state
+/// so parent rebuilds refresh icon parameters without touching the child entity
+/// through `cx` (preserving `gpui-fast`'s `splice_cached`).
+#[derive(Clone, PartialEq)]
+struct HoverIconSpec {
+    kind: AnimatedIconKind,
+    key: SharedString,
+    size: Pixels,
+    color: Hsla,
+}
+
+/// Isolated fixed-size `.cached()` view hosting one hover-animated icon.
+///
+/// Driving [`motion::icon_hover_t`] and [`motion::schedule_icon_hover_frame`]
+/// inside this leaf entity ensures hovering a pure-icon button splices only
+/// this square icon box rather than rebuilding the sidebar, title bar, or
+/// workbench.
+struct HoverIconHost {
+    spec: Rc<RefCell<HoverIconSpec>>,
+    dirty_spec: Rc<Cell<bool>>,
+}
+
+impl Render for HoverIconHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.dirty_spec.set(false);
+        let spec = self.spec.borrow().clone();
+        let progress = motion::icon_hover_t(spec.key.as_ref());
+        motion::schedule_icon_hover_frame(
+            window.window_handle().window_id(),
+            spec.key.as_ref(),
+            cx.entity_id(),
+            window,
+        );
+        AnimatedIcon::new(spec.kind, progress)
+            .size(spec.size)
+            .text_color(spec.color)
+    }
+}
+
 /// Interactive hover-morphed icon element (`RenderOnce`).
 #[derive(Clone, IntoElement)]
 pub struct AnimatedIcon {
@@ -128,6 +170,7 @@ pub struct AnimatedIcon {
     progress: f32,
     size: Pixels,
     color: Option<Hsla>,
+    hover_key: Option<SharedString>,
 }
 
 impl AnimatedIcon {
@@ -138,12 +181,20 @@ impl AnimatedIcon {
             progress: progress.clamp(0.0, 1.0),
             size: px(16.0),
             color: None,
+            hover_key: None,
         }
     }
 
-    /// Creates an animated icon driven directly by `motion::icon_hover_t(key)`.
+    /// Creates an animated icon driven by `motion::icon_hover_t(key)` inside an
+    /// isolated fixed-size `.cached()` [`HoverIconHost`] entity.
     pub fn for_hover_key(kind: AnimatedIconKind, key: &str) -> Self {
-        Self::new(kind, motion::icon_hover_t(key))
+        Self {
+            kind,
+            progress: 0.0,
+            size: px(16.0),
+            color: None,
+            hover_key: Some(SharedString::from(key.to_owned())),
+        }
     }
 
     /// Sets the icon's square logical size.
@@ -160,7 +211,69 @@ impl AnimatedIcon {
 }
 
 impl RenderOnce for AnimatedIcon {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if let Some(hover_key) = self.hover_key {
+            let resolved_color = self.color.unwrap_or_else(|| window.text_style().color);
+            let next_spec = HoverIconSpec {
+                kind: self.kind,
+                key: hover_key.clone(),
+                size: self.size,
+                color: resolved_color,
+            };
+            let host_id = ElementId::Name(SharedString::from(format!("hover-icon:{hover_key}")));
+            let ((entity, dirty_spec), spec_changed) =
+                window.with_global_id(host_id, |global_id, window| {
+                    window.with_element_state::<(
+                        Entity<HoverIconHost>,
+                        Rc<RefCell<HoverIconSpec>>,
+                        Rc<Cell<bool>>,
+                    ), _>(global_id, |state, _| match state {
+                        Some((entity, spec, dirty_spec)) => {
+                            let mut current = spec.borrow_mut();
+                            let changed = *current != next_spec;
+                            if changed {
+                                *current = next_spec;
+                                dirty_spec.set(true);
+                            }
+                            drop(current);
+                            (
+                                ((entity.clone(), dirty_spec.clone()), changed),
+                                (entity, spec, dirty_spec),
+                            )
+                        }
+                        None => {
+                            let spec = Rc::new(RefCell::new(next_spec));
+                            let dirty_spec = Rc::new(Cell::new(false));
+                            let entity = cx.new({
+                                let spec = spec.clone();
+                                let dirty_spec = dirty_spec.clone();
+                                move |_| HoverIconHost { spec, dirty_spec }
+                            });
+                            (
+                                ((entity.clone(), dirty_spec.clone()), false),
+                                (entity, spec, dirty_spec),
+                            )
+                        }
+                    })
+                });
+            let entity_id = entity.entity_id();
+            if spec_changed {
+                window.on_next_frame(move |_, cx| {
+                    if dirty_spec.get() {
+                        cx.notify(entity_id);
+                    }
+                });
+            }
+            motion::register_hover_icon_host(
+                window.window_handle().window_id(),
+                hover_key.as_ref(),
+                entity_id,
+            );
+            return entity
+                .cached(StyleRefinement::default().flex_none().size(self.size))
+                .into_any_element();
+        }
+
         let t = if cx.reduce_motion() {
             0.0
         } else {
@@ -2096,6 +2209,101 @@ mod tests {
             let hi = AnimatedIcon::new(kind, 1.8);
             assert_eq!(lo.progress, 0.0);
             assert_eq!(hi.progress, 1.0);
+            assert!(lo.hover_key.is_none());
+
+            let keyed = AnimatedIcon::for_hover_key(kind, "test-hover-key");
+            assert_eq!(keyed.hover_key.as_deref(), Some("test-hover-key"));
         }
+    }
+
+    #[gpui::test]
+    fn hover_icon_host_splices_without_rebuilding_cached_parent(cx: &mut gpui::TestAppContext) {
+        struct CachedToolbar {
+            renders: Rc<Cell<usize>>,
+            version: usize,
+        }
+
+        impl Render for CachedToolbar {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let _version = self.version;
+                div().size_full().child(hover_icon_wrapper(
+                    "test-cached-hover-icon",
+                    cx.entity_id(),
+                    AnimatedIcon::for_hover_key(AnimatedIconKind::Search, "test-cached-hover-icon")
+                        .size(px(16.0)),
+                ))
+            }
+        }
+
+        struct Shell {
+            toolbar: Entity<CachedToolbar>,
+        }
+
+        impl Render for Shell {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().child(
+                    self.toolbar
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        let parent_renders = Rc::new(Cell::new(0));
+        let toolbar = cx.new({
+            let parent_renders = parent_renders.clone();
+            move |_| CachedToolbar {
+                renders: parent_renders,
+                version: 0,
+            }
+        });
+        let (_, cx) = cx.add_window_view({
+            let toolbar = toolbar.clone();
+            move |_, _| Shell { toolbar }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(parent_renders.get(), 1);
+
+        // Parent rebuild updates HoverIconSpec via Rc<RefCell<...>> without touching entity via cx.
+        cx.update(|_, cx| {
+            toolbar.update(cx, |this, cx| {
+                this.version += 1;
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(parent_renders.get(), 2);
+
+        // Trigger a pure-icon hover flip and step frames: HoverIconHost must splice
+        // in place without rebuilding the cached parent toolbar.
+        cx.update(|window, cx| {
+            let win_id = window.window_handle().window_id();
+            motion::set_hover("test-cached-hover-icon", true, false, toolbar.entity_id());
+            motion::notify_hover_icon_host(win_id, "test-cached-hover-icon", cx);
+            let _ = window.draw(cx);
+        });
+        for _ in 0..3 {
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_millis(32));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert_eq!(
+            parent_renders.get(),
+            2,
+            "hovering a pure-icon AnimatedIcon::for_hover_key must not rebuild its cached parent"
+        );
     }
 }

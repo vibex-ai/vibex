@@ -195,6 +195,18 @@ pub(super) struct ComposerRephrase {
 }
 
 impl ComposerRephrase {
+    /// Hashes compact observation state for pop-out dirty gating without
+    /// touching any GPUI entity.
+    pub(super) fn hash_observation_state(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash as _;
+        self.open.hash(hasher);
+        std::mem::discriminant(&self.mode).hash(hasher);
+        std::mem::discriminant(&self.preview_tab).hash(hasher);
+        std::mem::discriminant(&self.phase).hash(hasher);
+        self.undo_snapshot.is_some().hash(hasher);
+        self.serial.hash(hasher);
+    }
+
     /// `target` is the composer the rephraser belongs to: the instruction's
     /// Enter is routed to that composer's draft, whichever view is borrowed
     /// when the key arrives.
