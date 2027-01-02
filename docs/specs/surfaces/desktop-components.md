@@ -270,6 +270,15 @@ that touch instead of performing it inline: the archived list loads through
 panics on `read_with` too, and `WeakEntity::read_with(..).ok()` does not turn
 that panic into an `Err`.
 
+Window activation and owned-window removal also cross this boundary. Activating
+or closing a separate window can synchronously deliver the main window's
+`observe_window_activation` callback; when that callback updates the entity
+already handling the request, GPUI panics. Defer the `WindowHandle::update` that
+activates or removes the window until the requesting entity's update has
+returned. Keep the existing activation, application foregrounding, refresh,
+closing-guard, and stale-window recovery behavior inside that deferred
+operation.
+
 ### Cached Views Take Their Size From the Cache Style
 
 `AnyView::cached(style)` / `Entity::cached(style)` lays the view's root out at

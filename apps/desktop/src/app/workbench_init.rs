@@ -3213,11 +3213,7 @@ impl VibexWorkbench {
                 if agent_session_id.is_some() {
                     let _ = handle.update(cx, |_, window, _| window.refresh());
                 } else {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        window.activate_window();
-                        cx.activate(true);
-                        window.refresh();
-                    });
+                    defer_window_activation(handle, cx, true, |window, _| window.refresh());
                 }
                 return;
             }
@@ -3714,16 +3710,41 @@ impl VibexWorkbench {
         if let Some(handle) = self.phone_panel.window {
             let same_device = self.phone_panel.device_id.as_deref() == Some(device_id.as_str());
             if same_device && !replace_open {
-                if handle
-                    .update(cx, |_, window, _| window.activate_window())
-                    .is_ok()
-                {
+                if !cx.windows().contains(&handle) {
+                    // Stale handle (window already closed): clear it and open fresh.
+                    self.phone_panel.window = None;
+                    self.phone_panel.device_id = None;
+                    self.phone_panel.open_mode = None;
+                } else {
+                    let workbench = cx.weak_entity();
+                    let reopen_device_id = device_id.clone();
+                    cx.defer(move |cx| {
+                        if handle
+                            .update(cx, |_, window, _| window.activate_window())
+                            .is_err()
+                            && let Some(workbench) = workbench.upgrade()
+                        {
+                            workbench.update(cx, |workbench, cx| {
+                                if workbench.phone_panel.window.is_some_and(|current| {
+                                    current.window_id() == handle.window_id()
+                                }) && workbench.phone_panel.device_id.as_deref()
+                                    == Some(reopen_device_id.as_str())
+                                {
+                                    workbench.phone_panel.window = None;
+                                    workbench.phone_panel.device_id = None;
+                                    workbench.phone_panel.open_mode = None;
+                                    workbench.open_phone_panel_in(
+                                        reopen_device_id,
+                                        mode,
+                                        replace_open,
+                                        cx,
+                                    );
+                                }
+                            });
+                        }
+                    });
                     return;
                 }
-                // Stale handle (window already closed): clear it and open fresh.
-                self.phone_panel.window = None;
-                self.phone_panel.device_id = None;
-                self.phone_panel.open_mode = None;
             } else {
                 // Switching shell or switching to a different phone: drop the
                 // old window first. Only stop the remote stream when changing

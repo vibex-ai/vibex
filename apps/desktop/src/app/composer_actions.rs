@@ -3285,10 +3285,7 @@ impl VibexWorkbench {
         if let Some(existing) = self.preview_window {
             // One panel, one window: a second pop-out request raises the window
             // that already hosts it rather than opening another.
-            let _ = existing.update(cx, |_, window, cx| {
-                window.activate_window();
-                cx.activate(true);
-            });
+            defer_window_activation(existing, cx, true, |_, _| {});
             return;
         }
         if self.preview_window_open_task.is_some() {
@@ -3386,17 +3383,23 @@ impl VibexWorkbench {
         self.remove_preview_window(handle, cx);
     }
 
-    /// Removes a window the workbench owns. The window-closed observer fires
-    /// while this runs, so the closing marker tells it the close is accounted
-    /// for and the hand-back is not needed.
+    /// Removes a window the workbench owns after the current update finishes.
+    ///
+    /// Both `on_window_closed` and `observe_window_activation` can fire
+    /// synchronously during `remove_window`: deferring the OS removal lets
+    /// `VibexWorkbench`'s lease end first, while the closing marker tells the
+    /// close observer the hand-back is already accounted for.
     pub(in crate::app) fn remove_preview_window(
         &mut self,
         handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        self.preview_window_closing.set(Some(handle.window_id()));
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
-        self.preview_window_closing.set(None);
+        let closing = self.preview_window_closing.clone();
+        cx.defer(move |cx| {
+            closing.set(Some(handle.window_id()));
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            closing.set(None);
+        });
     }
 
     pub(in crate::app) fn take_preview_window(
@@ -3453,14 +3456,30 @@ impl VibexWorkbench {
         let Some(handle) = self.window_handle else {
             return;
         };
-        if handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_err()
-        {
+        if !cx.windows().contains(&handle) {
             self.window_handle = None;
             return;
         }
-        cx.activate(true);
+        let workbench = cx.weak_entity();
+        cx.defer(move |cx| {
+            if handle
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    cx.activate(true);
+                })
+                .is_err()
+                && let Some(workbench) = workbench.upgrade()
+            {
+                workbench.update(cx, |workbench, _| {
+                    if workbench
+                        .window_handle
+                        .is_some_and(|current| current.window_id() == handle.window_id())
+                    {
+                        workbench.window_handle = None;
+                    }
+                });
+            }
+        });
     }
 
     pub(in crate::app) fn set_code_workspace_surface_visibility(

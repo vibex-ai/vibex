@@ -331,7 +331,7 @@ use crate::directory_picker::{
 };
 use crate::gpui_ext::{
     DOCS_SELF_HOSTED_SERVER_URL, LazyScrollableExt as _, PinnedScrollbar as _, ScrollGutter as _,
-    button_with_aria_label, solid_empty_border, tab_strip_drop_cue,
+    button_with_aria_label, defer_window_activation, solid_empty_border, tab_strip_drop_cue,
 };
 use crate::hint_layer::{self, hint_notification};
 use crate::image_editor::{

@@ -3,8 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext as _, BorderStyle, Context, Element, ElementId, Entity, Hsla,
-    InteractiveElement, Interactivity, IntoElement, Overflow, ParentElement, Pixels,
+    AnyElement, AnyWindowHandle, App, AppContext as _, BorderStyle, Context, Element, ElementId,
+    Entity, Hsla, InteractiveElement, Interactivity, IntoElement, Overflow, ParentElement, Pixels,
     PointRefinement, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement,
     StyleRefinement, Styled, Task, WeakEntity, Window, WindowAppearance, div, px,
 };
@@ -18,6 +18,26 @@ use gpui_component::{
 use vibex_desktop_runtime::validate_external_open_url;
 
 use crate::platform::open_external_url;
+
+/// Activates a window after the current entity update finishes so synchronous
+/// platform activation callbacks cannot re-enter the requesting entity.
+pub(crate) fn defer_window_activation<T: 'static>(
+    handle: impl Into<AnyWindowHandle>,
+    cx: &mut Context<T>,
+    activate_application: bool,
+    after_activation: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    let handle = handle.into();
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            if activate_application {
+                cx.activate(true);
+            }
+            after_activation(window, cx);
+        });
+    });
+}
 
 /// An icon button that carries an accessible name.
 ///
@@ -967,9 +987,61 @@ impl gpui_base::ScrollbarHandle for ListScrollbarHandle {
 
 #[cfg(test)]
 mod tests {
-    use gpui::AssetSource as _;
+    use gpui::{AssetSource as _, TestAppContext};
 
     use super::*;
+
+    #[gpui::test]
+    fn deferred_window_activation_releases_its_owner_before_follow_up(cx: &mut TestAppContext) {
+        struct ActivationOwner {
+            follow_up_count: usize,
+        }
+
+        struct EmptyWindowView;
+
+        impl gpui::Render for EmptyWindowView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let owner = cx.update(|cx| cx.new(|_| ActivationOwner { follow_up_count: 0 }));
+        let main_handle: AnyWindowHandle = cx.add_window(|_, _| EmptyWindowView).into();
+        let target_window = cx.add_window(|_, _| EmptyWindowView);
+        let target_handle: AnyWindowHandle = target_window.into();
+
+        cx.update(|cx| {
+            let _ = main_handle.update(cx, |_, window, _| window.activate_window());
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main_handle));
+
+        let mut active_during_update = None;
+        cx.update(|cx| {
+            owner.update(cx, |_, cx| {
+                let owner = owner.clone();
+                defer_window_activation(target_window, cx, false, move |_, cx| {
+                    owner.update(cx, |owner, cx| {
+                        owner.follow_up_count += 1;
+                        cx.notify();
+                    });
+                });
+                active_during_update = cx.active_window();
+            });
+        });
+
+        assert_eq!(
+            active_during_update,
+            Some(main_handle),
+            "target window must not activate while the requesting entity is still leased"
+        );
+        assert_eq!(
+            cx.update(|cx| cx.active_window()),
+            Some(target_handle),
+            "target window must activate once the requesting entity's update finishes"
+        );
+        assert_eq!(cx.read(|cx| owner.read(cx).follow_up_count), 1);
+    }
 
     /// Two pinned regions in one window must not share a bar view.
     ///

@@ -46,6 +46,7 @@ use super::bot_wiring::{BotSpaceTarget, format_bot_backend_error};
 use super::{
     AGENT_TIMELINE_TURN_WINDOW, VibexWorkbench, attachment_preview_image_format, unix_timestamp_ms,
 };
+use crate::gpui_ext::defer_window_activation;
 
 fn current_bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
@@ -10239,7 +10240,7 @@ impl VibexWorkbench {
         if let Some(active) = self.bot_shell.active_live_copilot.clone() {
             if active.bot_id == bot_id {
                 if let Some(handle) = self.bot_live_pill_window {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    defer_window_activation(handle, cx, false, |_, _| {});
                     return;
                 }
                 self.open_bot_live_pill_window(backend, bot, Some(active), None, None, cx);

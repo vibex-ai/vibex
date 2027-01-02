@@ -47,6 +47,7 @@ use vibex_core::{
 };
 
 use crate::app::VibexWorkbench;
+use crate::gpui_ext::defer_window_activation;
 use crate::locale;
 use crate::platform::open_external_url;
 use crate::plugin_host::{
@@ -1514,9 +1515,7 @@ impl PluginSlotManager {
             .retain(|_, handle| handle.update(cx, |_, _, _| ()).is_ok());
 
         if let Some(existing) = self.floating_windows.get(&key) {
-            let _ = existing.update(cx, |_, window, _| {
-                window.activate_window();
-            });
+            defer_window_activation(*existing, cx, false, |_, _| {});
             return Ok(());
         }
 

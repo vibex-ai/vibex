@@ -1603,6 +1603,226 @@ fn a_window_closed_by_the_user_hands_the_panel_back_after_the_teardown_returns(
     );
 }
 
+#[gpui::test]
+fn preview_window_activation_paths_defer_until_workbench_update_returns(cx: &mut TestAppContext) {
+    struct EmptyWindowView;
+
+    impl Render for EmptyWindowView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let slot = Rc::new(RefCell::new(None));
+    let main_window = cx.add_window(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        let view =
+            cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let main_handle: AnyWindowHandle = main_window.into();
+    let workbench = slot
+        .borrow_mut()
+        .take()
+        .expect("main window should construct VibexWorkbench");
+    let detached_handle: AnyWindowHandle = cx.add_window(|_, _| EmptyWindowView).into();
+
+    cx.update(|cx| {
+        let _ = main_handle.update(cx, |_, window, _| window.activate_window());
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.active_window()), Some(main_handle));
+
+    // Re-detaching when a detached preview window already exists must defer
+    // raising that window until VibexWorkbench's borrow ends.
+    let mut active_during_detach = None;
+    cx.update(|cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.preview_window = Some(detached_handle);
+            workbench.detach_preview_window(main_handle, cx);
+            active_during_detach = cx.active_window();
+        });
+    });
+    assert_eq!(
+        active_during_detach,
+        Some(main_handle),
+        "detach_preview_window must not activate the existing preview window while VibexWorkbench is leased"
+    );
+    assert_eq!(
+        cx.update(|cx| cx.active_window()),
+        Some(detached_handle),
+        "detach_preview_window must activate the existing preview window once the update finishes"
+    );
+    cx.run_until_parked();
+
+    // Docking back from an active detached preview window must defer both
+    // closing the detached window and raising the main window, then finish both
+    // cleanly once the update returns.
+    let mut active_during_dock = None;
+    let mut detached_present_during_dock = false;
+    cx.update(|cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.dock_preview_window(cx);
+            active_during_dock = cx.active_window();
+            detached_present_during_dock = cx.windows().contains(&detached_handle);
+        });
+    });
+    assert_eq!(
+        active_during_dock,
+        Some(detached_handle),
+        "dock_preview_window must not activate the main window while VibexWorkbench is leased"
+    );
+    assert!(
+        detached_present_during_dock,
+        "dock_preview_window must defer removing the detached window until VibexWorkbench's lease ends"
+    );
+    assert_eq!(
+        cx.update(|cx| cx.active_window()),
+        Some(main_handle),
+        "dock_preview_window must activate the main window once the update finishes"
+    );
+    assert!(
+        !cx.update(|cx| cx.windows().contains(&detached_handle)),
+        "dock_preview_window must close the detached window once the update finishes"
+    );
+    cx.run_until_parked();
+    assert_eq!(cx.read(|cx| workbench.read(cx).preview_window), None);
+    assert!(cx.read(|cx| workbench.read(cx).code_preview_visible));
+
+    // Stale main window handles are still cleared when activating the workbench.
+    let stale_handle: AnyWindowHandle = cx.add_window(|_, _| EmptyWindowView).into();
+    cx.update(|cx| {
+        let _ = stale_handle.update(cx, |_, window, _| window.remove_window());
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.window_handle = Some(stale_handle);
+            workbench.activate_workbench_window(cx);
+        });
+    });
+    assert_eq!(
+        cx.read(|cx| workbench.read(cx).window_handle),
+        None,
+        "activate_workbench_window must clear a stale window handle"
+    );
+}
+
+#[gpui::test]
+fn phone_panel_activation_defers_live_window_and_clears_stale_handle(cx: &mut TestAppContext) {
+    struct EmptyWindowView;
+
+    impl Render for EmptyWindowView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let slot = Rc::new(RefCell::new(None));
+    let main_window = cx.add_window(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        ui_state.phone.live_preview_enabled = true;
+        let view =
+            cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let main_handle: AnyWindowHandle = main_window.into();
+    let workbench = slot
+        .borrow_mut()
+        .take()
+        .expect("main window should construct VibexWorkbench");
+    let phone_handle: AnyWindowHandle = cx.add_window(|_, _| EmptyWindowView).into();
+
+    cx.update(|cx| {
+        let _ = main_handle.update(cx, |_, window, _| window.activate_window());
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.active_window()), Some(main_handle));
+
+    // Re-opening the same live phone panel must defer window activation.
+    let mut active_during_open = None;
+    cx.update(|cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.phone_panel.window = Some(phone_handle);
+            workbench.phone_panel.device_id = Some("dev-1".to_string());
+            workbench.phone_panel.open_mode = Some(ComputerPanelMode::Floating);
+            workbench.open_phone_panel_in(
+                "dev-1".to_string(),
+                ComputerPanelMode::Floating,
+                false,
+                cx,
+            );
+            active_during_open = cx.active_window();
+        });
+    });
+    assert_eq!(
+        active_during_open,
+        Some(main_handle),
+        "open_phone_panel_in must not activate the phone window while VibexWorkbench is leased"
+    );
+    assert_eq!(
+        cx.update(|cx| cx.active_window()),
+        Some(phone_handle),
+        "open_phone_panel_in must activate the live phone window once the update finishes"
+    );
+    cx.run_until_parked();
+
+    // A phone panel handle whose window already closed clears its stale state.
+    cx.update(|cx| {
+        let _ = phone_handle.update(cx, |_, window, _| window.remove_window());
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.open_phone_panel_in(
+                "dev-1".to_string(),
+                ComputerPanelMode::Floating,
+                false,
+                cx,
+            );
+        });
+    });
+    cx.read(|cx| {
+        let phone = &workbench.read(cx).phone_panel;
+        assert_eq!(phone.window, None);
+        assert_eq!(phone.device_id, None);
+        assert_eq!(phone.open_mode, None);
+    });
+
+    // If the window closes after scheduling but before the deferred activation
+    // runs, the deferred fallback must still clear the stale handle cleanly.
+    let racing_handle: AnyWindowHandle = cx.add_window(|_, _| EmptyWindowView).into();
+    cx.update(|cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.phone_panel.window = Some(racing_handle);
+            workbench.phone_panel.device_id = Some("dev-2".to_string());
+            workbench.phone_panel.open_mode = Some(ComputerPanelMode::Floating);
+            cx.defer(move |cx| {
+                let _ = racing_handle.update(cx, |_, window, _| window.remove_window());
+            });
+            workbench.open_phone_panel_in(
+                "dev-2".to_string(),
+                ComputerPanelMode::Floating,
+                false,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let phone = &workbench.read(cx).phone_panel;
+        assert_eq!(phone.window, None);
+        assert_eq!(phone.device_id, None);
+        assert_eq!(phone.open_mode, None);
+    });
+}
+
 #[test]
 fn sidebar_width_clamps_to_tauri_limits_and_available_viewport_ratio() {
     assert_eq!(clamp_sidebar_panel_width(100.0, 1_600), 256.0);
