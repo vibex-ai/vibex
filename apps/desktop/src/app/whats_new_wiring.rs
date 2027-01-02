@@ -428,11 +428,22 @@ impl VibexWorkbench {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use vibex_ui::WhatsNewPresentation;
+
+    fn expected_desktop_launch_presentation(version: &str) -> WhatsNewPresentation {
+        bundled_entries()
+            .iter()
+            .find(|entry| entry.version == version)
+            .and_then(|entry| entry.filter_for_surface(WhatsNewSurface::Desktop))
+            .map(|entry| entry.effective_presentation())
+            .unwrap_or(WhatsNewPresentation::Silent)
+    }
 
     #[gpui::test]
     fn whats_new_launch_shows_for_legacy_upgrade_and_advances_watermark_on_dismiss(
         cx: &mut TestAppContext,
     ) {
+        cx.executor().allow_parking();
         cx.update(gpui_component::init);
         let (workbench, cx) = cx.add_window_view(|window, cx| {
             let mut ui_state = DesktopUiStateV1::default();
@@ -449,23 +460,56 @@ mod tests {
         });
 
         let expected_version = env!("CARGO_PKG_VERSION");
+        let expected_presentation = expected_desktop_launch_presentation(expected_version);
         let is_modal = workbench.read_with(cx, |this, _| this.whats_new.is_modal_open());
+        let is_subtle = workbench.read_with(cx, |this, _| this.whats_new.is_subtle_visible());
         let seen_before_dismiss = workbench.read_with(cx, |this, _| {
             this.ui_state.whats_new.last_seen_version.clone()
         });
-        assert!(
-            is_modal,
-            "existing user upgrading to {expected_version} should see modal"
-        );
+        match expected_presentation {
+            WhatsNewPresentation::Modal => {
+                assert!(
+                    is_modal && !is_subtle,
+                    "existing user upgrading to {expected_version} should see modal"
+                );
+            }
+            WhatsNewPresentation::Subtle => {
+                assert!(
+                    is_subtle && !is_modal,
+                    "existing user upgrading to {expected_version} should see subtle notice"
+                );
+            }
+            WhatsNewPresentation::Silent => {
+                panic!("bundled Desktop catalog entry for {expected_version} should not be silent");
+            }
+        }
         assert_eq!(
             seen_before_dismiss, None,
             "watermark must not advance until explicit dismiss"
         );
 
+        if expected_presentation == WhatsNewPresentation::Subtle {
+            workbench.update_in(cx, |this, window, cx| {
+                this.open_whats_new_from_subtle(window, cx);
+            });
+            assert!(workbench.read_with(cx, |this, _| this.whats_new.is_modal_open()));
+            assert!(!workbench.read_with(cx, |this, _| this.whats_new.is_subtle_visible()));
+            assert_eq!(
+                workbench.read_with(cx, |this, _| this
+                    .ui_state
+                    .whats_new
+                    .last_seen_version
+                    .clone()),
+                None,
+                "promoting subtle notice to modal must not advance watermark before dismiss"
+            );
+        }
+
         workbench.update_in(cx, |this, window, cx| {
             this.handle_whats_new_nsh_command(WhatsNewNshCommand::Dismiss, window, cx);
         });
         assert!(!workbench.read_with(cx, |this, _| this.whats_new.is_modal_open()));
+        assert!(!workbench.read_with(cx, |this, _| this.whats_new.is_subtle_visible()));
         assert!(workbench.read_with(cx, |this, _| this.whats_new.nsh_host.is_none()));
         assert_eq!(
             workbench.read_with(cx, |this, _| this
@@ -514,6 +558,7 @@ mod tests {
 
     #[gpui::test]
     fn manual_and_preview_sessions_do_not_mutate_persisted_watermark(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         cx.update(gpui_component::init);
         let (workbench, cx) = cx.add_window_view(|window, cx| {
             let mut ui_state = DesktopUiStateV1::default();
@@ -552,6 +597,7 @@ mod tests {
 
     #[gpui::test]
     fn cta_routing_acknowledges_and_navigates_to_plugins(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         cx.update(gpui_component::init);
         let (workbench, cx) = cx.add_window_view(|window, cx| {
             let mut ui_state = DesktopUiStateV1::default();
@@ -565,7 +611,21 @@ mod tests {
             this.runtime_status = RuntimeStatus::Ready;
             this.evaluate_whats_new_on_launch(cx);
         });
-        assert!(workbench.read_with(cx, |this, _| this.whats_new.is_modal_open()));
+        match expected_desktop_launch_presentation(env!("CARGO_PKG_VERSION")) {
+            WhatsNewPresentation::Modal => {
+                assert!(workbench.read_with(cx, |this, _| this.whats_new.is_modal_open()));
+            }
+            WhatsNewPresentation::Subtle => {
+                assert!(workbench.read_with(cx, |this, _| this.whats_new.is_subtle_visible()));
+                workbench.update_in(cx, |this, window, cx| {
+                    this.open_whats_new_from_subtle(window, cx);
+                });
+                assert!(workbench.read_with(cx, |this, _| this.whats_new.is_modal_open()));
+            }
+            WhatsNewPresentation::Silent => {
+                panic!("bundled Desktop catalog entry should not be silent");
+            }
+        }
 
         workbench.update_in(cx, |this, window, cx| {
             this.handle_whats_new_nsh_command(
