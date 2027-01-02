@@ -47,7 +47,7 @@ use vibex_core::{
 };
 
 use crate::app::VibexWorkbench;
-use crate::gpui_ext::defer_window_activation;
+use crate::gpui_ext::{defer_window_activation, defer_window_removal};
 use crate::locale;
 use crate::platform::open_external_url;
 use crate::plugin_host::{
@@ -1263,9 +1263,7 @@ impl PluginSlotManager {
             self.active_settings_page = None;
         }
         if let Some(handle) = self.floating_windows.remove(key) {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
+            defer_window_removal(handle, cx);
         }
         self.mount_subs.remove(key);
         self.timeline_subscribers.remove(key);
@@ -1320,9 +1318,7 @@ impl PluginSlotManager {
             self.dispose_slot_mount(&key, cx);
         }
         for (_, handle) in self.floating_windows.drain() {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
+            defer_window_removal(handle, cx);
         }
         self.active_right_rail = None;
         self.closing_right_rail = None;

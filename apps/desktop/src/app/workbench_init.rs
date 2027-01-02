@@ -3039,7 +3039,7 @@ impl VibexWorkbench {
         }
         self.computer_panel_open_task = None;
         if let Some(handle) = self.computer_panel_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(handle, cx);
         }
         self.computer_panel_open_mode = None;
 
@@ -3219,7 +3219,7 @@ impl VibexWorkbench {
             }
             // A shell change is a replacement, so the old window is dropped
             // before the new one opens.
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(handle, cx);
         } else if !replace_open && self.computer_panel_open_task.is_some() {
             return;
         }
@@ -3324,8 +3324,7 @@ impl VibexWorkbench {
                             let _ = workbench.update(cx, |workbench, cx| {
                                 workbench.computer_panel_open_task = None;
                                 if let Some(handle) = workbench.computer_panel_window.take() {
-                                    let _ =
-                                        handle.update(cx, |_, window, _| window.remove_window());
+                                    defer_window_removal(handle, cx);
                                 }
                                 workbench.computer_panel_open_mode = None;
                                 cx.notify();
@@ -3538,7 +3537,7 @@ impl VibexWorkbench {
             self.stop_phone_stream_background(prev_id);
         }
         if let Some(prev_handle) = previous_window {
-            let _ = prev_handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(prev_handle, cx);
         }
 
         let reuse = self
@@ -3756,7 +3755,7 @@ impl VibexWorkbench {
                     self.stop_phone_stream_background(prev_id);
                 }
                 if let Some(prev_handle) = previous_handle {
-                    let _ = prev_handle.update(cx, |_, window, _| window.remove_window());
+                    defer_window_removal(prev_handle, cx);
                 }
             }
         }
@@ -3853,8 +3852,7 @@ impl VibexWorkbench {
                             let _ = workbench.update(cx, |workbench, cx| {
                                 workbench.phone_panel.open_task = None;
                                 if let Some(handle) = workbench.phone_panel.window.take() {
-                                    let _ =
-                                        handle.update(cx, |_, window, _| window.remove_window());
+                                    defer_window_removal(handle, cx);
                                 }
                                 workbench.phone_panel.device_id = None;
                                 workbench.phone_panel.open_mode = None;

@@ -55,6 +55,7 @@ use super::BotSpaceTarget;
 use crate::browser_surface::{BrowserSurface, BrowserSurfaceEvent};
 use crate::browser_transport::{BrowserTransport, RemoteBrowserTransport};
 use crate::computer_surface::{ComputerSurface, ComputerSurfaceEvent};
+use crate::gpui_ext::defer_window_removal;
 use crate::locale;
 use crate::motion::hover_listener;
 use crate::phone_surface::{PhoneSurface, PhoneSurfaceEvent};
@@ -3066,7 +3067,7 @@ impl VibexWorkbench {
         // Close any Bot-owned floating computer window before docking in stage.
         self.bot_shell.stage_manager.floating_computer_open_task = None;
         if let Some(handle) = self.bot_shell.stage_manager.floating_computer_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(handle, cx);
         }
 
         let reuse = self
@@ -3141,7 +3142,7 @@ impl VibexWorkbench {
             self.bot_shell.stage_manager.active_modality = None;
         }
         if let Some(prev) = self.bot_shell.stage_manager.floating_computer_window.take() {
-            let _ = prev.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(prev, cx);
         }
 
         let options = if mode.is_floating() {
@@ -3231,7 +3232,7 @@ impl VibexWorkbench {
                                 if let Some(h) =
                                     wb.bot_shell.stage_manager.floating_computer_window.take()
                                 {
-                                    let _ = h.update(cx, |_, window, _| window.remove_window());
+                                    defer_window_removal(h, cx);
                                 }
                                 cx.notify();
                             });
@@ -3326,7 +3327,7 @@ impl VibexWorkbench {
             self.stop_bot_phone_stream_background(prev_id);
         }
         if let Some(prev_handle) = prev_window {
-            let _ = prev_handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(prev_handle, cx);
         }
 
         let reuse = self
@@ -3442,7 +3443,7 @@ impl VibexWorkbench {
             self.bot_shell.stage_manager.active_modality = None;
         }
         if let Some(prev) = self.bot_shell.stage_manager.floating_phone_window.take() {
-            let _ = prev.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(prev, cx);
         }
 
         let phone = backend.phone().clone();
@@ -3552,7 +3553,7 @@ impl VibexWorkbench {
                             wb.bot_shell.stage_manager.floating_phone_device_id = None;
                             if let Some(h) = wb.bot_shell.stage_manager.floating_phone_window.take()
                             {
-                                let _ = h.update(cx, |_, window, _| window.remove_window());
+                                defer_window_removal(h, cx);
                             }
                             wb.stop_bot_phone_stream_background(dev);
                             cx.notify();

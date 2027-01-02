@@ -39,6 +39,16 @@ pub(crate) fn defer_window_activation<T: 'static>(
     });
 }
 
+/// Removes a window after the current entity update finishes so synchronous
+/// platform focus-change callbacks during window teardown cannot re-enter the
+/// requesting entity.
+pub(crate) fn defer_window_removal(handle: impl Into<AnyWindowHandle>, cx: &mut App) {
+    let handle = handle.into();
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    });
+}
+
 /// An icon button that carries an accessible name.
 ///
 /// GPUI attaches `aria_label` in the stateful layer, which `Button` does not
@@ -1041,6 +1051,57 @@ mod tests {
             "target window must activate once the requesting entity's update finishes"
         );
         assert_eq!(cx.read(|cx| owner.read(cx).follow_up_count), 1);
+    }
+
+    #[gpui::test]
+    fn deferred_window_removal_waits_until_owner_update_returns(cx: &mut TestAppContext) {
+        struct RemovalOwner {
+            closed_count: usize,
+        }
+
+        struct EmptyWindowView;
+
+        impl gpui::Render for EmptyWindowView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let owner = cx.update(|cx| cx.new(|_| RemovalOwner { closed_count: 0 }));
+        let target_window = cx.add_window(|_, _| EmptyWindowView);
+        let target_handle: AnyWindowHandle = target_window.into();
+
+        // A synchronous observer that updates `owner` during window teardown
+        // would double-lease panic if `remove_window` ran inline.
+        let owner_for_close = owner.clone();
+        let _subscription = cx.update(|cx| {
+            cx.on_window_closed(move |cx, window_id| {
+                if window_id == target_handle.window_id() {
+                    owner_for_close.update(cx, |owner, cx| {
+                        owner.closed_count += 1;
+                        cx.notify();
+                    });
+                }
+            })
+        });
+
+        let mut present_during_update = false;
+        cx.update(|cx| {
+            owner.update(cx, |_, cx| {
+                defer_window_removal(target_window, cx);
+                present_during_update = cx.windows().contains(&target_handle);
+            });
+        });
+
+        assert!(
+            present_during_update,
+            "target window must stay open while the requesting entity is still leased"
+        );
+        assert!(
+            !cx.update(|cx| cx.windows().contains(&target_handle)),
+            "target window must be removed once the requesting entity's update finishes"
+        );
+        assert_eq!(cx.read(|cx| owner.read(cx).closed_count), 1);
     }
 
     /// Two pinned regions in one window must not share a bar view.

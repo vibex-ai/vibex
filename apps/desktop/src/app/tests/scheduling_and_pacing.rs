@@ -1823,6 +1823,121 @@ fn phone_panel_activation_defers_live_window_and_clears_stale_handle(cx: &mut Te
     });
 }
 
+#[gpui::test]
+fn floating_window_removal_paths_defer_until_workbench_update_returns(cx: &mut TestAppContext) {
+    struct EmptyWindowView;
+
+    impl Render for EmptyWindowView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let slot = Rc::new(RefCell::new(None));
+    let _main_window = cx.add_window(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        ui_state.phone.live_preview_enabled = true;
+        let view =
+            cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+        *slot.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let workbench = slot
+        .borrow_mut()
+        .take()
+        .expect("main window should construct VibexWorkbench");
+
+    let phone_handle: AnyWindowHandle = cx.add_window(|_, _| EmptyWindowView).into();
+    let bot_overlay_handle: AnyWindowHandle = cx.add_window(|_, _| EmptyWindowView).into();
+    let plugin_single_handle: AnyWindowHandle = cx.add_window(|_, _| EmptyWindowView).into();
+    let plugin_authority_handle: AnyWindowHandle = cx.add_window(|_, _| EmptyWindowView).into();
+    let watched_ids = [
+        phone_handle.window_id(),
+        bot_overlay_handle.window_id(),
+        plugin_single_handle.window_id(),
+        plugin_authority_handle.window_id(),
+    ];
+
+    // Touching `workbench` synchronously inside `on_window_closed` exercises
+    // the exact double-lease failure mode if any removal runs inline.
+    let closed_with_free_workbench = Rc::new(Cell::new(0usize));
+    let closed_counter = closed_with_free_workbench.clone();
+    let workbench_for_close = workbench.clone();
+    let _close_probe = cx.update(|cx| {
+        cx.on_window_closed(move |cx, window_id| {
+            if watched_ids.contains(&window_id) {
+                workbench_for_close.update(cx, |_, _| {
+                    closed_counter.set(closed_counter.get() + 1);
+                });
+            }
+        })
+    });
+
+    // 1. Replacing an existing phone window in `open_phone_panel_in`.
+    let mut phone_present_during_update = false;
+    cx.update(|cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.phone_panel.window = Some(phone_handle);
+            workbench.phone_panel.device_id = Some("dev-1".to_string());
+            workbench.phone_panel.open_mode = Some(ComputerPanelMode::Floating);
+            workbench.open_phone_panel_in("dev-1".to_string(), ComputerPanelMode::Window, true, cx);
+            phone_present_during_update = cx.windows().contains(&phone_handle);
+        });
+    });
+    assert!(phone_present_during_update);
+    assert!(!cx.update(|cx| cx.windows().contains(&phone_handle)));
+    assert_eq!(cx.read(|cx| workbench.read(cx).phone_panel.window), None);
+
+    // 2. Stopping Bot Live Co-Pilot and tearing down its overlay window.
+    let mut overlay_present_during_update = false;
+    cx.update(|cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.bot_live_overlay_window = Some(bot_overlay_handle);
+            workbench.stop_bot_live_copilot_from_ui(cx);
+            overlay_present_during_update = cx.windows().contains(&bot_overlay_handle);
+        });
+    });
+    assert!(overlay_present_during_update);
+    assert!(!cx.update(|cx| cx.windows().contains(&bot_overlay_handle)));
+    assert_eq!(
+        cx.read(|cx| workbench.read(cx).bot_live_overlay_window),
+        None
+    );
+
+    // 3. Disposing one plugin floating window and clearing the rest on authority switch.
+    let plugin_id = vibex_core::PluginId::parse("demo.plugin").expect("valid plugin id");
+    let key_single = crate::plugin_slots::PluginSlotKey::new(plugin_id.clone(), "panel-a");
+    let key_authority = crate::plugin_slots::PluginSlotKey::new(plugin_id, "panel-b");
+    let mut plugin_single_present = false;
+    let mut plugin_authority_present = false;
+    cx.update(|cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench
+                .plugin_slots
+                .floating_windows
+                .insert(key_single.clone(), plugin_single_handle);
+            workbench
+                .plugin_slots
+                .floating_windows
+                .insert(key_authority.clone(), plugin_authority_handle);
+
+            workbench.plugin_slots.dispose_slot_mount(&key_single, cx);
+            plugin_single_present = cx.windows().contains(&plugin_single_handle);
+
+            workbench.plugin_slots.clear_all_for_authority_switch(cx);
+            plugin_authority_present = cx.windows().contains(&plugin_authority_handle);
+        });
+    });
+    assert!(plugin_single_present);
+    assert!(plugin_authority_present);
+    assert!(!cx.update(|cx| cx.windows().contains(&plugin_single_handle)));
+    assert!(!cx.update(|cx| cx.windows().contains(&plugin_authority_handle)));
+    assert!(cx.read(|cx| workbench.read(cx).plugin_slots.floating_windows.is_empty()));
+    assert_eq!(closed_with_free_workbench.get(), watched_ids.len());
+}
+
 #[test]
 fn sidebar_width_clamps_to_tauri_limits_and_available_viewport_ratio() {
     assert_eq!(clamp_sidebar_panel_width(100.0, 1_600), 256.0);

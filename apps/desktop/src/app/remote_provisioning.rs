@@ -5476,16 +5476,16 @@ impl VibexWorkbench {
         self.phone_panel.open_task = None;
         self.bot_live_pill_open_task = None;
         if let Some(handle) = self.bot_live_pill_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(handle, cx);
         }
         self.bot_live_overlay_open_task = None;
         if let Some(handle) = self.bot_live_overlay_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(handle, cx);
         }
         self.bot_shell.active_live_copilot = None;
         self.bot_shell.returning_live_bot_id = None;
         if let Some(handle) = self.computer_panel_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(handle, cx);
         }
         self.computer_panel_open_mode = None;
         self.phone_panel.open_mode = None;

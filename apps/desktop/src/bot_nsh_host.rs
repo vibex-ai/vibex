@@ -46,7 +46,7 @@ use super::bot_wiring::{BotSpaceTarget, format_bot_backend_error};
 use super::{
     AGENT_TIMELINE_TURN_WINDOW, VibexWorkbench, attachment_preview_image_format, unix_timestamp_ms,
 };
-use crate::gpui_ext::defer_window_activation;
+use crate::gpui_ext::{defer_window_activation, defer_window_removal};
 
 fn current_bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
@@ -10329,10 +10329,10 @@ impl VibexWorkbench {
         self.bot_shell.takeoff_pending_fallback_task = None;
         self.bot_shell.returning_live_bot_id = None;
         if let Some(prev) = self.bot_live_pill_window.take() {
-            let _ = prev.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(prev, cx);
         }
         if let Some(prev_ov) = self.bot_live_overlay_window.take() {
-            let _ = prev_ov.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(prev_ov, cx);
         }
 
         let bot_for_open = bot.clone();
@@ -10493,7 +10493,7 @@ impl VibexWorkbench {
         self.bot_shell.takeoff_pending_fallback_task = None;
         self.bot_live_overlay_open_task = None;
         if let Some(handle) = self.bot_live_overlay_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(handle, cx);
         }
 
         if allow_return_animation
@@ -10515,7 +10515,7 @@ impl VibexWorkbench {
 
         self.bot_shell.returning_live_bot_id = None;
         if let Some(handle) = self.bot_live_pill_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(handle, cx);
         }
         cx.notify();
     }
@@ -10884,12 +10884,10 @@ impl VibexWorkbench {
                             let bot_id = bot_id.clone();
                             let _ = workbench.update(cx, |this, cx| {
                                 if let Some(handle) = this.bot_live_pill_window.take() {
-                                    let _ =
-                                        handle.update(cx, |_, window, _| window.remove_window());
+                                    defer_window_removal(handle, cx);
                                 }
                                 if let Some(handle) = this.bot_live_overlay_window.take() {
-                                    let _ =
-                                        handle.update(cx, |_, window, _| window.remove_window());
+                                    defer_window_removal(handle, cx);
                                 }
                                 if this.bot_shell.returning_live_bot_id.as_ref() == Some(&bot_id) {
                                     this.bot_shell.returning_live_bot_id = None;
@@ -10960,7 +10958,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         if let Some(prev) = self.bot_live_overlay_window.take() {
-            let _ = prev.update(cx, |_, window, _| window.remove_window());
+            defer_window_removal(prev, cx);
         }
 
         let app_id = super::release_application_id().ok().map(str::to_string);
@@ -10996,8 +10994,7 @@ impl VibexWorkbench {
                         crate::bot_live_overlay::BotLiveOverlaySurfaceEvent::Closed => {
                             let _ = workbench.update(cx, |this, cx| {
                                 if let Some(handle) = this.bot_live_overlay_window.take() {
-                                    let _ =
-                                        handle.update(cx, |_, window, _| window.remove_window());
+                                    defer_window_removal(handle, cx);
                                 }
                                 cx.notify();
                             });
