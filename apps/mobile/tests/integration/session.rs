@@ -1534,6 +1534,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_toggle_find: Rc::new(move || find_open.update(|open| *open = !*open)),
         plan,
         goal,
+        background_tasks: signal(Vec::new()),
         predicted_input: signal(None),
         history,
         history_open,
@@ -9075,4 +9076,70 @@ fn timeline_syncing_shows_loading_notice_and_hides_paused_continue_banner() {
         !app.screen().shows("The last turn was paused."),
         "paused continue banner stays hidden after settled sync"
     );
+}
+
+#[component]
+fn BackgroundWorkBarShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let background_tasks = signal(vec![
+        session::BackgroundTaskView {
+            id: "bg-1".to_owned(),
+            label: "Subagent".to_owned(),
+            summary: "Explore repository".to_owned(),
+            status: session::BackgroundTaskStatus::Started,
+            started_at_ms: 1_000,
+        },
+        session::BackgroundTaskView {
+            id: "bg-2".to_owned(),
+            label: "Reviewer".to_owned(),
+            summary: "Audit diff".to_owned(),
+            status: session::BackgroundTaskStatus::Running,
+            started_at_ms: 2_000,
+        },
+    ]);
+    // Keep the session Idle and hide plan/goal chrome to prove active
+    // background subagents remain visible after `end_turn`.
+    host.sessions.update(|sessions| {
+        if let Some(first) = sessions.first_mut() {
+            first.state = SessionState::Idle;
+        }
+    });
+    host.show_plan_goal = signal(false);
+    host.background_tasks = background_tasks;
+    view()
+        .flex_1()
+        .flex_col()
+        .child(
+            nsh_base::button()
+                .test_id("finish-background-work")
+                .on_press(move || background_tasks.set(Vec::new()))
+                .child(text("Finish background work")),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn background_work_bar_renders_above_composer_when_idle_and_expands_tasks() {
+    let mut config = EngineConfig::new(Root::of::<BackgroundWorkBarShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+
+    app.wait_for("id:mobile-session-background-work-bar")
+        .unwrap();
+    app.wait_for("Background work · 2").unwrap();
+    app.wait_for("Reviewer: Audit diff").unwrap();
+
+    app.press("id:mobile-session-background-work-toggle")
+        .unwrap();
+    app.wait_for("id:mobile-session-background-work-list")
+        .unwrap();
+    app.wait_for("Explore repository").unwrap();
+    app.wait_for("Audit diff").unwrap();
+
+    app.press("id:finish-background-work").unwrap();
+    app.wait_for_gone(
+        "id:mobile-session-background-work-bar",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
 }

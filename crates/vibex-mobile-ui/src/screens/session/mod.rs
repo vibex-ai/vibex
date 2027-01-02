@@ -540,6 +540,23 @@ pub struct GoalView {
     pub can_clear: bool,
 }
 
+/// Lifecycle phase of an active background task or subagent above the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundTaskStatus {
+    Started,
+    Running,
+}
+
+/// One active background task or subagent running for the open session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackgroundTaskView {
+    pub id: String,
+    pub label: String,
+    pub summary: String,
+    pub status: BackgroundTaskStatus,
+    pub started_at_ms: i64,
+}
+
 /// The Agent's predicted next prompt for the open session, shown as a tappable
 /// suggestion above the empty composer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -892,6 +909,8 @@ pub struct SessionHost {
     /// The Agent's current plan and the session's goal.
     pub plan: Signal<Option<PlanView>>,
     pub goal: Signal<Option<GoalView>>,
+    /// Active background tasks and subagents running for the open session.
+    pub background_tasks: Signal<Vec<BackgroundTaskView>>,
     /// The Agent's predicted next prompt for the open session.
     pub predicted_input: Signal<Option<PredictedInputView>>,
     /// The prompts already sent in this session.
@@ -9247,6 +9266,7 @@ fn composer(
     let show_plan_goal = host.show_plan_goal;
     let plan = host.plan;
     let goal = host.goal;
+    let background_tasks = host.background_tasks;
     let predicted_input = host.predicted_input;
     let queued = host.queued;
     let queue_paused = host.queue_paused;
@@ -9302,6 +9322,7 @@ fn composer(
     let voice_holding = signal(false);
     let voice_zone = signal(VoiceGestureZone::FillDraft);
     let plan_open = signal(false);
+    let background_tasks_open = signal(false);
     let dismissed_predicted = signal::<Option<SharedString>>(None);
     let on_open_runtime: Rc<dyn Fn(RuntimePanel)> = {
         let open = host.on_open_runtime.clone();
@@ -9400,9 +9421,15 @@ fn composer(
     effect(move || {
         active.get();
         plan_open.set(false);
+        background_tasks_open.set(false);
         queue_expanded.set(true);
         add_open.set(false);
         editing_queued_in_composer.set(None);
+    });
+    effect(move || {
+        if background_tasks.with(Vec::is_empty) {
+            background_tasks_open.set(false);
+        }
     });
     effect(move || {
         if editing.get() {
@@ -9584,6 +9611,10 @@ fn composer(
         .child(when(
             move || !bot_chat_active.get() && show_plan_goal.get() && plan.get().is_some(),
             move || plan_bar(plan, plan_open),
+        ))
+        .child(when(
+            move || !bot_chat_active.get() && !background_tasks.with(Vec::is_empty),
+            move || background_tasks_bar(background_tasks, background_tasks_open),
         ))
         .child(when(
             move || {
@@ -11182,6 +11213,226 @@ fn plan_bar(plan: Signal<Option<PlanView>>, open: Signal<bool>) -> impl IntoElem
                                                 theme::text_secondary()
                                             }
                                         }),
+                                )
+                        },
+                    ))
+            },
+        ))
+}
+
+fn background_task_default_label_for_locale(locale: vibex_locale::locale::Locale) -> &'static str {
+    locale.text("Background work", "后台工作", "背景工作")
+}
+
+fn background_task_display_label_for_locale(
+    task: &BackgroundTaskView,
+    locale: vibex_locale::locale::Locale,
+) -> String {
+    let label = task.label.trim();
+    if label.is_empty() {
+        background_task_default_label_for_locale(locale).to_owned()
+    } else {
+        label.to_owned()
+    }
+}
+
+fn background_task_display_label(task: &BackgroundTaskView) -> String {
+    background_task_display_label_for_locale(task, copy::language().locale())
+}
+
+fn background_task_status_label_for_locale(
+    status: BackgroundTaskStatus,
+    locale: vibex_locale::locale::Locale,
+) -> &'static str {
+    match status {
+        BackgroundTaskStatus::Started => locale.text("Started", "已开始", "已開始"),
+        BackgroundTaskStatus::Running => locale.text("Running", "进行中", "進行中"),
+    }
+}
+
+fn background_task_status_label(status: BackgroundTaskStatus) -> &'static str {
+    background_task_status_label_for_locale(status, copy::language().locale())
+}
+
+fn background_task_status_meta_for_locale(
+    task: &BackgroundTaskView,
+    locale: vibex_locale::locale::Locale,
+) -> String {
+    let status = background_task_status_label_for_locale(task.status, locale);
+    if task.started_at_ms > 0 {
+        format!("{status} · {}", work_duration(task.started_at_ms, 0, false))
+    } else {
+        status.to_owned()
+    }
+}
+
+fn background_task_status_meta(task: &BackgroundTaskView) -> String {
+    background_task_status_meta_for_locale(task, copy::language().locale())
+}
+
+fn background_tasks_header_copy_for_locale(
+    tasks: &[BackgroundTaskView],
+    locale: vibex_locale::locale::Locale,
+) -> (String, String) {
+    let Some(latest) = tasks.last() else {
+        return (String::new(), String::new());
+    };
+    let latest_label = background_task_display_label_for_locale(latest, locale);
+    if tasks.len() == 1 {
+        (latest_label, latest.summary.clone())
+    } else {
+        let title = format!(
+            "{} · {}",
+            background_task_default_label_for_locale(locale),
+            tasks.len()
+        );
+        let summary = if latest.summary.trim().is_empty() {
+            latest_label
+        } else if latest.label.trim().is_empty() {
+            latest.summary.clone()
+        } else {
+            format!("{latest_label}: {}", latest.summary)
+        };
+        (title, summary)
+    }
+}
+
+fn background_tasks_header_copy(tasks: &[BackgroundTaskView]) -> (String, String) {
+    background_tasks_header_copy_for_locale(tasks, copy::language().locale())
+}
+
+fn background_task_default_label() -> &'static str {
+    background_task_default_label_for_locale(copy::language().locale())
+}
+
+/// Active background tasks and subagents running for the open session, aligned
+/// with the desktop composer collaboration bar and TUI background-work band.
+fn background_tasks_bar(
+    tasks: Signal<Vec<BackgroundTaskView>>,
+    open: Signal<bool>,
+) -> impl IntoElement {
+    let expanded = computed(move || open.get());
+    surface::card()
+        .test_id("mobile-session-background-work-bar")
+        .child(
+            button()
+                .test_id("mobile-session-background-work-toggle")
+                .w_full()
+                .min_h(px(theme::ROW_HEIGHT))
+                .pl(px(surface::ROW_INSET))
+                .pr(px(theme::SPACING_MD))
+                .flex_row()
+                .items_center()
+                .gap(px(theme::SPACING_SM))
+                .accessibility_label(background_task_default_label())
+                .active(|style| style.bg(theme::row_pressed_bg()))
+                .on_press(move || open.update(|open| *open = !*open))
+                .child(crate::ui::activity::spinner(14.0, theme::primary))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .child(
+                            text(move || tasks.with(|list| background_tasks_header_copy(list).0))
+                                .truncate()
+                                .text_size(px(theme::font_detail()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::foreground),
+                        )
+                        .child(
+                            text(move || tasks.with(|list| background_tasks_header_copy(list).1))
+                                .truncate()
+                                .text_size(px(theme::font_micro()))
+                                .text_color(theme::text_muted),
+                        ),
+                )
+                .child(
+                    text(move || {
+                        tasks.with(|list| {
+                            if list.len() > 1 {
+                                list.len().to_string()
+                            } else {
+                                list.last()
+                                    .map(|task| {
+                                        background_task_status_label(task.status).to_owned()
+                                    })
+                                    .unwrap_or_default()
+                            }
+                        })
+                    })
+                    .flex_shrink_0()
+                    .text_size(px(theme::font_micro()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_muted),
+                )
+                .child(disclosure_chevron(expanded)),
+        )
+        .child(when(
+            move || open.get(),
+            move || {
+                view()
+                    .test_id("mobile-session-background-work-list")
+                    .w_full()
+                    .flex_col()
+                    .px(px(surface::ROW_INSET))
+                    .py(px(theme::SPACING_SM))
+                    .gap(px(theme::SPACING_SM))
+                    .border_t_1()
+                    .border_color(theme::hairline)
+                    .child(each(
+                        move || tasks.get(),
+                        |task| task.id.clone(),
+                        move |task, _| {
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(theme::SPACING_SM))
+                                .child(
+                                    view()
+                                        .pt(px(5.0))
+                                        .flex_shrink_0()
+                                        .child(surface::status_dot(theme::accent_blue)),
+                                )
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(theme::SPACING_SM))
+                                                .child(
+                                                    text(move || {
+                                                        task.with(background_task_display_label)
+                                                    })
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .text_size(px(theme::font_caption()))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_secondary),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        task.with(background_task_status_meta)
+                                                    })
+                                                    .flex_shrink_0()
+                                                    .text_size(px(theme::font_micro()))
+                                                    .text_color(theme::text_muted),
+                                                ),
+                                        )
+                                        .child(
+                                            text(move || task.with(|item| item.summary.clone()))
+                                                .truncate()
+                                                .text_size(px(theme::font_micro()))
+                                                .text_color(theme::text_muted),
+                                        ),
                                 )
                         },
                     ))
@@ -17037,6 +17288,67 @@ mod tests {
         assert_eq!(
             viewed_image_label_for_locale(0, false, Locale::En),
             "Viewed 1 image"
+        );
+    }
+
+    #[test]
+    fn background_tasks_header_copy_formats_single_fallback_and_multi_task_summaries() {
+        use super::{
+            BackgroundTaskStatus, BackgroundTaskView, background_task_status_meta_for_locale,
+            background_tasks_header_copy_for_locale,
+        };
+        use vibex_locale::locale::Locale;
+
+        assert_eq!(
+            background_tasks_header_copy_for_locale(&[], Locale::En),
+            (String::new(), String::new())
+        );
+
+        let single = BackgroundTaskView {
+            id: "bg-1".to_owned(),
+            label: "Subagent".to_owned(),
+            summary: "Explore workspace".to_owned(),
+            status: BackgroundTaskStatus::Started,
+            started_at_ms: 0,
+        };
+        assert_eq!(
+            background_tasks_header_copy_for_locale(std::slice::from_ref(&single), Locale::En),
+            ("Subagent".to_owned(), "Explore workspace".to_owned())
+        );
+        assert_eq!(
+            background_task_status_meta_for_locale(&single, Locale::En),
+            "Started"
+        );
+
+        let unlabeled = BackgroundTaskView {
+            id: "bg-2".to_owned(),
+            label: "   ".to_owned(),
+            summary: "Indexing files".to_owned(),
+            status: BackgroundTaskStatus::Running,
+            started_at_ms: 1_000,
+        };
+        assert_eq!(
+            background_tasks_header_copy_for_locale(std::slice::from_ref(&unlabeled), Locale::ZhCn),
+            ("后台工作".to_owned(), "Indexing files".to_owned())
+        );
+        assert!(
+            background_task_status_meta_for_locale(&unlabeled, Locale::ZhCn)
+                .starts_with("进行中 · ")
+        );
+
+        let second = BackgroundTaskView {
+            id: "bg-3".to_owned(),
+            label: "Reviewer".to_owned(),
+            summary: "Review diff".to_owned(),
+            status: BackgroundTaskStatus::Running,
+            started_at_ms: 2_000,
+        };
+        assert_eq!(
+            background_tasks_header_copy_for_locale(&[single, second], Locale::En),
+            (
+                "Background work · 2".to_owned(),
+                "Reviewer: Review diff".to_owned()
+            )
         );
     }
 }

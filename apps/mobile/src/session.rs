@@ -90,15 +90,15 @@ use vibex_mobile_ui::{
     },
     screens::session::{
         ActivityDetail, ActivityGlyph, ActivityImagePreview, ActivityImageState, ActivityView,
-        AgentReadinessView, AttachmentItem, CommandEntry, ComposerHistoryEntry, ConversationState,
-        EntryKind, GoalControl, GoalPhaseView, GoalView, MessageDelivery, PaletteStatus,
-        PendingPermission, PendingQuestion, PermissionChoice, PermissionOption, PlanStepState,
-        PlanStepView, PlanView, PredictedInputView, QuestionAnswer, QuestionField,
-        QuestionFieldKind, QuestionOption, QuestionResponse, QueuedMessageView, RuntimeChoiceView,
-        RuntimeFeatureView, RuntimeOptionView, RuntimePickerHost, RuntimeSummaryView,
-        ScheduledSendView, SessionHost, SessionState, SessionSummary, SessionTerminalHost,
-        SidebarRowKind, SidebarRowView, SidebarSectionKind, SidebarSectionView,
-        SidebarSessionFilter, SidebarSessionFilters, SidebarSessionSortMode,
+        AgentReadinessView, AttachmentItem, BackgroundTaskStatus, BackgroundTaskView, CommandEntry,
+        ComposerHistoryEntry, ConversationState, EntryKind, GoalControl, GoalPhaseView, GoalView,
+        MessageDelivery, PaletteStatus, PendingPermission, PendingQuestion, PermissionChoice,
+        PermissionOption, PlanStepState, PlanStepView, PlanView, PredictedInputView,
+        QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, QuestionResponse,
+        QueuedMessageView, RuntimeChoiceView, RuntimeFeatureView, RuntimeOptionView,
+        RuntimePickerHost, RuntimeSummaryView, ScheduledSendView, SessionHost, SessionState,
+        SessionSummary, SessionTerminalHost, SidebarRowKind, SidebarRowView, SidebarSectionKind,
+        SidebarSectionView, SidebarSessionFilter, SidebarSessionFilters, SidebarSessionSortMode,
         SidebarSideChatBadgeState, SidebarTree, TimelineEntry, TokenUsageView, TurnFileChange,
         VoiceComposerHost, mention_query, skill_query, slash_query, viewed_image_label,
     },
@@ -1395,6 +1395,7 @@ pub struct SessionService {
     find_open: Signal<bool>,
     plan: Signal<Option<PlanView>>,
     goal: Signal<Option<GoalView>>,
+    background_tasks: Signal<Vec<BackgroundTaskView>>,
     predicted_input: Signal<Option<PredictedInputView>>,
     history: Signal<Vec<ComposerHistoryEntry>>,
     history_open: Signal<bool>,
@@ -1885,6 +1886,7 @@ impl SessionService {
             find_open: signal(false),
             plan: signal(None),
             goal: signal(None),
+            background_tasks: signal(Vec::new()),
             predicted_input: signal(None),
             history: signal(Vec::new()),
             history_open: signal(false),
@@ -2692,6 +2694,7 @@ impl SessionService {
             },
             plan: self.plan,
             goal: self.goal,
+            background_tasks: self.background_tasks,
             predicted_input: self.predicted_input,
             history: self.history,
             history_open: self.history_open,
@@ -6254,6 +6257,7 @@ impl SessionService {
         *self.question_request.borrow_mut() = None;
         self.plan.set(None);
         self.goal.set(None);
+        self.background_tasks.set(Vec::new());
         self.predicted_input.set(None);
         self.needs_continue.set(false);
         self.auto_continue_armed.set(false);
@@ -10762,7 +10766,16 @@ impl SessionService {
                     text: SharedString::from(prediction.text),
                 });
             drop(model_guard);
-            self.commit_published_timeline(active, entries, None, None, predicted_input, false, 0);
+            self.commit_published_timeline(
+                active,
+                entries,
+                None,
+                None,
+                Vec::new(),
+                predicted_input,
+                false,
+                0,
+            );
             return;
         }
         self.bots.clear_turn_activity();
@@ -11078,6 +11091,7 @@ impl SessionService {
         };
         let plan = plan_view(&model.items);
         let goal = goal_view(&model.items);
+        let background_tasks = background_tasks_view(&model.items);
         let predicted_input = (!timeline_incomplete)
             .then(|| vibex_desktop_model::predicted_session_input_from_items(&model.items))
             .flatten()
@@ -11100,6 +11114,7 @@ impl SessionService {
             entries,
             plan,
             goal,
+            background_tasks,
             predicted_input,
             needs_continue,
             editable,
@@ -11113,6 +11128,7 @@ impl SessionService {
         mut entries: Vec<TimelineEntry>,
         plan: Option<PlanView>,
         goal: Option<GoalView>,
+        background_tasks: Vec<BackgroundTaskView>,
         predicted_input: Option<PredictedInputView>,
         needs_continue: bool,
         editable: i64,
@@ -11169,6 +11185,12 @@ impl SessionService {
         self.settle_pending_turn();
         self.plan.set(plan);
         self.goal.set(goal);
+        if self
+            .background_tasks
+            .with_untracked(|current| *current != background_tasks)
+        {
+            self.background_tasks.set(background_tasks);
+        }
         if self
             .predicted_input
             .with_untracked(|current| *current != predicted_input)
@@ -23766,6 +23788,41 @@ fn goal_view(items: &[vibex_core::TimelineItem]) -> Option<GoalView> {
         .map(|goal| goal_view_from_snapshot_with_actions(goal, &payload.actions))
 }
 
+fn background_tasks_view(items: &[vibex_core::TimelineItem]) -> Vec<BackgroundTaskView> {
+    vibex_desktop_model::active_collaborations(items)
+        .into_iter()
+        .enumerate()
+        .map(|(index, collaboration)| {
+            let label = collaboration
+                .agent_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION {
+                        // Leave empty so the mobile UI layer resolves the
+                        // localized default label dynamically on locale change.
+                        String::new()
+                    } else {
+                        collaboration.action.clone()
+                    }
+                });
+            let status = match collaboration.status {
+                vibex_core::ToolCallStatus::Started => BackgroundTaskStatus::Started,
+                _ => BackgroundTaskStatus::Running,
+            };
+            BackgroundTaskView {
+                id: format!("bg-task-{}-{index}", collaboration.started_at_ms),
+                label,
+                summary: collaboration.summary,
+                status,
+                started_at_ms: collaboration.started_at_ms,
+            }
+        })
+        .collect()
+}
+
 fn goal_view_from_snapshot(goal: &vibex_core::GoalSnapshot) -> Option<GoalView> {
     Some(goal_view_from_snapshot_with_actions(goal, &[]))
 }
@@ -27659,6 +27716,13 @@ mod optimistic_send_tests {
             can_resume: false,
             can_clear: true,
         }));
+        service.background_tasks.set(vec![BackgroundTaskView {
+            id: "bg-task-1".to_owned(),
+            label: "Subagent".to_owned(),
+            summary: "Explore workspace".to_owned(),
+            status: BackgroundTaskStatus::Running,
+            started_at_ms: 1_000,
+        }]);
         service.pending.set(Some(PendingPermission {
             request_id: "perm-a".to_owned(),
             title: "Allow tool".to_owned(),
@@ -27689,6 +27753,7 @@ mod optimistic_send_tests {
         assert!(!service.auto_continue_armed.get());
         assert!(service.plan.get_untracked().is_none());
         assert!(service.goal.get_untracked().is_none());
+        assert!(service.background_tasks.get_untracked().is_empty());
         assert!(service.pending.get_untracked().is_none());
         assert!(service.question.get_untracked().is_none());
         assert!(!service.editing.get_untracked());
@@ -37857,6 +37922,92 @@ mod background_send_reconciliation_tests {
             super::resolve_notification_action_decision(&target, Some("unknown")),
             None
         );
+    }
+
+    #[test]
+    fn background_tasks_view_projects_running_collaborations_and_drops_terminal_rows() {
+        let session_id = VibexSessionId::new();
+        let make_collab = |sequence: i64,
+                           timestamp_ms: i64,
+                           correlation: &str,
+                           label: Option<&str>,
+                           status: vibex_core::ToolCallStatus,
+                           summary: &str| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::Collaboration,
+            correlation_id: None,
+            provider_correlation_id: Some(correlation.to_owned()),
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::Collaboration(vibex_core::CollaborationPayload {
+                action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.to_owned(),
+                status,
+                summary: summary.to_owned(),
+                agent_label: label.map(str::to_owned),
+                delegation_id: None,
+                child_session_id: None,
+                raw_extension: None,
+            }),
+        };
+
+        let items = vec![
+            make_collab(
+                1,
+                1_000,
+                "bg-1",
+                Some("Subagent"),
+                vibex_core::ToolCallStatus::Started,
+                "Explore workspace",
+            ),
+            make_collab(
+                2,
+                1_500,
+                "bg-1",
+                Some("Subagent"),
+                vibex_core::ToolCallStatus::Progress,
+                "Reading files",
+            ),
+            make_collab(
+                3,
+                2_000,
+                "bg-2",
+                None,
+                vibex_core::ToolCallStatus::Started,
+                "Background work is running",
+            ),
+            make_collab(
+                4,
+                2_500,
+                "bg-done",
+                Some("Finished"),
+                vibex_core::ToolCallStatus::Started,
+                "Started",
+            ),
+            make_collab(
+                5,
+                3_000,
+                "bg-done",
+                Some("Finished"),
+                vibex_core::ToolCallStatus::Completed,
+                "Completed",
+            ),
+        ];
+
+        let projected = super::background_tasks_view(&items);
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected[0].label, "Subagent");
+        assert_eq!(projected[0].summary, "Reading files");
+        assert_eq!(projected[0].status, super::BackgroundTaskStatus::Running);
+        assert_eq!(projected[0].started_at_ms, 1_000);
+        // Unlabeled background_task leaves label empty for locale-dynamic fallback in vibex-mobile-ui.
+        assert_eq!(projected[1].label, "");
+        assert_eq!(projected[1].status, super::BackgroundTaskStatus::Started);
+        assert_eq!(projected[1].started_at_ms, 2_000);
     }
 }
 
