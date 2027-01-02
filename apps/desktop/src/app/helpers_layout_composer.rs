@@ -11945,6 +11945,7 @@ pub(in crate::app) struct SettingsNshHostState {
     pub(in crate::app) nsh_view: Entity<nsh_platform_gpui::AppView>,
     pub(in crate::app) bridge: Arc<SettingsBridge>,
     pub(in crate::app) _command_task: Task<()>,
+    pub(in crate::app) window_id: gpui::WindowId,
     pub(in crate::app) last_dark: bool,
     pub(in crate::app) last_theme_overrides: Option<String>,
     pub(in crate::app) last_theme_overrides_key: Option<crate::nsh_host::NshThemeOverridesKey>,

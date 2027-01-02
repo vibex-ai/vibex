@@ -294,6 +294,35 @@ impl WorkflowFlowchartView {
         self.refresh(cx);
     }
 
+    /// Tears down the window-bound embedded NSH host (for example when closing
+    /// the main window to the system tray) without clearing workflow state or
+    /// stopping background polling.
+    pub(crate) fn stop_nsh_host(&mut self, cx: &mut Context<Self>) {
+        if let Some(host) = self.nsh_host.take() {
+            host.stop(cx);
+        }
+        self.snapshot_dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nsh_host_window_id(&self) -> Option<gpui::WindowId> {
+        self.nsh_host.as_ref().and_then(|host| host.env.window_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_test_nsh_command(&self, cmd: WorkflowNshCommand) -> bool {
+        let Some(host) = self.nsh_host.as_ref() else {
+            return false;
+        };
+        host.bridge.send(cmd);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn zoom_for_test(&self) -> f32 {
+        self.zoom
+    }
+
     /// Stops background polling and tears down the embedded NSH host when the
     /// experimental Workflows feature is disabled.
     pub fn deactivate(&mut self, cx: &mut Context<Self>) {
@@ -844,11 +873,11 @@ impl WorkflowFlowchartView {
         }
     }
 
-    fn ensure_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .nsh_host
             .as_ref()
-            .is_some_and(|host| host.env.needs_font_table_reset(cx))
+            .is_some_and(|host| host.env.needs_host_reset(window, cx))
             && let Some(old) = self.nsh_host.take()
         {
             old.stop(cx);
@@ -867,13 +896,22 @@ impl WorkflowFlowchartView {
                 window,
                 cx,
             );
-            let command_task = cx.spawn_in(window, async move |this, cx| {
+            let window_handle = window.window_handle();
+            let command_task = cx.spawn(async move |this, cx| {
                 while let Some(cmd) = command_rx.next().await {
-                    let alive = this.update_in(cx, |this, window, cx| {
-                        this.handle_nsh_command(cmd, window, cx);
+                    let updated = window_handle.update(cx, |_, window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.handle_nsh_command(cmd, window, cx);
+                        })
                     });
-                    if alive.is_err() {
-                        break;
+                    if updated.is_err() || matches!(updated, Ok(Err(_))) {
+                        if this.upgrade().is_none() {
+                            break;
+                        }
+                        tracing::warn!(
+                            ?updated,
+                            "workflow NSH command failed to dispatch onto its bound window"
+                        );
                     }
                 }
             });

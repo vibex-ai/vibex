@@ -1015,14 +1015,21 @@ impl UsageView {
         }
     }
 
+    pub(crate) fn stop_nsh_host(&mut self, cx: &mut Context<Self>) {
+        if let Some(old_host) = self.nsh_host.take() {
+            old_host.nsh_view.read(cx).stop();
+        }
+        self.snapshot_dirty = true;
+    }
+
     fn ensure_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.page_visible = true;
-        // On Linux, loading a new system font updates GPUI's TextSystem.
-        // Recreating the embedded NSH host refreshes its cached font table.
+        // Recreate the embedded NSH host if the backing GPUI window changed
+        // (e.g. close-to-tray restore) or GPUI's TextSystem loaded new fonts.
         if self
             .nsh_host
             .as_ref()
-            .is_some_and(|host| host.env.needs_font_table_reset(cx))
+            .is_some_and(|host| host.env.needs_host_reset(window, cx))
             && let Some(old_host) = self.nsh_host.take()
         {
             old_host.nsh_view.read(cx).stop();

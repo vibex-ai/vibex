@@ -188,6 +188,7 @@ pub struct NshHostEnv {
     pub last_appearance: NshUiAppearance,
     pub text_system_font_count: usize,
     font_probe: FontProbeGuard,
+    pub window_id: Option<gpui::WindowId>,
     pub revision: u64,
     pub borderless: bool,
 }
@@ -238,9 +239,25 @@ impl NshHostEnv {
                 theme_font_family,
                 theme_mono_font_family,
             ),
+            window_id: None,
             revision: 1,
             borderless,
         }
+    }
+
+    /// Returns `true` if the embedded NSH host was mounted on a different GPUI
+    /// window (for example after closing the main window to the system tray and
+    /// restoring a new window) and should be recreated so window-bound command
+    /// dispatchers and `AppView` window observers rebind to `window`.
+    pub fn needs_window_reset(&self, window: &Window) -> bool {
+        self.window_id
+            .is_some_and(|mounted| mounted != window.window_handle().window_id())
+    }
+
+    /// Returns `true` if either the host window changed or GPUI's `TextSystem`
+    /// loaded new fonts and the embedded NSH host should be recreated.
+    pub fn needs_host_reset<T>(&self, window: &Window, cx: &Context<T>) -> bool {
+        self.needs_window_reset(window) || self.needs_font_table_reset(cx)
     }
 
     /// Returns `true` if GPUI's `TextSystem` loaded new fonts (e.g. Linux system
@@ -441,7 +458,8 @@ where
     C: nsh_core::prelude::Component<Props = ()> + 'static,
     B: Send + Sync + 'static,
 {
-    let env = NshHostEnv::capture(reduced_motion, borderless, cx);
+    let mut env = NshHostEnv::capture(reduced_motion, borderless, cx);
+    env.window_id = Some(window.window_handle().window_id());
     let nsh_appearance = if env.last_dark {
         nsh_platform_gpui::Appearance::Dark
     } else {
@@ -1597,5 +1615,41 @@ fn ok_cases(&mut self, cx: &mut Context<Self>) {
             helper.contains("gpui_tokio::Tokio::spawn") && helper.contains(".detach();"),
             "run_workflow_mutation must detach its Tokio task so dropping a GPUI task cannot abort an in-flight workflow mutation"
         );
+    }
+
+    #[gpui::test]
+    fn nsh_host_env_detects_window_change_across_reopened_windows(cx: &mut gpui::TestAppContext) {
+        struct ProbeView;
+        impl gpui::Render for ProbeView {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let first_window = cx.add_window(|_, _| ProbeView);
+        let mut env = first_window
+            .update(cx, |_, window, cx| {
+                let mut env = NshHostEnv::capture(false, false, cx);
+                env.window_id = Some(window.window_handle().window_id());
+                assert!(!env.needs_window_reset(window));
+                assert!(!env.needs_host_reset(window, cx));
+                env
+            })
+            .expect("first window should capture NshHostEnv");
+
+        let second_window = cx.add_window(|_, _| ProbeView);
+        second_window
+            .update(cx, |_, window, cx| {
+                assert!(env.needs_window_reset(window));
+                assert!(env.needs_host_reset(window, cx));
+                env.window_id = Some(window.window_handle().window_id());
+                assert!(!env.needs_window_reset(window));
+            })
+            .expect("second window should detect stale window_id");
     }
 }

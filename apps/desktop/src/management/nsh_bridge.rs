@@ -350,67 +350,39 @@ impl ManagementCenter {
         }
         cx.notify();
     }
-    /// Mount (lazily) and synchronize the embedded NSH Config Center `AppView`.
-    pub(super) fn render_nsh_surface(
+    pub(crate) fn stop_nsh_host(&mut self, cx: &mut Context<Self>) {
+        self.nsh.stop(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nsh_host_window_id(&self) -> Option<gpui::WindowId> {
+        self.nsh.host.as_ref().and_then(|host| host.env.window_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_test_nsh_command(&self, cmd: ManagementCommand) -> bool {
+        let Some(host) = self.nsh.host.as_ref() else {
+            return false;
+        };
+        host.bridge.send(cmd);
+        true
+    }
+
+    pub(crate) fn ensure_nsh_host_for_window(
         &mut self,
+        reduced_motion: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.nsh.page_hidden = false;
-        if management_primary_section(self.navigation.active) == ManagementSection::Providers {
-            self.ensure_provider_favorites_loaded();
-            self.ensure_dismissed_user_presets_loaded();
-            self.schedule_gateway_cooldown_refresh(cx);
-        } else if management_primary_section(self.navigation.active) == ManagementSection::Plugins {
-            self.ensure_plugin_favorites_loaded();
-        }
-
-        // Keep the interactive CLI auth terminal modal auto-opened whenever a
-        // new PTY auth session starts, and reset cleanly when cleared.
-        let current_terminal_id = self
-            .agent_auth_terminal
-            .as_ref()
-            .and_then(|terminal| terminal.terminal_id.as_ref())
-            .map(|id| id.as_str().to_string());
-        if current_terminal_id != self.nsh.last_auth_terminal_id {
-            self.nsh.last_auth_terminal_id = current_terminal_id.clone();
-            self.nsh.auth_terminal_modal_open = current_terminal_id.is_some();
-        }
-        if self.agent_auth_terminal.is_some() {
-            self.ensure_agent_auth_terminal_surface(window, cx);
-        }
-
-        // Linux font-table reload: recreate the NSH view when GPUI's TextSystem
-        // loads new fonts so the embedded engine picks up the updated font table.
+    ) {
+        // Recreate the embedded NSH host if the backing GPUI window changed
+        // (e.g. close-to-tray restore) or GPUI's TextSystem loaded new fonts.
         if self
             .nsh
             .host
             .as_ref()
-            .is_some_and(|host| host.env.needs_font_table_reset(cx))
+            .is_some_and(|host| host.env.needs_host_reset(window, cx))
         {
             self.nsh.stop(cx);
-        }
-
-        let reduced_motion = crate::motion::reduced_motion(cx);
-
-        // `nsh_platform_gpui::rt::init` binds a single process-wide `OnceLock`
-        // channel to the first GPUI scheduler that mounts an `AppView`. Because
-        // `ManagementCenter` opens on `Agents` (routed to NSH) across dozens of
-        // parallel `#[gpui::test]` cases, skip mounting `AppView` under unit
-        // tests while still exercising snapshot projection and the GPUI auth
-        // terminal overlay.
-        if cfg!(test) {
-            let _snapshot = self.build_management_nsh_snapshot(1, reduced_motion, cx);
-            let auth_terminal_overlay = self.render_auth_terminal_modal_overlay(window, cx);
-            return div()
-                .id("management-center-nsh")
-                .relative()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .bg(cx.theme().background)
-                .children(auth_terminal_overlay)
-                .into_any_element();
         }
 
         if self.nsh.host.is_none() {
@@ -435,10 +407,14 @@ impl ManagementCenter {
                             this.handle_nsh_management_command(cmd, window, cx);
                         })
                     });
-                    if (updated.is_err() || matches!(updated, Ok(Err(_))))
-                        && this.upgrade().is_none()
-                    {
-                        break;
+                    if updated.is_err() || matches!(updated, Ok(Err(_))) {
+                        if this.upgrade().is_none() {
+                            break;
+                        }
+                        tracing::warn!(
+                            ?updated,
+                            "management NSH command failed to dispatch onto its bound window"
+                        );
                     }
                 }
             });
@@ -474,6 +450,69 @@ impl ManagementCenter {
                 }
             }
         }
+    }
+
+    /// Mount (lazily) and synchronize the embedded NSH Config Center `AppView`.
+    pub(super) fn render_nsh_surface(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.nsh.page_hidden = false;
+        if management_primary_section(self.navigation.active) == ManagementSection::Providers {
+            self.ensure_provider_favorites_loaded();
+            self.ensure_dismissed_user_presets_loaded();
+            self.schedule_gateway_cooldown_refresh(cx);
+        } else if management_primary_section(self.navigation.active) == ManagementSection::Plugins {
+            self.ensure_plugin_favorites_loaded();
+        }
+
+        // Keep the interactive CLI auth terminal modal auto-opened whenever a
+        // new PTY auth session starts, and reset cleanly when cleared.
+        let current_terminal_id = self
+            .agent_auth_terminal
+            .as_ref()
+            .and_then(|terminal| terminal.terminal_id.as_ref())
+            .map(|id| id.as_str().to_string());
+        if current_terminal_id != self.nsh.last_auth_terminal_id {
+            self.nsh.last_auth_terminal_id = current_terminal_id.clone();
+            self.nsh.auth_terminal_modal_open = current_terminal_id.is_some();
+        }
+        if self.agent_auth_terminal.is_some() {
+            self.ensure_agent_auth_terminal_surface(window, cx);
+        }
+
+        let reduced_motion = crate::motion::reduced_motion(cx);
+
+        // `nsh_platform_gpui::rt::init` binds a single process-wide `OnceLock`
+        // channel to the first GPUI scheduler that mounts an `AppView`. Because
+        // `ManagementCenter` opens on `Agents` (routed to NSH) across dozens of
+        // parallel `#[gpui::test]` cases, skip mounting `AppView` under unit
+        // tests while still exercising snapshot projection and the GPUI auth
+        // terminal overlay.
+        if cfg!(test) {
+            if self
+                .nsh
+                .host
+                .as_ref()
+                .is_some_and(|host| host.env.needs_host_reset(window, cx))
+            {
+                self.nsh.stop(cx);
+            }
+            let _snapshot = self.build_management_nsh_snapshot(1, reduced_motion, cx);
+            let auth_terminal_overlay = self.render_auth_terminal_modal_overlay(window, cx);
+            return div()
+                .id("management-center-nsh")
+                .relative()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(cx.theme().background)
+                .children(auth_terminal_overlay)
+                .into_any_element();
+        }
+
+        self.ensure_nsh_host_for_window(reduced_motion, window, cx);
 
         let Some(view) = self.nsh.host.as_ref().map(|host| host.view.clone()) else {
             return div().size_full().into_any_element();

@@ -5036,12 +5036,31 @@ impl FoundationSettings {
     // NSH Host Mounting & Dirty-Gated Snapshot Sync
     // -----------------------------------------------------------------------
 
+    pub(in crate::app) fn stop_nsh_host(&mut self, cx: &mut Context<Self>) {
+        if let Some(old_host) = self.nsh_host.take() {
+            old_host.nsh_view.read(cx).stop();
+        }
+    }
+
     pub(in crate::app) fn ensure_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Keep the exiting dialog visually frozen while Dialog's fade-out animation plays.
         if self.closing_dialog && self.nsh_host.is_some() {
             return;
         }
         self.ensure_host_catalogs_loaded(cx);
+
+        // Recreate the embedded NSH host if it was mounted on a different GPUI
+        // window (e.g. after closing to the system tray and restoring a fresh
+        // window), so its command dispatcher and `AppView` window observers
+        // never stay bound to a closed window handle.
+        let current_window_id = window.window_handle().window_id();
+        if self
+            .nsh_host
+            .as_ref()
+            .is_some_and(|host| host.window_id != current_window_id)
+        {
+            self.stop_nsh_host(cx);
+        }
 
         // Guard the `all_font_names()` allocation behind the monotonic font
         // table generation and active theme font family names so steady-state
@@ -5120,6 +5139,16 @@ impl FoundationSettings {
             let locale_init = nsh_locale;
             let nsh_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(options, window, cx);
+                view.on_app_error(|err| {
+                    tracing::error!(
+                        app_id = "ai.vibex.settings",
+                        kind = ?err.kind,
+                        fatal = err.is_fatal(),
+                        message = %err.message,
+                        stack = ?err.stack,
+                        "embedded NSH settings surface reported runtime error"
+                    );
+                });
                 view.set_appearance(nsh_appearance, cx);
                 let _ = view.set_theme_overrides(Some(&overrides_init), cx);
                 view.set_ui_scale(ui_scale, cx);
@@ -5143,10 +5172,14 @@ impl FoundationSettings {
                             this.handle_nsh_command(cmd, window, cx);
                         })
                     });
-                    if (updated.is_err() || matches!(updated, Ok(Err(_))))
-                        && this.upgrade().is_none()
-                    {
-                        break;
+                    if updated.is_err() || matches!(updated, Ok(Err(_))) {
+                        if this.upgrade().is_none() {
+                            break;
+                        }
+                        tracing::warn!(
+                            ?updated,
+                            "settings NSH command failed to dispatch onto its bound window"
+                        );
                     }
                 }
             });
@@ -5155,6 +5188,7 @@ impl FoundationSettings {
                 nsh_view,
                 bridge,
                 _command_task: command_task,
+                window_id: current_window_id,
                 last_dark: is_dark,
                 last_theme_overrides: Some(theme_overrides_json),
                 last_theme_overrides_key: Some(theme_overrides_key),

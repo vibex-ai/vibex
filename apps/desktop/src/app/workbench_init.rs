@@ -2158,6 +2158,29 @@ impl VibexWorkbench {
             self.persistence_note = Some(format!("UI state flush failed: {error}"));
         }
         self.settings_open = false;
+        self.settings_snapshot = None;
+        self.plugin_slots.active_settings_page = None;
+        // Tear down window-bound embedded NSH hosts before the GPUI window is
+        // destroyed (close-to-tray), so restoring a new window never leaves
+        // command dispatchers or `AppView` window observers bound to the old
+        // window handle.
+        self.settings_view.update(cx, |settings, cx| {
+            settings.closing_dialog = false;
+            settings.shortcut_note = None;
+            settings.phone_devices.stop_polling();
+            settings.stop_nsh_host(cx);
+        });
+        self.management_view.update(cx, |management, cx| {
+            management.stop_nsh_host(cx);
+        });
+        self.workflow_flowchart_view.update(cx, |workflows, cx| {
+            workflows.stop_nsh_host(cx);
+        });
+        self.usage_view.update(cx, |usage, cx| {
+            usage.stop_nsh_host(cx);
+        });
+        self.onboarding.stop_nsh_host(cx);
+        self.whats_new.stop_nsh_host(cx);
         self.appearance_subscription = None;
         self.window_activation_subscription = None;
         cx.notify();

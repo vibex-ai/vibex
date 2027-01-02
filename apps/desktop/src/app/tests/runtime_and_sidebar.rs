@@ -10319,3 +10319,337 @@ fn stage_pages_preserve_bot_sidebar_mode_across_all_left_navigation_layouts(
         });
     });
 }
+
+#[gpui::test]
+fn settings_commands_keep_working_after_close_to_tray_window_restore(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    cx.update(hint_layer::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.executor().allow_parking();
+
+    let mut workbench_slot = None;
+    let first_window = cx.add_window(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        let wb = cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+        workbench_slot = Some(wb.clone());
+        Root::new(wb, window, cx)
+    });
+    let workbench = workbench_slot.expect("workbench should initialize");
+    let settings = workbench.read_with(cx, |wb, _| wb.settings_view.clone());
+    let first_window_id = first_window.window_id();
+
+    // Open Settings on window 1, draw so NSH mounts, and verify commands dispatch.
+    first_window
+        .update(cx, |_, window, cx| {
+            workbench.update(cx, |wb, cx| wb.open_settings(window, cx));
+        })
+        .expect("first window should open settings");
+    cx.run_until_parked();
+    first_window
+        .update(cx, |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("first window should draw settings");
+    cx.run_until_parked();
+
+    let first_bridge = settings.read_with(cx, |settings, _| {
+        let host = settings
+            .nsh_host
+            .as_ref()
+            .expect("settings NSH host should mount on window 1");
+        assert_eq!(host.window_id, first_window_id);
+        host.bridge.clone()
+    });
+    first_bridge.send(SettingsCommand::SelectSection(SettingsSection::About));
+    cx.run_until_parked();
+    assert_eq!(
+        settings.read_with(cx, |settings, _| settings.active_section),
+        SettingsSection::About
+    );
+
+    // Simulate closing window 1 to the system tray (preserving `workbench`).
+    first_window
+        .update(cx, |_, window, cx| {
+            workbench.update(cx, |wb, cx| wb.prepare_for_window_close(window, cx));
+            window.remove_window();
+        })
+        .expect("first window should close to tray");
+    cx.run_until_parked();
+    assert!(
+        settings.read_with(cx, |settings, _| settings.nsh_host.is_none()),
+        "prepare_for_window_close must tear down the window-bound Settings NSH host"
+    );
+
+    // Restore a fresh window 2 hosting the retained workbench and reopen Settings.
+    let second_window = cx.add_window(|window, cx| Root::new(workbench.clone(), window, cx));
+    let second_window_id = second_window.window_id();
+    assert_ne!(first_window_id, second_window_id);
+    second_window
+        .update(cx, |_, window, cx| {
+            workbench.update(cx, |wb, cx| {
+                wb.bind_to_window(window, cx);
+                wb.open_settings(window, cx);
+            });
+        })
+        .expect("second window should rebind and open settings");
+    cx.run_until_parked();
+    second_window
+        .update(cx, |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("second window should draw settings");
+    cx.run_until_parked();
+
+    let second_bridge = settings.read_with(cx, |settings, _| {
+        let host = settings
+            .nsh_host
+            .as_ref()
+            .expect("settings NSH host should remount on window 2");
+        assert_eq!(host.window_id, second_window_id);
+        host.bridge.clone()
+    });
+    second_bridge.send(SettingsCommand::SelectSection(SettingsSection::Appearance));
+    cx.run_until_parked();
+    assert_eq!(
+        settings.read_with(cx, |settings, _| settings.active_section),
+        SettingsSection::Appearance,
+        "section clicks must dispatch after restoring from tray"
+    );
+
+    second_bridge.send(SettingsCommand::CloseDialog);
+    cx.run_until_parked();
+    assert!(
+        !workbench.read_with(cx, |wb, _| wb.settings_open),
+        "close button command must close Settings on the restored window"
+    );
+    let second_has_dialog = second_window
+        .update(cx, |_, window, cx| window.has_active_dialog(cx))
+        .expect("second window should remain alive");
+    assert!(!second_has_dialog);
+
+    // Defensive check: even if a window is replaced without `prepare_for_window_close`,
+    // `ensure_nsh_host` detects the window_id change and rebinds to the new window.
+    second_window
+        .update(cx, |_, window, cx| {
+            workbench.update(cx, |wb, cx| wb.open_settings(window, cx));
+        })
+        .expect("second window should reopen settings");
+    cx.run_until_parked();
+    second_window
+        .update(cx, |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("second window should draw reopened settings");
+    cx.run_until_parked();
+
+    let third_window = cx.add_window(|window, cx| Root::new(workbench.clone(), window, cx));
+    let third_window_id = third_window.window_id();
+    second_window
+        .update(cx, |_, window, _| window.remove_window())
+        .expect("second window should close directly");
+    cx.run_until_parked();
+
+    third_window
+        .update(cx, |_, window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.closing_dialog = false;
+                settings.ensure_nsh_host(window, cx);
+            });
+        })
+        .expect("third window should rebind settings NSH host");
+    cx.run_until_parked();
+
+    let third_bridge = settings.read_with(cx, |settings, _| {
+        let host = settings
+            .nsh_host
+            .as_ref()
+            .expect("settings NSH host should remount on window 3");
+        assert_eq!(host.window_id, third_window_id);
+        host.bridge.clone()
+    });
+    third_bridge.send(SettingsCommand::SelectSection(SettingsSection::Developer));
+    cx.run_until_parked();
+    assert_eq!(
+        settings.read_with(cx, |settings, _| settings.active_section),
+        SettingsSection::Developer,
+        "commands must dispatch on window 3 after direct window replacement"
+    );
+
+    cx.update(|cx| {
+        settings.update(cx, |settings, cx| settings.stop_nsh_host(cx));
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn management_and_workflow_nsh_commands_keep_working_after_window_restore(cx: &mut TestAppContext) {
+    use vibex_desktop_model::ManagementSection;
+
+    cx.update(gpui_component::init);
+    cx.update(hint_layer::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.executor().allow_parking();
+
+    let mut workbench_slot = None;
+    let first_window = cx.add_window(|window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        let wb = cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+        workbench_slot = Some(wb.clone());
+        Root::new(wb, window, cx)
+    });
+    let workbench = workbench_slot.expect("workbench should initialize");
+    let (management, workflows) = workbench.read_with(cx, |wb, _| {
+        (
+            wb.management_view.clone(),
+            wb.workflow_flowchart_view.clone(),
+        )
+    });
+    let first_window_id = first_window.window_id();
+
+    // Mount both Config Center and Workflows NSH hosts on window 1.
+    first_window
+        .update(cx, |_, window, cx| {
+            management.update(cx, |mgmt, cx| {
+                mgmt.ensure_nsh_host_for_window(true, window, cx);
+            });
+            workflows.update(cx, |wf, cx| {
+                wf.ensure_nsh_host(window, cx);
+            });
+        })
+        .expect("first window should mount management and workflow NSH hosts");
+    cx.run_until_parked();
+
+    assert_eq!(
+        management.read_with(cx, |mgmt, _| mgmt.nsh_host_window_id()),
+        Some(first_window_id)
+    );
+    assert_eq!(
+        workflows.read_with(cx, |wf, _| wf.nsh_host_window_id()),
+        Some(first_window_id)
+    );
+    assert!(management.read_with(cx, |mgmt, _| {
+        mgmt.send_test_nsh_command(vibex_management_ui::ManagementCommand::SelectSection {
+            section: ManagementSection::Providers,
+            discard_dirty: true,
+        })
+    }));
+    assert!(workflows.read_with(cx, |wf, _| {
+        wf.send_test_nsh_command(crate::workflow_nsh::WorkflowNshCommand::ZoomDelta(0.1))
+    }));
+    cx.run_until_parked();
+    assert_eq!(
+        management.read_with(cx, |mgmt, _| mgmt.active_section()),
+        ManagementSection::Providers
+    );
+    assert!((workflows.read_with(cx, |wf, _| wf.zoom_for_test()) - 1.1).abs() < 1e-4);
+
+    // Close window 1 to tray: both NSH hosts must be torn down cleanly.
+    first_window
+        .update(cx, |_, window, cx| {
+            workbench.update(cx, |wb, cx| wb.prepare_for_window_close(window, cx));
+            window.remove_window();
+        })
+        .expect("first window should close cleanly");
+    cx.run_until_parked();
+    assert_eq!(
+        management.read_with(cx, |mgmt, _| mgmt.nsh_host_window_id()),
+        None
+    );
+    assert_eq!(
+        workflows.read_with(cx, |wf, _| wf.nsh_host_window_id()),
+        None
+    );
+
+    // Restore window 2, remount both hosts, and verify commands keep dispatching.
+    let second_window = cx.add_window(|window, cx| Root::new(workbench.clone(), window, cx));
+    let second_window_id = second_window.window_id();
+    second_window
+        .update(cx, |_, window, cx| {
+            workbench.update(cx, |wb, cx| wb.bind_to_window(window, cx));
+            management.update(cx, |mgmt, cx| {
+                mgmt.ensure_nsh_host_for_window(true, window, cx);
+            });
+            workflows.update(cx, |wf, cx| {
+                wf.ensure_nsh_host(window, cx);
+            });
+        })
+        .expect("second window should remount management and workflow NSH hosts");
+    cx.run_until_parked();
+
+    assert_eq!(
+        management.read_with(cx, |mgmt, _| mgmt.nsh_host_window_id()),
+        Some(second_window_id)
+    );
+    assert_eq!(
+        workflows.read_with(cx, |wf, _| wf.nsh_host_window_id()),
+        Some(second_window_id)
+    );
+    assert!(management.read_with(cx, |mgmt, _| {
+        mgmt.send_test_nsh_command(vibex_management_ui::ManagementCommand::SelectSection {
+            section: ManagementSection::Skills,
+            discard_dirty: true,
+        })
+    }));
+    assert!(workflows.read_with(cx, |wf, _| {
+        wf.send_test_nsh_command(crate::workflow_nsh::WorkflowNshCommand::ZoomDelta(0.1))
+    }));
+    cx.run_until_parked();
+    assert_eq!(
+        management.read_with(cx, |mgmt, _| mgmt.active_section()),
+        ManagementSection::Skills
+    );
+    assert!((workflows.read_with(cx, |wf, _| wf.zoom_for_test()) - 1.2).abs() < 1e-4);
+
+    // Defensive check without `prepare_for_window_close`: window 3 detects
+    // the stale window_id via `needs_host_reset` and rebinds both command loops.
+    let third_window = cx.add_window(|window, cx| Root::new(workbench.clone(), window, cx));
+    let third_window_id = third_window.window_id();
+    second_window
+        .update(cx, |_, window, _| window.remove_window())
+        .expect("second window should close directly");
+    cx.run_until_parked();
+
+    third_window
+        .update(cx, |_, window, cx| {
+            management.update(cx, |mgmt, cx| {
+                mgmt.ensure_nsh_host_for_window(true, window, cx);
+            });
+            workflows.update(cx, |wf, cx| {
+                wf.ensure_nsh_host(window, cx);
+            });
+        })
+        .expect("third window should detect stale window_id and rebind hosts");
+    cx.run_until_parked();
+
+    assert_eq!(
+        management.read_with(cx, |mgmt, _| mgmt.nsh_host_window_id()),
+        Some(third_window_id)
+    );
+    assert_eq!(
+        workflows.read_with(cx, |wf, _| wf.nsh_host_window_id()),
+        Some(third_window_id)
+    );
+    assert!(management.read_with(cx, |mgmt, _| {
+        mgmt.send_test_nsh_command(vibex_management_ui::ManagementCommand::SelectSection {
+            section: ManagementSection::Mcp,
+            discard_dirty: true,
+        })
+    }));
+    assert!(workflows.read_with(cx, |wf, _| {
+        wf.send_test_nsh_command(crate::workflow_nsh::WorkflowNshCommand::ZoomReset)
+    }));
+    cx.run_until_parked();
+    assert_eq!(
+        management.read_with(cx, |mgmt, _| mgmt.active_section()),
+        ManagementSection::Mcp
+    );
+    assert!((workflows.read_with(cx, |wf, _| wf.zoom_for_test()) - 1.0).abs() < 1e-4);
+
+    cx.update(|cx| {
+        management.update(cx, |mgmt, cx| mgmt.stop_nsh_host(cx));
+        workflows.update(cx, |wf, cx| wf.stop_nsh_host(cx));
+    });
+    cx.run_until_parked();
+}

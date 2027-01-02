@@ -57,7 +57,7 @@ impl VibexWorkbench {
 
         let reduced_motion = self.ui_state.appearance.reduced_motion;
         if let Some(host) = self.whats_new.nsh_host.as_ref()
-            && host.env.needs_font_table_reset(cx)
+            && host.env.needs_host_reset(window, cx)
         {
             self.whats_new.stop_nsh_host(cx);
         }
@@ -76,12 +76,24 @@ impl VibexWorkbench {
                 window,
                 cx,
             );
-            let command_task = cx.spawn_in(window, async move |entity, cx| {
+            let window_handle = window.window_handle();
+            let command_task = cx.spawn(async move |entity, cx| {
                 use futures_util::StreamExt as _;
                 while let Some(cmd) = cmd_rx.next().await {
-                    let _ = entity.update_in(cx, |this, window, cx| {
-                        this.handle_whats_new_nsh_command(cmd, window, cx);
+                    let updated = window_handle.update(cx, |_, window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.handle_whats_new_nsh_command(cmd, window, cx);
+                        })
                     });
+                    if updated.is_err() || matches!(updated, Ok(Err(_))) {
+                        if entity.upgrade().is_none() {
+                            break;
+                        }
+                        tracing::warn!(
+                            ?updated,
+                            "whats-new NSH command failed to dispatch onto its bound window"
+                        );
+                    }
                 }
             });
             view.read(cx).focus_handle(cx).focus(window, cx);
