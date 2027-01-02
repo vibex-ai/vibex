@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use betteroffice_xlsx::{
     CalculationOptions, CellPosition, CellRange, CellRef, CellState, CellValue,
     DefinedNamesRequest, DifferentialFormat, EditRequest as XlsxBatchEditRequest, GridGeometry,
-    NumberFormatKind, NumberFormatMutation, Op, OpenOptions, PngTarget, RangeAddress, RangeTarget,
-    ReadRequest, RenderOptions, SheetId, Workbook, XlsxExportOptions, translate_formula,
+    Hyperlink, NumberFormatKind, NumberFormatMutation, Op, OpenOptions, PngTarget, RangeAddress,
+    RangeTarget, ReadRequest, RenderOptions, RunUnderline, SheetId, Workbook, XlsxExportOptions,
+    translate_formula,
 };
 use serde_json::json;
 use vibex_core::{
@@ -427,6 +428,10 @@ impl XlsxEngineSession {
                             .as_ref()
                             .and_then(|f| f.horizontal_alignment)
                             .map(|align| format!("{align:?}").to_ascii_lowercase());
+                        let vertical_align = fmt
+                            .as_ref()
+                            .and_then(|f| f.vertical_alignment)
+                            .map(|align| format!("{align:?}").to_ascii_lowercase());
                         let wrap_text = fmt
                             .as_ref()
                             .and_then(|f| f.text_wrapping)
@@ -435,6 +440,38 @@ impl XlsxEngineSession {
                             .as_ref()
                             .and_then(|f| f.border_preset)
                             .is_some_and(|b| !matches!(b, betteroffice_xlsx::BorderPreset::None));
+                        let strikethrough =
+                            fmt.as_ref().and_then(|f| f.strikethrough).unwrap_or(false);
+                        let font_size_pt = fmt
+                            .as_ref()
+                            .and_then(|f| f.font_size)
+                            .filter(|&sz| sz.is_finite() && sz >= 6.0)
+                            .map(|sz| sz.round().clamp(6.0, 96.0) as u16);
+                        let underline =
+                            model_cell.and_then(|mc| mc.style).is_some_and(|style_idx| {
+                                !matches!(
+                                    self.workbook
+                                        .model()
+                                        .styles
+                                        .cell_format(Some(style_idx))
+                                        .font
+                                        .underline,
+                                    RunUnderline::None
+                                )
+                            });
+                        let hyperlink = sheet
+                            .hyperlinks
+                            .iter()
+                            .find_map(|hl| {
+                                let in_range = r >= hl.range.start.row.min(hl.range.end.row)
+                                    && r <= hl.range.start.row.max(hl.range.end.row)
+                                    && c >= hl.range.start.col.min(hl.range.end.col)
+                                    && c <= hl.range.start.col.max(hl.range.end.col);
+                                in_range.then(|| {
+                                    hl.external_target.clone().or_else(|| hl.location.clone())
+                                })
+                            })
+                            .flatten();
 
                         let merge_span = merges.iter().find_map(|m| {
                             (m.start == cell_ref).then(|| {
@@ -461,6 +498,11 @@ impl XlsxEngineSession {
                             merge_span,
                             wrap_text,
                             has_border,
+                            underline,
+                            strikethrough,
+                            font_size_pt,
+                            vertical_align,
+                            hyperlink,
                         });
                     }
                 }
@@ -649,6 +691,69 @@ impl XlsxEngineSession {
                             ),
                             Err(e) => Err(e),
                         }
+                    }
+                }
+                OfficeEditOperation::XlsxSetRangeValues {
+                    sheet_index,
+                    range_a1,
+                    values,
+                } => {
+                    let clean_range = strip_sheet_prefix(range_a1);
+                    let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
+                    let cell_total: usize = values.iter().map(Vec::len).sum();
+                    if cell_total == 0 || cell_total > 10_000 {
+                        Err(Box::new((
+                            anchor,
+                            VibexError::validation(
+                                office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                                "Range value paste exceeds the 10,000-cell interactive budget",
+                            ),
+                        )))
+                    } else {
+                        let typed_values: Vec<Vec<CellValue>> = values
+                            .iter()
+                            .map(|row| row.iter().map(|s| parse_literal_cell_value(s)).collect())
+                            .collect();
+                        match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                            Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                                anchor,
+                                json!({
+                                    "op": "setCellValues",
+                                    "target": {
+                                        "sheetId": sheet_id_str,
+                                        "range": { "kind": "a1", "a1": clean_range },
+                                    },
+                                    "values": typed_values,
+                                }),
+                            ),
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+                OfficeEditOperation::XlsxApplyFormat {
+                    sheet_index,
+                    source_range_a1,
+                    target_range_a1,
+                } => {
+                    let clean_src = strip_sheet_prefix(source_range_a1);
+                    let clean_dst = strip_sheet_prefix(target_range_a1);
+                    let anchor = format!("sheet-{}:{clean_dst}", sheet_index + 1);
+                    match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
+                        Ok(sheet_id_str) => self.run_xlsx_batch_step(
+                            anchor,
+                            json!({
+                                "op": "applyFormat",
+                                "source": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": clean_src },
+                                },
+                                "target": {
+                                    "sheetId": sheet_id_str,
+                                    "range": { "kind": "a1", "a1": clean_dst },
+                                },
+                            }),
+                        ),
+                        Err(e) => Err(e),
                     }
                 }
                 OfficeEditOperation::XlsxMoveRange {
@@ -945,11 +1050,16 @@ impl XlsxEngineSession {
                     range_a1,
                     bold,
                     italic,
+                    underline,
+                    strikethrough,
+                    font_size_pt,
                     text_color,
                     fill_color,
                     border_preset,
                     horizontal_align,
+                    vertical_align,
                     wrap_text,
+                    clear_formatting,
                 } => {
                     let clean_range = strip_sheet_prefix(range_a1);
                     let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
@@ -957,43 +1067,81 @@ impl XlsxEngineSession {
                         Ok(sheet_id_str) => {
                             let mut patch = serde_json::Map::new();
                             let mut clear = Vec::<&str>::new();
-                            if let Some(b) = bold {
-                                patch.insert("bold".to_owned(), json!(b));
-                            }
-                            if let Some(it) = italic {
-                                patch.insert("italic".to_owned(), json!(it));
-                            }
-                            if let Some(tc) = text_color {
-                                if tc.trim().is_empty() || tc.eq_ignore_ascii_case("none") {
-                                    clear.push("textColor");
-                                } else {
-                                    patch.insert("textColor".to_owned(), json!(tc));
+                            if *clear_formatting {
+                                clear.extend([
+                                    "bold",
+                                    "italic",
+                                    "underline",
+                                    "strikethrough",
+                                    "fontFamily",
+                                    "fontSize",
+                                    "textColor",
+                                    "fillColor",
+                                    "borders",
+                                    "horizontalAlignment",
+                                    "verticalAlignment",
+                                    "textWrapping",
+                                ]);
+                            } else {
+                                if let Some(b) = bold {
+                                    patch.insert("bold".to_owned(), json!(b));
                                 }
-                            }
-                            if let Some(fc) = fill_color {
-                                if fc.trim().is_empty() || fc.eq_ignore_ascii_case("none") {
-                                    clear.push("fillColor");
-                                } else {
-                                    patch.insert("fillColor".to_owned(), json!(fc));
+                                if let Some(it) = italic {
+                                    patch.insert("italic".to_owned(), json!(it));
                                 }
-                            }
-                            if let Some(bp) = border_preset {
-                                patch.insert(
-                                    "border".to_owned(),
-                                    json!({
-                                        "preset": bp,
-                                        "style": "solid",
-                                    }),
-                                );
-                            }
-                            if let Some(ha) = horizontal_align {
-                                patch.insert("horizontalAlignment".to_owned(), json!(ha));
-                            }
-                            if let Some(wrap) = wrap_text {
-                                patch.insert(
-                                    "textWrapping".to_owned(),
-                                    json!(if *wrap { "wrap" } else { "overflow" }),
-                                );
+                                if let Some(u) = underline {
+                                    patch.insert("underline".to_owned(), json!(u));
+                                }
+                                if let Some(st) = strikethrough {
+                                    patch.insert("strikethrough".to_owned(), json!(st));
+                                }
+                                if let Some(fs) = font_size_pt {
+                                    patch.insert(
+                                        "fontSize".to_owned(),
+                                        json!(f64::from((*fs).clamp(6, 96))),
+                                    );
+                                }
+                                if let Some(tc) = text_color {
+                                    if tc.trim().is_empty() || tc.eq_ignore_ascii_case("none") {
+                                        clear.push("textColor");
+                                    } else {
+                                        patch.insert("textColor".to_owned(), json!(tc));
+                                    }
+                                }
+                                if let Some(fc) = fill_color {
+                                    if fc.trim().is_empty() || fc.eq_ignore_ascii_case("none") {
+                                        clear.push("fillColor");
+                                    } else {
+                                        patch.insert("fillColor".to_owned(), json!(fc));
+                                    }
+                                }
+                                if let Some(bp) = border_preset {
+                                    let (preset, style) = match bp.trim() {
+                                        "double_bottom" => ("bottom", "double"),
+                                        "dashed_all" => ("all", "dashed"),
+                                        "dotted_all" => ("all", "dotted"),
+                                        other => (other, "solid"),
+                                    };
+                                    patch.insert(
+                                        "border".to_owned(),
+                                        json!({
+                                            "preset": preset,
+                                            "style": style,
+                                        }),
+                                    );
+                                }
+                                if let Some(ha) = horizontal_align {
+                                    patch.insert("horizontalAlignment".to_owned(), json!(ha));
+                                }
+                                if let Some(va) = vertical_align {
+                                    patch.insert("verticalAlignment".to_owned(), json!(va));
+                                }
+                                if let Some(wrap) = wrap_text {
+                                    patch.insert(
+                                        "textWrapping".to_owned(),
+                                        json!(if *wrap { "wrap" } else { "overflow" }),
+                                    );
+                                }
                             }
                             if !clear.is_empty() {
                                 patch.insert("clear".to_owned(), json!(clear));
@@ -1167,6 +1315,31 @@ impl XlsxEngineSession {
                     sheet_index,
                     range_a1,
                 } => self.auto_fit_xlsx_columns(*sheet_index, range_a1),
+                OfficeEditOperation::XlsxSetRowHeight {
+                    sheet_index,
+                    range_a1,
+                    height_pt,
+                } => self.set_xlsx_row_height(*sheet_index, range_a1, *height_pt),
+                OfficeEditOperation::XlsxAutoFitRows {
+                    sheet_index,
+                    range_a1,
+                } => self.autofit_xlsx_rows(*sheet_index, range_a1),
+                OfficeEditOperation::XlsxSetHyperlink {
+                    sheet_index,
+                    cell_a1,
+                    url,
+                    display_text,
+                } => self.set_xlsx_hyperlink(
+                    *sheet_index,
+                    cell_a1,
+                    url.as_deref(),
+                    display_text.as_deref(),
+                ),
+                OfficeEditOperation::XlsxRemoveDuplicates {
+                    sheet_index,
+                    range_a1,
+                    has_header,
+                } => self.remove_xlsx_duplicates(*sheet_index, range_a1, *has_header),
                 OfficeEditOperation::XlsxSetRowsHidden {
                     sheet_index,
                     range_a1,
@@ -2790,6 +2963,381 @@ impl XlsxEngineSession {
             .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
     }
 
+    fn set_xlsx_row_height(
+        &mut self,
+        sheet_index: usize,
+        range_a1: &str,
+        height_pt: Option<u16>,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean = strip_sheet_prefix(range_a1);
+        let anchor = format!("sheet-{}:{clean}", sheet_index + 1);
+        if sheet_index >= self.workbook.sheet_count() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Worksheet index is out of bounds",
+                ),
+            )));
+        }
+        let range = CellRange::parse_a1(clean).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 range for row height",
+                ),
+            ))
+        })?;
+        let r1 = range.start.row.min(range.end.row);
+        let r2 = range.start.row.max(range.end.row);
+        if r2 - r1 + 1 > 4_000 {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                    "Row height update exceeds the 4,000-row interactive budget",
+                ),
+            )));
+        }
+        let sheet_id = SheetId(sheet_index as u32);
+        let height = height_pt.map(|h| f64::from(h.clamp(12, 409)));
+        let ops: Vec<Op> = (r1..=r2)
+            .map(|row| Op::SetRowHeight {
+                sheet: sheet_id,
+                row,
+                height,
+            })
+            .collect();
+        self.workbook
+            .apply_ops(ops, CalculationOptions::default())
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
+    }
+
+    fn autofit_xlsx_rows(
+        &mut self,
+        sheet_index: usize,
+        range_a1: &str,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean = strip_sheet_prefix(range_a1);
+        let anchor = format!("sheet-{}:{clean}", sheet_index + 1);
+        if sheet_index >= self.workbook.sheet_count() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Worksheet index is out of bounds",
+                ),
+            )));
+        }
+        let range = CellRange::parse_a1(clean).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 range for row AutoFit",
+                ),
+            ))
+        })?;
+        let r1 = range.start.row.min(range.end.row);
+        let r2 = range.start.row.max(range.end.row);
+        if r2 - r1 + 1 > 4_000 {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                    "Row AutoFit exceeds the 4,000-row interactive budget",
+                ),
+            )));
+        }
+        let sheet_id = SheetId(sheet_index as u32);
+        let ops: Vec<Op> = {
+            let sheet = self
+                .workbook
+                .sheet(sheet_id)
+                .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+            let styles = &self.workbook.model().styles;
+            let geometry = GridGeometry::new(sheet, styles);
+            let (_, used_cols) = compute_used_bounds(sheet);
+            let max_col = used_cols.min(256);
+            let mut ops = Vec::with_capacity((r2 - r1 + 1) as usize);
+            for r in r1..=r2 {
+                let mut best_pt = 18.0_f64;
+                for c in 0..max_col {
+                    let cref = CellRef::new(r, c);
+                    let Some(mc) = sheet.cell(cref) else {
+                        continue;
+                    };
+                    let text_owned = match &mc.value {
+                        CellValue::Empty => continue,
+                        CellValue::Text { value } => value.clone(),
+                        CellValue::Number { value } => format_number(*value),
+                        CellValue::Bool { value } => {
+                            if *value {
+                                "TRUE".to_owned()
+                            } else {
+                                "FALSE".to_owned()
+                            }
+                        }
+                        CellValue::Error { value } => format!("{value:?}"),
+                    };
+                    let cf = styles.cell_format(mc.style);
+                    let font_pt = cf.font.size_pt.unwrap_or(11.0).clamp(8.0, 72.0);
+                    let wrap = cf.alignment.wrap_text;
+                    let col_pt = ((geometry.col_x(c.saturating_add(1)) - geometry.col_x(c)) * 72.0
+                        / 96.0)
+                        .max(32.0);
+                    let mut lines = 0usize;
+                    for raw_line in text_owned.split('\n') {
+                        if wrap && !raw_line.is_empty() {
+                            let est_w = estimate_display_text_width_pt(
+                                raw_line,
+                                font_pt as f32,
+                                cf.font.bold,
+                            );
+                            let wrapped =
+                                (est_w / (col_pt - 8.0).max(20.0)).ceil().max(1.0) as usize;
+                            lines += wrapped;
+                        } else {
+                            lines += 1;
+                        }
+                    }
+                    let row_pt = (lines.max(1) as f64 * (font_pt * 1.38) + 6.0).clamp(18.0, 320.0);
+                    if row_pt > best_pt {
+                        best_pt = row_pt;
+                    }
+                }
+                ops.push(Op::SetRowHeight {
+                    sheet: sheet_id,
+                    row: r,
+                    height: Some(best_pt.ceil()),
+                });
+            }
+            ops
+        };
+        self.workbook
+            .apply_ops(ops, CalculationOptions::default())
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
+    }
+
+    fn set_xlsx_hyperlink(
+        &mut self,
+        sheet_index: usize,
+        cell_a1: &str,
+        url: Option<&str>,
+        display_text: Option<&str>,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean = strip_sheet_prefix(cell_a1)
+            .split(':')
+            .next()
+            .unwrap_or("A1");
+        let anchor = format!("sheet-{}:{clean}", sheet_index + 1);
+        if sheet_index >= self.workbook.sheet_count() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Worksheet index is out of bounds",
+                ),
+            )));
+        }
+        let cell_ref = CellRef::parse_a1(clean).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 cell coordinate for hyperlink",
+                ),
+            ))
+        })?;
+        let sheet_id = SheetId(sheet_index as u32);
+        let range = CellRange::new(cell_ref, cell_ref);
+        let mut ops = Vec::new();
+
+        let trimmed_url = url.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(target_url) = trimmed_url {
+            let trimmed_disp = display_text.map(str::trim).filter(|s| !s.is_empty());
+            let current_empty = self
+                .workbook
+                .sheet(sheet_id)
+                .ok()
+                .and_then(|s| s.cell(cell_ref))
+                .is_none_or(|c| matches!(c.value, CellValue::Empty));
+            if let Some(label) = trimmed_disp {
+                let existing_style = self
+                    .workbook
+                    .sheet(sheet_id)
+                    .ok()
+                    .and_then(|s| s.cell(cell_ref))
+                    .and_then(|c| c.style);
+                ops.push(Op::SetCell {
+                    sheet: sheet_id,
+                    at: cell_ref,
+                    cell: CellState {
+                        value: CellValue::Text {
+                            value: label.to_owned(),
+                        },
+                        formula: None,
+                        style: existing_style,
+                    },
+                });
+            } else if current_empty {
+                ops.push(Op::SetCell {
+                    sheet: sheet_id,
+                    at: cell_ref,
+                    cell: CellState {
+                        value: CellValue::Text {
+                            value: target_url.to_owned(),
+                        },
+                        formula: None,
+                        style: None,
+                    },
+                });
+            }
+            let (external_target, location) = if let Some(loc) = target_url.strip_prefix('#') {
+                (None, Some(loc.to_owned()))
+            } else {
+                (Some(target_url.to_owned()), None)
+            };
+            ops.push(Op::SetHyperlink {
+                sheet: sheet_id,
+                hyperlink: Hyperlink {
+                    range,
+                    external_target,
+                    location,
+                    tooltip: None,
+                    display: trimmed_disp.map(str::to_owned),
+                },
+            });
+        } else {
+            ops.push(Op::RemoveHyperlink {
+                sheet: sheet_id,
+                range,
+            });
+        }
+
+        self.workbook
+            .apply_ops(ops, CalculationOptions::default())
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
+    }
+
+    fn remove_xlsx_duplicates(
+        &mut self,
+        sheet_index: usize,
+        range_a1: &str,
+        has_header: bool,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let clean = strip_sheet_prefix(range_a1);
+        let anchor = format!("sheet-{}:{clean}", sheet_index + 1);
+        let sheet_id_str = self.resolve_sheet_batch_id(sheet_index, &anchor)?;
+        let sheet_id = SheetId(sheet_index as u32);
+
+        let parsed = CellRange::parse_a1(clean).map_err(|_| {
+            Box::new((
+                anchor.clone(),
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Invalid A1 range for deduplication",
+                ),
+            ))
+        })?;
+        let (r1, c1, r2, c2) = {
+            let sheet = self
+                .workbook
+                .sheet(sheet_id)
+                .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+            let (used_r, used_c) = compute_used_bounds(sheet);
+            let sr1 = parsed.start.row.min(parsed.end.row);
+            let sr2 = parsed.start.row.max(parsed.end.row);
+            let sc1 = parsed.start.col.min(parsed.end.col);
+            let sc2 = parsed.start.col.max(parsed.end.col);
+            if sr1 == sr2 && sc1 == sc2 && used_r > 1 && used_c > 0 {
+                (0, 0, used_r.saturating_sub(1), used_c.saturating_sub(1))
+            } else {
+                (sr1, sc1, sr2, sc2)
+            }
+        };
+        let row_cnt = (r2 - r1 + 1) as usize;
+        let col_cnt = (c2 - c1 + 1) as usize;
+        if row_cnt <= 1 {
+            return Ok((0, 0));
+        }
+        if row_cnt.saturating_mul(col_cnt) > 10_000 {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                    "Deduplicate range exceeds the 10,000-cell interactive budget",
+                ),
+            )));
+        }
+
+        let mut kept_rows: Vec<Vec<String>> = Vec::with_capacity(row_cnt);
+        let mut seen: HashSet<Vec<String>> = HashSet::with_capacity(row_cnt);
+        for r in r1..=r2 {
+            let mut row_inputs = Vec::with_capacity(col_cnt);
+            let mut key = Vec::with_capacity(col_cnt);
+            for c in c1..=c2 {
+                let cref = CellRef::new(r, c);
+                let raw = self
+                    .workbook
+                    .cell(sheet_id, cref)
+                    .map(|e| e.input)
+                    .unwrap_or_default();
+                let norm = self
+                    .workbook
+                    .sheet(sheet_id)
+                    .ok()
+                    .and_then(|s| s.cell(cref))
+                    .map(|mc| match &mc.value {
+                        CellValue::Empty => String::new(),
+                        CellValue::Text { value } => value.trim().to_owned(),
+                        CellValue::Number { value } => format_number(*value),
+                        CellValue::Bool { value } => {
+                            if *value {
+                                "TRUE".to_owned()
+                            } else {
+                                "FALSE".to_owned()
+                            }
+                        }
+                        CellValue::Error { value } => format!("{value:?}"),
+                    })
+                    .unwrap_or_else(|| raw.trim().to_owned());
+                row_inputs.push(raw);
+                key.push(norm);
+            }
+            if has_header && r == r1 {
+                kept_rows.push(row_inputs);
+                continue;
+            }
+            let is_blank_row = key.iter().all(String::is_empty);
+            if is_blank_row || seen.insert(key) {
+                kept_rows.push(row_inputs);
+            }
+        }
+        if kept_rows.len() == row_cnt {
+            return Ok((0, 0));
+        }
+        while kept_rows.len() < row_cnt {
+            kept_rows.push(vec![String::new(); col_cnt]);
+        }
+        let target_a1 = format_range_a1(r1, c1, r2, c2);
+        self.run_xlsx_batch_step(
+            anchor,
+            json!({
+                "op": "setCellInputs",
+                "target": {
+                    "sheetId": sheet_id_str,
+                    "range": { "kind": "a1", "a1": target_a1 },
+                },
+                "inputs": kept_rows,
+            }),
+        )
+    }
+
     pub fn render_target(
         &mut self,
         target: &OfficeRenderTarget,
@@ -2947,6 +3495,28 @@ fn parse_number_format_mutation(pattern: &str) -> NumberFormatMutation {
         custom => NumberFormatMutation::Custom {
             pattern: custom.to_owned(),
         },
+    }
+}
+
+fn parse_literal_cell_value(raw: &str) -> CellValue {
+    if raw.is_empty() {
+        return CellValue::Empty;
+    }
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("TRUE") {
+        return CellValue::Bool { value: true };
+    }
+    if trimmed.eq_ignore_ascii_case("FALSE") {
+        return CellValue::Bool { value: false };
+    }
+    if !trimmed.starts_with('=')
+        && let Ok(num) = trimmed.parse::<f64>()
+        && num.is_finite()
+    {
+        return CellValue::Number { value: num };
+    }
+    CellValue::Text {
+        value: raw.to_owned(),
     }
 }
 

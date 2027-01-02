@@ -1,7 +1,7 @@
 use betteroffice_pptx::{
-    EditCtx, OpenOptions, PngTarget, PptxExportOptions, Presentation, PresetShapeDraft,
-    RenderOptions, ShapeDraft, ShapeRect, TextParagraphDraft, TextRunDraft, TextStyle,
-    TextStylePatch, font_substitutions,
+    ColorValue, EditCtx, OpenOptions, PngTarget, PptxExportOptions, Presentation, PresetShapeDraft,
+    RenderOptions, ShapeDraft, ShapeFill, ShapeRect, ShapeStroke, TextParagraphDraft, TextRunDraft,
+    TextStyle, TextStylePatch, font_substitutions,
 };
 use vibex_core::{
     OFFICE_MAX_EDIT_BATCH_STEPS, OfficeEditOperation, OfficeEditOutcome, OfficeEditRefusal,
@@ -545,6 +545,9 @@ impl PptxEngineSession {
                 text_color,
                 fill_color,
                 alignment,
+                stroke_color,
+                stroke_width_pt,
+                rotation_deg,
             } => {
                 let anchor = format!("slide-{}/shape-{shape_id}", slide_index + 1);
                 let snap = self
@@ -580,6 +583,39 @@ impl PptxEngineSession {
                         .then_some(fill.as_str());
                     self.presentation
                         .set_shape_fill(ctx, &slide.id, &shape.id, fill_opt)
+                        .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                }
+
+                if stroke_color.is_some() || stroke_width_pt.is_some() {
+                    let stroke_col = stroke_color.as_deref().and_then(|raw| {
+                        let clean = raw.trim();
+                        (!clean.is_empty() && !clean.eq_ignore_ascii_case("none"))
+                            .then(|| clean.to_owned())
+                    });
+                    let stroke_w = if stroke_color
+                        .as_deref()
+                        .is_some_and(|c| c.trim().eq_ignore_ascii_case("none"))
+                    {
+                        None
+                    } else {
+                        stroke_width_pt
+                            .map(|w| f64::from(w.clamp(1, 24)))
+                            .or_else(|| stroke_col.as_ref().map(|_| 1.5))
+                    };
+                    let stroke = ShapeStroke {
+                        color: stroke_col,
+                        width_pt: stroke_w,
+                        ..ShapeStroke::default()
+                    };
+                    self.presentation
+                        .set_shape_stroke(ctx, &slide.id, &shape.id, &stroke)
+                        .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                }
+
+                if let Some(deg) = rotation_deg {
+                    let norm_deg = f64::from((*deg).rem_euclid(360));
+                    self.presentation
+                        .set_shape_rotation(ctx, &slide.id, &shape.id, norm_deg)
                         .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
                 }
 
@@ -638,6 +674,42 @@ impl PptxEngineSession {
                     }
                 }
                 Ok(())
+            }
+            OfficeEditOperation::PptxSetSlideBackground {
+                slide_index,
+                fill_color,
+            } => {
+                let anchor = format!("slide-{}", slide_index + 1);
+                let snap = self
+                    .presentation
+                    .snapshot()
+                    .map_err(|e| step_err(anchor.clone(), map_pptx_error(&e)))?;
+                let slide = snap.slides.get(*slide_index).ok_or_else(|| {
+                    step_err(
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Slide index is out of bounds",
+                        ),
+                    )
+                })?;
+                let bg = fill_color
+                    .as_deref()
+                    .map(|c| c.trim().trim_start_matches('#'))
+                    .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("none"))
+                    .map(|rgb_hex| ShapeFill {
+                        fill_type: "solid".to_owned(),
+                        color: Some(ColorValue {
+                            rgb: Some(rgb_hex.to_ascii_uppercase()),
+                            ..ColorValue::default()
+                        }),
+                        gradient: None,
+                        pattern: None,
+                    });
+                self.presentation
+                    .set_slide_background(ctx, &slide.id, bg.as_ref())
+                    .map(|_| ())
+                    .map_err(|e| step_err(anchor, map_pptx_error(&e)))
             }
             OfficeEditOperation::PptxAddPresetShape {
                 slide_index,
@@ -873,6 +945,7 @@ impl PptxEngineSession {
                 slide_index,
                 shape_id,
                 to_front,
+                step_only,
             } => {
                 let anchor = format!("slide-{}/shape-{shape_id}", slide_index + 1);
                 let snap = self
@@ -902,12 +975,19 @@ impl PptxEngineSession {
                             ),
                         )
                     })?;
-                if *to_front {
-                    self.presentation
-                        .bring_shape_to_front(ctx, &slide.id, &shape.id)
-                } else {
-                    self.presentation
-                        .send_shape_to_back(ctx, &slide.id, &shape.id)
+                match (*to_front, *step_only) {
+                    (true, true) => self
+                        .presentation
+                        .bring_shape_forward(ctx, &slide.id, &shape.id),
+                    (false, true) => self
+                        .presentation
+                        .send_shape_backward(ctx, &slide.id, &shape.id),
+                    (true, false) => self
+                        .presentation
+                        .bring_shape_to_front(ctx, &slide.id, &shape.id),
+                    (false, false) => self
+                        .presentation
+                        .send_shape_to_back(ctx, &slide.id, &shape.id),
                 }
                 .map(|_| ())
                 .map_err(|e| step_err(anchor, map_pptx_error(&e)))
@@ -1121,7 +1201,8 @@ impl PptxEngineSession {
                     bold,
                     italic,
                     text_color,
-                    fill_color: None,
+                    fill_color: shape.resolved_fill_color.clone(),
+                    rotation_deg: Some((shape.rotation_deg.round() as i32).rem_euclid(360) as i16),
                 });
             }
         }

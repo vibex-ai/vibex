@@ -154,6 +154,11 @@ impl OdsReadOnlyWorkbook {
                     merge_span: None,
                     wrap_text: false,
                     has_border: false,
+                    underline: false,
+                    strikethrough: false,
+                    font_size_pt: None,
+                    vertical_align: None,
+                    hyperlink: None,
                 });
             }
         }

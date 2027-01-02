@@ -71,8 +71,8 @@ use crate::{
     },
     review_drawer::render_review_drawer,
     status_bar::{
-        XlsxFilterCheckedDraft, XlsxFilterPopoverState, active_xlsx_range_a1,
-        render_bottom_floating_dock, render_dock_popover_overlay,
+        XlsxFilterCheckedDraft, XlsxFilterPopoverState, XlsxHyperlinkPopoverState,
+        active_xlsx_range_a1, render_bottom_floating_dock, render_dock_popover_overlay,
     },
     toolbar::render_toolbar,
     xlsx_grid::{PendingXlsxCut, render_persistent_xlsx_stage},
@@ -226,6 +226,13 @@ fn mount_office_workbench_tree(
         target_col: signal(0_u32),
         checked_draft: signal(None::<XlsxFilterCheckedDraft>),
     };
+    let hyperlink_popover_state = XlsxHyperlinkPopoverState {
+        url_draft: signal(String::new()),
+        label_draft: signal(String::new()),
+    };
+    let format_painter_source = signal(None::<(usize, String)>);
+    let present_elapsed_secs = signal(0_u64);
+    let present_notes_open = signal(false);
     let ai_popover_open = signal(false);
     let ai_prompt_draft = signal(String::new());
     let note_popover_open = signal(false);
@@ -273,6 +280,21 @@ fn mount_office_workbench_tree(
             if *prev != sid {
                 *prev = sid;
                 pending_xlsx_cut.set(None);
+                format_painter_source.set(None);
+            }
+        });
+    }
+
+    // Live Presentation Timer: runs at 1 Hz only while in `PptxPresentation` mode.
+    {
+        effect(move || {
+            if stage_key.get() == StageMountKey::PptxPresentation {
+                present_elapsed_secs.set(0);
+                drop(set_interval(std::time::Duration::from_secs(1), move || {
+                    present_elapsed_secs.update(|secs| *secs = secs.saturating_add(1));
+                }));
+            } else {
+                present_notes_open.set(false);
             }
         });
     }
@@ -287,7 +309,9 @@ fn mount_office_workbench_tree(
             || note_popover_open.get_untracked()
             || matches!(
                 dock_popover.get_untracked(),
-                OfficeDockPopover::XlsxConditionalFormatting | OfficeDockPopover::XlsxColumnFilter
+                OfficeDockPopover::XlsxConditionalFormatting
+                    | OfficeDockPopover::XlsxColumnFilter
+                    | OfficeDockPopover::XlsxHyperlink
             )
     };
 
@@ -599,6 +623,84 @@ fn mount_office_workbench_tree(
             },
         );
     }
+    // `Shift+Mod+V`: Excel Paste Values Only (`XlsxSetRangeValues`).
+    {
+        let b = Arc::clone(&bridge);
+        on_key_with(
+            "shift+mod+v",
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                repeat: false,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if any_text_editor_active() || snapshot.with_untracked(|s| s.find_open) {
+                    return;
+                }
+                let can_paste_xlsx = snapshot.with_untracked(|s| {
+                    s.document.as_ref().is_some_and(|d| {
+                        d.engine == OfficeEngineFamily::Xlsx && d.access_mode.allows_in_place_save()
+                    }) && s.effective_interaction_mode() == OfficeInteractionMode::Edit
+                });
+                if !can_paste_xlsx {
+                    return;
+                }
+                let b_paste = Arc::clone(&b);
+                spawn(async move {
+                    let raw = clipboard_text().await;
+                    let Some(matrix) = crate::xlsx_grid::parse_clipboard_tabular_matrix(&raw)
+                    else {
+                        return;
+                    };
+                    let planned = snapshot.with_untracked(|s| {
+                        let sheet_index = s.active_sheet_index;
+                        let sel_anchor = s.selection.as_ref().map(|sel| sel.anchor.as_str());
+                        let p = crate::xlsx_grid::plan_xlsx_paste_target(sel_anchor, matrix)?;
+                        Some((sheet_index, p.range_a1, p.inputs))
+                    });
+                    if let Some((sheet_index, range_a1, values)) = planned {
+                        b_paste.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetRangeValues {
+                                sheet_index,
+                                range_a1,
+                                values,
+                            },
+                        ]));
+                    }
+                });
+            },
+        );
+    }
+    // `F5` (from beginning) and `Shift+F5` (from current slide): PPTX Presentation Mode.
+    for (pres_key, from_start) in [("f5", true), ("shift+f5", false)] {
+        let b = Arc::clone(&bridge);
+        on_key_with(
+            pres_key,
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                repeat: false,
+                ..KeyOptions::default()
+            },
+            move |_| {
+                if any_text_editor_active() {
+                    return;
+                }
+                let is_pptx = snapshot.with_untracked(|s| {
+                    s.document
+                        .as_ref()
+                        .is_some_and(|d| d.engine == OfficeEngineFamily::Pptx)
+                });
+                if is_pptx {
+                    if from_start {
+                        b.send(OfficeUiCommand::SelectPageOrSlide(0));
+                    }
+                    b.send(OfficeUiCommand::SetPptxLayout(
+                        OfficePptxViewLayout::Presentation,
+                    ));
+                }
+            },
+        );
+    }
     {
         let b = Arc::clone(&bridge);
         on_key("mod+f", move |_| {
@@ -640,9 +742,6 @@ fn mount_office_workbench_tree(
                     }
                     match doc.engine {
                         OfficeEngineFamily::Xlsx => {
-                            if mark_kind == 2 {
-                                return None;
-                            }
                             let range_a1 = active_xlsx_range_a1(s);
                             let (r1, c1, _, _) = s
                                 .selection
@@ -654,16 +753,22 @@ fn mount_office_workbench_tree(
                             });
                             let cur_bold = cur_cell.is_some_and(|c| c.bold);
                             let cur_italic = cur_cell.is_some_and(|c| c.italic);
+                            let cur_underline = cur_cell.is_some_and(|c| c.underline);
                             Some(OfficeEditOperation::XlsxPatchRangeStyle {
                                 sheet_index: s.active_sheet_index,
                                 range_a1,
                                 bold: (mark_kind == 0).then_some(!cur_bold),
                                 italic: (mark_kind == 1).then_some(!cur_italic),
+                                underline: (mark_kind == 2).then_some(!cur_underline),
+                                strikethrough: None,
+                                font_size_pt: None,
                                 text_color: None,
                                 fill_color: None,
                                 border_preset: None,
                                 horizontal_align: None,
+                                vertical_align: None,
                                 wrap_text: None,
+                                clear_formatting: false,
                             })
                         }
                         OfficeEngineFamily::Docx => {
@@ -695,6 +800,12 @@ fn mount_office_workbench_tree(
                                 underline: (mark_kind == 2).then_some(!cur_u),
                                 strike: None,
                                 alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: None,
+                                line_spacing_pct: None,
+                                indent_delta: None,
+                                clear_formatting: false,
                             })
                         }
                         OfficeEngineFamily::Pptx => {
@@ -719,6 +830,9 @@ fn mount_office_workbench_tree(
                                 text_color: None,
                                 fill_color: None,
                                 alignment: None,
+                                stroke_color: None,
+                                stroke_width_pt: None,
+                                rotation_deg: None,
                             })
                         }
                         _ => None,
@@ -1178,6 +1292,8 @@ fn mount_office_workbench_tree(
             } else if snapshot.with_untracked(|s| s.find_open) {
                 replace_open.set(false);
                 b.send(OfficeUiCommand::SetFindOpen(false));
+            } else if format_painter_source.get_untracked().is_some() {
+                format_painter_source.set(None);
             } else if pending_xlsx_cut.get_untracked().is_some() {
                 pending_xlsx_cut.set(None);
             } else if snapshot.with_untracked(|s| s.selection.is_some()) {
@@ -1301,8 +1417,11 @@ fn mount_office_workbench_tree(
                         formula_editing,
                         formula_draft,
                         pending_xlsx_cut,
+                        format_painter_source,
                         notes_editing,
                         notes_draft,
+                        present_elapsed_secs,
+                        present_notes_open,
                         ai_popover_open,
                         note_popover_open,
                         Arc::clone(&b_stage),
@@ -1367,6 +1486,7 @@ fn mount_office_workbench_tree(
                             dock_popover,
                             conditional_threshold_draft,
                             filter_popover_state,
+                            hyperlink_popover_state,
                             theme,
                             Arc::clone(&b_islands),
                         ));
@@ -1398,6 +1518,7 @@ fn mount_office_workbench_tree(
                         theme,
                         dock_popover,
                         filter_popover_state,
+                        format_painter_source,
                         ai_popover_open,
                         note_popover_open,
                         sheet_renaming,
@@ -1476,8 +1597,11 @@ fn render_persistent_stage_by_key(
     formula_editing: Signal<bool>,
     formula_draft: Signal<String>,
     pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
+    format_painter_source: Signal<Option<(usize, String)>>,
     notes_editing: Signal<bool>,
     notes_draft: Signal<String>,
+    present_elapsed_secs: Signal<u64>,
+    present_notes_open: Signal<bool>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -1506,6 +1630,7 @@ fn render_persistent_stage_by_key(
             formula_editing,
             formula_draft,
             pending_xlsx_cut,
+            format_painter_source,
             ai_popover_open,
             note_popover_open,
             bridge,
@@ -1540,7 +1665,14 @@ fn render_persistent_stage_by_key(
                     return view().w_full().h_full().into_element();
                 };
                 let theme = OfficeTheme::from_snapshot(&snap);
-                render_pptx_presentation_stage(&snap, doc, theme, Arc::clone(&bridge))
+                render_pptx_presentation_stage(
+                    &snap,
+                    doc,
+                    present_elapsed_secs,
+                    present_notes_open,
+                    theme,
+                    Arc::clone(&bridge),
+                )
             }))
             .into_element(),
         StageMountKey::Empty => view()
@@ -1843,6 +1975,11 @@ mod tests {
                     merge_span: None,
                     wrap_text: false,
                     has_border: false,
+                    underline: false,
+                    strikethrough: false,
+                    font_size_pt: None,
+                    vertical_align: None,
+                    hyperlink: None,
                 },
                 OfficeViewportCell {
                     row: 2,
@@ -1860,6 +1997,11 @@ mod tests {
                     merge_span: None,
                     wrap_text: false,
                     has_border: false,
+                    underline: false,
+                    strikethrough: false,
+                    font_size_pt: None,
+                    vertical_align: None,
+                    hyperlink: None,
                 },
                 OfficeViewportCell {
                     row: 3,
@@ -1877,6 +2019,11 @@ mod tests {
                     merge_span: None,
                     wrap_text: false,
                     has_border: false,
+                    underline: false,
+                    strikethrough: false,
+                    font_size_pt: None,
+                    vertical_align: None,
+                    hyperlink: None,
                 },
             ],
             selection_stats: None,
@@ -2155,6 +2302,11 @@ mod tests {
                     merge_span: None,
                     wrap_text: false,
                     has_border: false,
+                    underline: false,
+                    strikethrough: false,
+                    font_size_pt: None,
+                    vertical_align: None,
+                    hyperlink: None,
                 },
                 vibex_core::OfficeViewportCell {
                     row: 0,
@@ -2172,6 +2324,11 @@ mod tests {
                     merge_span: None,
                     wrap_text: false,
                     has_border: false,
+                    underline: false,
+                    strikethrough: false,
+                    font_size_pt: None,
+                    vertical_align: None,
+                    hyperlink: None,
                 },
                 vibex_core::OfficeViewportCell {
                     row: 1,
@@ -2189,6 +2346,11 @@ mod tests {
                     merge_span: None,
                     wrap_text: false,
                     has_border: false,
+                    underline: false,
+                    strikethrough: false,
+                    font_size_pt: None,
+                    vertical_align: None,
+                    hyperlink: None,
                 },
                 vibex_core::OfficeViewportCell {
                     row: 1,
@@ -2206,6 +2368,11 @@ mod tests {
                     merge_span: None,
                     wrap_text: false,
                     has_border: false,
+                    underline: false,
+                    strikethrough: false,
+                    font_size_pt: None,
+                    vertical_align: None,
+                    hyperlink: None,
                 },
             ],
         };
@@ -2224,5 +2391,41 @@ mod tests {
             extract_clipboard_text_from_selection(&snap).as_deref(),
             Some("Item\tQty\nPen\t42")
         );
+    }
+
+    #[test]
+    fn docx_word_stats_counts_cjk_latin_and_table_cells() {
+        let blocks = vec![
+            vibex_core::OfficeDocxFlowBlock::Paragraph {
+                anchor: "p0".to_owned(),
+                para_id: None,
+                text: "Hello world 你好世界".to_owned(),
+                heading_level: Some(1),
+                style_id: None,
+                alignment: None,
+                is_list_item: false,
+                bold: true,
+                italic: false,
+                underline: false,
+                strike: false,
+                text_color: None,
+                highlight_color: None,
+                font_size_pt: Some(18),
+                line_spacing_pct: None,
+                indent_level: 0,
+            },
+            vibex_core::OfficeDocxFlowBlock::Table {
+                anchor: "t0".to_owned(),
+                rows: vec![vec![vibex_core::OfficeDocxTableCell {
+                    para_anchor: None,
+                    text: "Q1 预算".to_owned(),
+                    bold: false,
+                }]],
+            },
+        ];
+        let stats = crate::docx_stage::compute_docx_word_stats(&blocks);
+        // "Hello" + "world" + 你 + 好 + 世 + 界 + "Q1" + 预 + 算 = 9 words
+        assert_eq!(stats.words, 9);
+        assert_eq!(stats.reading_minutes, 1);
     }
 }

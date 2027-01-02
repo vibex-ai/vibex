@@ -2491,6 +2491,7 @@ impl OfficeSurface {
             .iter()
             .find_map(|op| match op {
                 OfficeEditOperation::PptxSetSlideNotes { slide_index, .. }
+                | OfficeEditOperation::PptxSetSlideBackground { slide_index, .. }
                 | OfficeEditOperation::PptxReplaceShapeText { slide_index, .. }
                 | OfficeEditOperation::PptxAddTextBox { slide_index, .. }
                 | OfficeEditOperation::PptxAddComment { slide_index, .. }
@@ -2541,8 +2542,11 @@ impl OfficeSurface {
             matches!(
                 op,
                 OfficeEditOperation::XlsxSetRangeInputs { .. }
+                    | OfficeEditOperation::XlsxSetRangeValues { .. }
+                    | OfficeEditOperation::XlsxApplyFormat { .. }
                     | OfficeEditOperation::XlsxMoveRange { .. }
                     | OfficeEditOperation::XlsxFillRange { .. }
+                    | OfficeEditOperation::XlsxRemoveDuplicates { .. }
             )
         });
         if expand_for_range_op

@@ -600,7 +600,7 @@ fn render_anchored_shape_bar(
     let y = (hit.y_px * scale_y).max(0.0);
     let h = (hit.height_px * scale_y).max(14.0);
 
-    let bar_w_est = if can_edit { 540.0_f32 } else { 230.0_f32 };
+    let bar_w_est = if can_edit { 660.0_f32 } else { 230.0_f32 };
     let bar_left = x.clamp(4.0, (slide_w - bar_w_est).max(4.0));
     let bar_top = if y >= 10.0 {
         y - 36.0
@@ -612,6 +612,7 @@ fn render_anchored_shape_bar(
     let cur_size = hit.font_size_pt.unwrap_or(18.0).round().clamp(8.0, 96.0) as u16;
     let cur_bold = hit.bold;
     let cur_italic = hit.italic;
+    let cur_rot = hit.rotation_deg.unwrap_or(0);
     let next_fill = next_palette_cycle(
         hit.fill_color.as_deref(),
         &[
@@ -648,6 +649,10 @@ fn render_anchored_shape_bar(
             let s_fg = sid.clone();
             let b_fill = Arc::clone(&bridge);
             let s_fill = sid.clone();
+            let b_stroke = Arc::clone(&bridge);
+            let s_stroke = sid.clone();
+            let b_rot = Arc::clone(&bridge);
+            let s_rot = sid.clone();
 
             bar = bar
                 .child(mini_bar_btn("−", None, false, theme, move || {
@@ -662,6 +667,9 @@ fn render_anchored_shape_bar(
                             text_color: None,
                             fill_color: None,
                             alignment: None,
+                            stroke_color: None,
+                            stroke_width_pt: None,
+                            rotation_deg: None,
                         },
                     ]));
                 }))
@@ -685,6 +693,9 @@ fn render_anchored_shape_bar(
                             text_color: None,
                             fill_color: None,
                             alignment: None,
+                            stroke_color: None,
+                            stroke_width_pt: None,
+                            rotation_deg: None,
                         },
                     ]));
                 }))
@@ -700,6 +711,9 @@ fn render_anchored_shape_bar(
                             text_color: None,
                             fill_color: None,
                             alignment: None,
+                            stroke_color: None,
+                            stroke_width_pt: None,
+                            rotation_deg: None,
                         },
                     ]));
                 }))
@@ -715,6 +729,9 @@ fn render_anchored_shape_bar(
                             text_color: None,
                             fill_color: None,
                             alignment: None,
+                            stroke_color: None,
+                            stroke_width_pt: None,
+                            rotation_deg: None,
                         },
                     ]));
                 }))
@@ -735,6 +752,9 @@ fn render_anchored_shape_bar(
                                 text_color: Some(next_fg.to_owned()),
                                 fill_color: None,
                                 alignment: None,
+                                stroke_color: None,
+                                stroke_width_pt: None,
+                                rotation_deg: None,
                             },
                         ]));
                     },
@@ -756,6 +776,57 @@ fn render_anchored_shape_bar(
                                 text_color: None,
                                 fill_color: Some(next_fill.to_owned()),
                                 alignment: None,
+                                stroke_color: None,
+                                stroke_width_pt: None,
+                                rotation_deg: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(mini_bar_btn(
+                    locale.tr("Border", "描边", "框線"),
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        b_stroke.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxPatchShapeStyle {
+                                slide_index: slide_idx,
+                                shape_id: s_stroke.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                font_size_pt: None,
+                                text_color: None,
+                                fill_color: None,
+                                alignment: None,
+                                stroke_color: Some("#2563EB".to_owned()),
+                                stroke_width_pt: Some(2),
+                                rotation_deg: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(mini_bar_btn(
+                    locale.tr("90°", "旋转", "旋轉"),
+                    Some(icons::rotate_cw()),
+                    cur_rot != 0,
+                    theme,
+                    move || {
+                        b_rot.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxPatchShapeStyle {
+                                slide_index: slide_idx,
+                                shape_id: s_rot.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                font_size_pt: None,
+                                text_color: None,
+                                fill_color: None,
+                                alignment: None,
+                                stroke_color: None,
+                                stroke_width_pt: None,
+                                rotation_deg: Some((cur_rot + 90).rem_euclid(360)),
                             },
                         ]));
                     },
@@ -781,6 +852,9 @@ fn render_anchored_shape_bar(
                             text_color: None,
                             fill_color: None,
                             alignment: Some(ac.clone()),
+                            stroke_color: None,
+                            stroke_width_pt: None,
+                            rotation_deg: None,
                         },
                     ]));
                 }));
@@ -788,6 +862,10 @@ fn render_anchored_shape_bar(
 
             let b_dup = Arc::clone(&bridge);
             let s_dup = sid.clone();
+            let b_fwd = Arc::clone(&bridge);
+            let s_fwd = sid.clone();
+            let b_bwd = Arc::clone(&bridge);
+            let s_bwd = sid.clone();
             let b_front = Arc::clone(&bridge);
             let s_front = sid.clone();
             let b_back = Arc::clone(&bridge);
@@ -808,6 +886,38 @@ fn render_anchored_shape_bar(
                     },
                 ))
                 .child(mini_bar_btn(
+                    locale.tr("Up", "上移", "上移"),
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        b_fwd.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxReorderShape {
+                                slide_index: slide_idx,
+                                shape_id: s_fwd.clone(),
+                                to_front: true,
+                                step_only: true,
+                            },
+                        ]));
+                    },
+                ))
+                .child(mini_bar_btn(
+                    locale.tr("Down", "下移", "下移"),
+                    None,
+                    false,
+                    theme,
+                    move || {
+                        b_bwd.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxReorderShape {
+                                slide_index: slide_idx,
+                                shape_id: s_bwd.clone(),
+                                to_front: false,
+                                step_only: true,
+                            },
+                        ]));
+                    },
+                ))
+                .child(mini_bar_btn(
                     locale.tr("Front", "顶层", "最上層"),
                     None,
                     false,
@@ -818,6 +928,7 @@ fn render_anchored_shape_bar(
                                 slide_index: slide_idx,
                                 shape_id: s_front.clone(),
                                 to_front: true,
+                                step_only: false,
                             },
                         ]));
                     },
@@ -833,6 +944,7 @@ fn render_anchored_shape_bar(
                                 slide_index: slide_idx,
                                 shape_id: s_back.clone(),
                                 to_front: false,
+                                step_only: false,
                             },
                         ]));
                     },
@@ -1483,6 +1595,8 @@ fn render_wall_card(
 pub fn render_pptx_presentation_stage(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
+    elapsed_secs: Signal<u64>,
+    notes_open: Signal<bool>,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -1498,6 +1612,13 @@ pub fn render_pptx_presentation_stage(
         .iter()
         .find(|p| p.index == cur)
         .or_else(|| snap.rendered_pages.first());
+    let slide_notes = snap.outline.as_ref().and_then(|o| {
+        let target = format!("slide-{}/notes", cur + 1);
+        o.items
+            .iter()
+            .find(|it| it.anchor == target)
+            .and_then(|it| it.excerpt.clone())
+    });
 
     let scale = ((snap.zoom_percent.clamp(60, 300) as f32) / 100.0) * 1.18;
 
@@ -1526,6 +1647,26 @@ pub fn render_pptx_presentation_stage(
     let b_prev = Arc::clone(&bridge);
     let b_next = Arc::clone(&bridge);
     let b_exit = bridge;
+
+    let timer_pill = button()
+        .on_press(move || elapsed_secs.set(0))
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .bg(theme.sub_well_bg)
+        .hover(move |s| s.bg(base.surface_hover))
+        .flex_row()
+        .items_center()
+        .child(
+            text(move || {
+                let total = elapsed_secs.get();
+                format!("{:02}:{:02}", total / 60, total % 60)
+            })
+            .text_size(px(11.5))
+            .tabular_nums()
+            .font_family(SharedString::from("monospace"))
+            .text_color(base.fg_secondary),
+        );
 
     let hud = view()
         .h(px(36.0))
@@ -1567,6 +1708,16 @@ pub fn render_pptx_presentation_stage(
             base,
             move || b_next.send(OfficeUiCommand::SelectPageOrSlide(cur + 1)),
         ))
+        .child(timer_pill)
+        .child(secondary_btn(
+            locale.tr("Notes", "演讲备注", "演講備忘"),
+            Some(icons::message_square()),
+            notes_open.get(),
+            false,
+            26.0,
+            base,
+            move || notes_open.set(!notes_open.get_untracked()),
+        ))
         .child(secondary_btn(
             locale.tr("Exit show (Esc)", "退出放映 (Esc)", "結束放映 (Esc)"),
             Some(icons::x_mark()),
@@ -1581,7 +1732,7 @@ pub fn render_pptx_presentation_stage(
             },
         ));
 
-    view()
+    let mut stage = view()
         .w_full()
         .h_full()
         .relative()
@@ -1590,7 +1741,49 @@ pub fn render_pptx_presentation_stage(
         .items_center()
         .justify_center()
         .p(px(20.0))
-        .child(slide_body)
+        .child(slide_body);
+
+    if notes_open.get() {
+        let note_body = slide_notes.unwrap_or_else(|| {
+            locale
+                .tr(
+                    "No speaker notes on this slide",
+                    "当前幻灯片暂无演讲者备注",
+                    "目前投影片尚無演講者備忘稿",
+                )
+                .to_owned()
+        });
+        stage = stage.child(
+            view()
+                .absolute()
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(62.0))
+                .pointer_events(PointerEvents::BoxNone)
+                .flex_row()
+                .justify_center()
+                .child(
+                    view()
+                        .w(px(540.0))
+                        .max_h(px(120.0))
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(theme.island_bg)
+                        .border_1()
+                        .border_color(theme.island_rim)
+                        .shadow_lg()
+                        .child(
+                            scroll().w_full().max_h(px(98.0)).child(
+                                text(note_body)
+                                    .text_size(px(12.0))
+                                    .text_color(base.fg_secondary),
+                            ),
+                        ),
+                ),
+        );
+    }
+
+    stage
         .child(
             view()
                 .absolute()

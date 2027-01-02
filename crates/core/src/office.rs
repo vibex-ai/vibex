@@ -354,6 +354,16 @@ pub enum OfficeDocxFlowBlock {
         underline: bool,
         #[serde(default)]
         strike: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        highlight_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_size_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_spacing_pct: Option<u16>,
+        #[serde(default)]
+        indent_level: u8,
     },
     Table {
         anchor: String,
@@ -402,6 +412,16 @@ pub struct OfficeViewportCell {
     pub wrap_text: bool,
     #[serde(default)]
     pub has_border: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_pt: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_align: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperlink: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -510,6 +530,8 @@ pub struct OfficeHitBox {
     pub text_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_deg: Option<i16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,6 +657,18 @@ pub enum OfficeEditOperation {
         strike: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alignment: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        highlight_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_size_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_spacing_pct: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        indent_delta: Option<i8>,
+        #[serde(default)]
+        clear_formatting: bool,
     },
     DocxDeleteParagraph {
         anchor: String,
@@ -679,6 +713,16 @@ pub enum OfficeEditOperation {
         sheet_index: usize,
         range_a1: String,
         inputs: Vec<Vec<String>>,
+    },
+    XlsxSetRangeValues {
+        sheet_index: usize,
+        range_a1: String,
+        values: Vec<Vec<String>>,
+    },
+    XlsxApplyFormat {
+        sheet_index: usize,
+        source_range_a1: String,
+        target_range_a1: String,
     },
     XlsxMoveRange {
         source_sheet_index: usize,
@@ -763,6 +807,12 @@ pub enum OfficeEditOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         italic: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        underline: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strikethrough: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_size_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         text_color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fill_color: Option<String>,
@@ -771,7 +821,11 @@ pub enum OfficeEditOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         horizontal_align: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        vertical_align: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         wrap_text: Option<bool>,
+        #[serde(default)]
+        clear_formatting: bool,
     },
     XlsxSetAutoFilter {
         sheet_index: usize,
@@ -810,6 +864,30 @@ pub enum OfficeEditOperation {
     XlsxAutoFitColumns {
         sheet_index: usize,
         range_a1: String,
+    },
+    XlsxSetRowHeight {
+        sheet_index: usize,
+        range_a1: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height_pt: Option<u16>,
+    },
+    XlsxAutoFitRows {
+        sheet_index: usize,
+        range_a1: String,
+    },
+    XlsxSetHyperlink {
+        sheet_index: usize,
+        cell_a1: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_text: Option<String>,
+    },
+    XlsxRemoveDuplicates {
+        sheet_index: usize,
+        range_a1: String,
+        #[serde(default)]
+        has_header: bool,
     },
     XlsxSetRowsHidden {
         sheet_index: usize,
@@ -875,6 +953,17 @@ pub enum OfficeEditOperation {
         fill_color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alignment: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke_width_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_deg: Option<i16>,
+    },
+    PptxSetSlideBackground {
+        slide_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_color: Option<String>,
     },
     PptxAddPresetShape {
         slide_index: usize,
@@ -904,6 +993,8 @@ pub enum OfficeEditOperation {
         slide_index: usize,
         shape_id: String,
         to_front: bool,
+        #[serde(default)]
+        step_only: bool,
     },
     PptxMoveSlide {
         from_index: usize,

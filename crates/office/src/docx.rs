@@ -585,10 +585,24 @@ impl DocxEngineSession {
                 underline,
                 strike,
                 alignment,
+                text_color,
+                highlight_color,
+                font_size_pt,
+                line_spacing_pct,
+                indent_delta,
+                clear_formatting,
             } => {
-                let has_inline_patch =
-                    bold.is_some() || italic.is_some() || underline.is_some() || strike.is_some();
-                if alignment.is_none()
+                let has_para_level_patch =
+                    alignment.is_some() || line_spacing_pct.is_some() || indent_delta.is_some();
+                let has_inline_patch = bold.is_some()
+                    || italic.is_some()
+                    || underline.is_some()
+                    || strike.is_some()
+                    || text_color.is_some()
+                    || highlight_color.is_some()
+                    || font_size_pt.is_some()
+                    || *clear_formatting;
+                if !has_para_level_patch
                     && has_inline_patch
                     && let Ok(para_id) = self.resolve_paragraph_id_for_anchor(anchor)
                 {
@@ -602,33 +616,69 @@ impl DocxEngineSession {
                     }
                     let mut set_map = serde_json::Map::new();
                     let mut clear_vec: Vec<&str> = Vec::new();
-                    match bold {
-                        Some(true) => {
-                            set_map.insert("bold".to_owned(), json!(true));
+                    if *clear_formatting {
+                        clear_vec.extend([
+                            "bold",
+                            "italic",
+                            "underline",
+                            "strike",
+                            "color",
+                            "highlight",
+                            "fontSize",
+                            "fontFamily",
+                        ]);
+                    } else {
+                        match bold {
+                            Some(true) => {
+                                set_map.insert("bold".to_owned(), json!(true));
+                            }
+                            Some(false) => clear_vec.push("bold"),
+                            None => {}
                         }
-                        Some(false) => clear_vec.push("bold"),
-                        None => {}
-                    }
-                    match italic {
-                        Some(true) => {
-                            set_map.insert("italic".to_owned(), json!(true));
+                        match italic {
+                            Some(true) => {
+                                set_map.insert("italic".to_owned(), json!(true));
+                            }
+                            Some(false) => clear_vec.push("italic"),
+                            None => {}
                         }
-                        Some(false) => clear_vec.push("italic"),
-                        None => {}
-                    }
-                    match underline {
-                        Some(true) => {
-                            set_map.insert("underline".to_owned(), json!("single"));
+                        match underline {
+                            Some(true) => {
+                                set_map.insert("underline".to_owned(), json!("single"));
+                            }
+                            Some(false) => clear_vec.push("underline"),
+                            None => {}
                         }
-                        Some(false) => clear_vec.push("underline"),
-                        None => {}
-                    }
-                    match strike {
-                        Some(true) => {
-                            set_map.insert("strike".to_owned(), json!(true));
+                        match strike {
+                            Some(true) => {
+                                set_map.insert("strike".to_owned(), json!(true));
+                            }
+                            Some(false) => clear_vec.push("strike"),
+                            None => {}
                         }
-                        Some(false) => clear_vec.push("strike"),
-                        None => {}
+                        if let Some(color) = text_color {
+                            let clean = color.trim().trim_start_matches('#');
+                            if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
+                                clear_vec.push("color");
+                            } else {
+                                set_map
+                                    .insert("color".to_owned(), json!(clean.to_ascii_uppercase()));
+                            }
+                        }
+                        if let Some(hl) = highlight_color {
+                            let clean = hl.trim();
+                            if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
+                                clear_vec.push("highlight");
+                            } else {
+                                set_map.insert("highlight".to_owned(), json!(clean));
+                            }
+                        }
+                        if let Some(sz) = font_size_pt {
+                            set_map.insert(
+                                "fontSize".to_owned(),
+                                json!(f64::from((*sz).clamp(6, 96))),
+                            );
+                        }
                     }
                     let mut step = json!({
                         "op": "formatText",
@@ -660,6 +710,12 @@ impl DocxEngineSession {
                             *underline,
                             *strike,
                             alignment.as_deref(),
+                            text_color.as_deref(),
+                            highlight_color.as_deref(),
+                            *font_size_pt,
+                            *line_spacing_pct,
+                            *indent_delta,
+                            *clear_formatting,
                         );
                     },
                 )
@@ -962,6 +1018,7 @@ impl DocxEngineSession {
                 italic: false,
                 text_color: None,
                 fill_color: None,
+                rotation_deg: None,
             });
             cursor_y += band_h;
         }
@@ -1200,6 +1257,27 @@ fn collect_flow_blocks_aligned(
                 let alignment = para.formatting.as_ref().and_then(|f| f.alignment.clone());
                 let is_list_item = para.list_rendering.is_some();
                 let (bold, italic, underline, strike) = inspect_paragraph_run_marks(para);
+                let (text_color, highlight_color, font_size_pt) =
+                    inspect_paragraph_run_visuals(para);
+                let line_spacing_pct = para
+                    .formatting
+                    .as_ref()
+                    .and_then(|f| f.line_spacing)
+                    .filter(|&ls| ls.is_finite() && ls > 0.0)
+                    .map(|ls| {
+                        if ls <= 5.0 {
+                            (ls * 100.0).round().clamp(80.0, 400.0) as u16
+                        } else {
+                            ((ls / 12.0) * 100.0).round().clamp(80.0, 400.0) as u16
+                        }
+                    });
+                let indent_level = para
+                    .formatting
+                    .as_ref()
+                    .and_then(|f| f.indent_left)
+                    .filter(|&v| v.is_finite() && v > 0.0)
+                    .map(|pt| (pt / 24.0).round().clamp(0.0, 6.0) as u8)
+                    .unwrap_or(0);
 
                 out.push(OfficeDocxFlowBlock::Paragraph {
                     anchor,
@@ -1213,6 +1291,11 @@ fn collect_flow_blocks_aligned(
                     italic,
                     underline,
                     strike,
+                    text_color,
+                    highlight_color,
+                    font_size_pt,
+                    line_spacing_pct,
+                    indent_level,
                 });
             }
             BlockContent::Table(table) => {
@@ -1483,6 +1566,39 @@ fn apply_paragraph_style_in_model(para: &mut Paragraph, style_id: &str) {
     }
 }
 
+fn inspect_paragraph_run_visuals(
+    paragraph: &betteroffice_docx::Paragraph,
+) -> (Option<String>, Option<String>, Option<u16>) {
+    for node in &paragraph.content {
+        if let ParagraphContent::Inline(InlineNode::Run(run)) = node
+            && let Some(fmt) = run.formatting.as_ref()
+        {
+            let text_color = fmt
+                .color
+                .as_ref()
+                .and_then(|c| c.rgb.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|rgb| {
+                    if rgb.starts_with('#') {
+                        rgb.to_owned()
+                    } else {
+                        format!("#{rgb}")
+                    }
+                });
+            let highlight_color = fmt.highlight.clone();
+            let font_size_pt = fmt
+                .font_size
+                .filter(|&sz| sz.is_finite() && sz >= 6.0)
+                .map(|sz| sz.round().clamp(6.0, 96.0) as u16);
+            if text_color.is_some() || highlight_color.is_some() || font_size_pt.is_some() {
+                return (text_color, highlight_color, font_size_pt);
+            }
+        }
+    }
+    (None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_paragraph_format_in_model(
     para: &mut Paragraph,
     bold: Option<bool>,
@@ -1490,6 +1606,12 @@ fn apply_paragraph_format_in_model(
     underline: Option<bool>,
     strike: Option<bool>,
     alignment: Option<&str>,
+    text_color: Option<&str>,
+    highlight_color: Option<&str>,
+    font_size_pt: Option<u16>,
+    line_spacing_pct: Option<u16>,
+    indent_delta: Option<i8>,
+    clear_formatting: bool,
 ) {
     if let Some(align) = alignment {
         let fmt = para.formatting.get_or_insert_with(Default::default);
@@ -1499,7 +1621,41 @@ fn apply_paragraph_format_in_model(
             fmt.alignment = Some(align.to_owned());
         }
     }
-    if bold.is_none() && italic.is_none() && underline.is_none() && strike.is_none() {
+    if let Some(pct) = line_spacing_pct {
+        let fmt = para.formatting.get_or_insert_with(Default::default);
+        let mult = f64::from(pct.clamp(80, 400)) / 100.0;
+        fmt.line_spacing = Some(mult);
+        fmt.line_spacing_rule = Some("auto".to_owned());
+    }
+    if let Some(delta) = indent_delta
+        && delta != 0
+    {
+        let fmt = para.formatting.get_or_insert_with(Default::default);
+        let cur = fmt.indent_left.unwrap_or(0.0);
+        let next = (cur + f64::from(delta) * 24.0).clamp(0.0, 144.0);
+        fmt.indent_left = (next > 0.5).then_some(next);
+    }
+    if clear_formatting {
+        if let Some(fmt) = para.formatting.as_mut() {
+            fmt.line_spacing = None;
+            fmt.line_spacing_rule = None;
+            fmt.indent_left = None;
+        }
+        for node in &mut para.content {
+            if let ParagraphContent::Inline(InlineNode::Run(run)) = node {
+                run.formatting = None;
+            }
+        }
+        return;
+    }
+    if bold.is_none()
+        && italic.is_none()
+        && underline.is_none()
+        && strike.is_none()
+        && text_color.is_none()
+        && highlight_color.is_none()
+        && font_size_pt.is_none()
+    {
         return;
     }
     for node in &mut para.content {
@@ -1523,6 +1679,28 @@ fn apply_paragraph_format_in_model(
                 if !s {
                     rfmt.double_strike = None;
                 }
+            }
+            if let Some(color) = text_color {
+                let clean = color.trim().trim_start_matches('#');
+                if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
+                    rfmt.color = None;
+                } else {
+                    rfmt.color = serde_json::from_value(json!({
+                        "rgb": clean.to_ascii_uppercase(),
+                    }))
+                    .ok();
+                }
+            }
+            if let Some(hl) = highlight_color {
+                let clean = hl.trim();
+                if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
+                    rfmt.highlight = None;
+                } else {
+                    rfmt.highlight = Some(clean.to_owned());
+                }
+            }
+            if let Some(sz) = font_size_pt {
+                rfmt.font_size = Some(f64::from(sz.clamp(6, 96)));
             }
         }
     }
@@ -1834,7 +2012,20 @@ fn make_docx_cell_paragraph(text: &str, bold: bool) -> BlockContent {
         .expect("construct blank Paragraph");
     set_paragraph_plain_text(&mut para, text);
     if bold {
-        apply_paragraph_format_in_model(&mut para, Some(true), None, None, None, None);
+        apply_paragraph_format_in_model(
+            &mut para,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
     }
     BlockContent::Paragraph(Arc::new(para))
 }

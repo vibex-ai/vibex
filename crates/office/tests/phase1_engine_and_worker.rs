@@ -1073,6 +1073,12 @@ fn non_paraid_docx_table_indexing_alignment_row_ops_and_xlsx_clear_range_work() 
                     underline: None,
                     strike: None,
                     alignment: Some("center".to_owned()),
+                    text_color: None,
+                    highlight_color: None,
+                    font_size_pt: None,
+                    line_spacing_pct: None,
+                    indent_delta: None,
+                    clear_formatting: false,
                 },
                 OfficeEditOperation::DocxAddTableRow {
                     table_anchor: "table:0".to_owned(),
@@ -1481,6 +1487,7 @@ fn xlsx_smart_fill_pptx_shape_slide_ops_docx_table_list_and_cross_suite_replace_
                     slide_index: 0,
                     shape_id,
                     to_front: false,
+                    step_only: false,
                 },
                 OfficeEditOperation::ReplaceDocumentText {
                     query: "Draft".to_owned(),
@@ -2098,5 +2105,332 @@ fn xlsx_column_value_filter_and_hide_unhide_rows_cols_round_trip() {
             .unwrap()
             .hidden_rows
             .is_empty()
+    );
+}
+
+#[test]
+fn batch1_suite_authoring_ops_xlsx_docx_pptx_round_trip() {
+    // 1. XLSX: Rich style (underline/strikethrough/fontSize/verticalAlign/double_bottom), Format Painter,
+    //    Paste Values Only, Row Height + AutoFit Rows, Hyperlink set/remove, Remove Duplicates, Clear Formatting.
+    let mut wb =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Xlsx, None, None).unwrap();
+    let v0 = wb.snapshot().unwrap().doc_version;
+    let step1 = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v0,
+            operations: vec![
+                OfficeEditOperation::XlsxSetRangeInputs {
+                    sheet_index: 0,
+                    range_a1: "A1:B5".to_owned(),
+                    inputs: vec![
+                        vec!["Item".to_owned(), "Price".to_owned()],
+                        vec!["Alpha".to_owned(), "10".to_owned()],
+                        vec!["Beta".to_owned(), "20".to_owned()],
+                        vec!["Alpha".to_owned(), "10".to_owned()],
+                        vec!["Line 1\nLine 2\nLine 3".to_owned(), "30".to_owned()],
+                    ],
+                },
+                OfficeEditOperation::XlsxPatchRangeStyle {
+                    sheet_index: 0,
+                    range_a1: "A1".to_owned(),
+                    bold: Some(true),
+                    italic: None,
+                    underline: Some(true),
+                    strikethrough: Some(true),
+                    font_size_pt: Some(16),
+                    text_color: Some("#1D4ED8".to_owned()),
+                    fill_color: Some("#DBEAFE".to_owned()),
+                    border_preset: Some("double_bottom".to_owned()),
+                    horizontal_align: Some("center".to_owned()),
+                    vertical_align: Some("middle".to_owned()),
+                    wrap_text: Some(true),
+                    clear_formatting: false,
+                },
+                OfficeEditOperation::XlsxApplyFormat {
+                    sheet_index: 0,
+                    source_range_a1: "A1".to_owned(),
+                    target_range_a1: "B1".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetRowHeight {
+                    sheet_index: 0,
+                    range_a1: "A1".to_owned(),
+                    height_pt: Some(36),
+                },
+                OfficeEditOperation::XlsxAutoFitRows {
+                    sheet_index: 0,
+                    range_a1: "A5".to_owned(),
+                },
+                OfficeEditOperation::XlsxSetHyperlink {
+                    sheet_index: 0,
+                    cell_a1: "C1".to_owned(),
+                    url: Some("https://vibex.dev".to_owned()),
+                    display_text: Some("Vibex Docs".to_owned()),
+                },
+                OfficeEditOperation::XlsxSetRangeValues {
+                    sheet_index: 0,
+                    range_a1: "D1:D2".to_owned(),
+                    values: vec![vec!["=SUM(B2:B3)".to_owned()], vec!["42.5".to_owned()]],
+                },
+                OfficeEditOperation::XlsxRemoveDuplicates {
+                    sheet_index: 0,
+                    range_a1: "A1:B5".to_owned(),
+                    has_header: true,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(step1.applied, "xlsx refusal: {:?}", step1.refusal);
+
+    let vp = wb.read_xlsx_viewport(0, 0, 0, 8, 5, None).unwrap();
+    // Format Painter painted A1's bold/underline/strikethrough/fontSize/verticalAlign onto B1!
+    let b1 = vp.cells.iter().find(|c| c.a1 == "B1").expect("B1");
+    assert!(b1.bold && b1.underline && b1.strikethrough);
+    assert_eq!(b1.font_size_pt, Some(16));
+    assert_eq!(b1.vertical_align.as_deref(), Some("middle"));
+    // Row height explicit (36 pt on row 1) and AutoFit (> 40 pt on 3-line row 5)
+    assert!((vp.row_heights_pt[0] - 36.0).abs() <= 1.5);
+    assert!(
+        vp.row_heights_pt[4] > 40.0,
+        "expected multiline row 5 AutoFit > 40pt, got {}",
+        vp.row_heights_pt[4]
+    );
+    // Hyperlink persisted on C1
+    let c1 = vp.cells.iter().find(|c| c.a1 == "C1").expect("C1");
+    assert_eq!(c1.display_value, "Vibex Docs");
+    assert_eq!(c1.hyperlink.as_deref(), Some("https://vibex.dev"));
+    // Paste Values Only wrote "=SUM(B2:B3)" literally as text (NOT evaluated as a formula!) and 42.5 as a number
+    let d1 = vp.cells.iter().find(|c| c.a1 == "D1").expect("D1");
+    assert!(d1.formula.is_none());
+    assert_eq!(d1.display_value, "=SUM(B2:B3)");
+    let d2 = vp.cells.iter().find(|c| c.a1 == "D2").expect("D2");
+    assert_eq!(d2.value_kind, vibex_core::OfficeCellValueKind::Number);
+    // Remove Duplicates collapsed the duplicate "Alpha/10" row (row 4 became the 3-line row, row 5 cleared!)
+    assert_eq!(
+        vp.cells
+            .iter()
+            .find(|c| c.a1 == "A4")
+            .map(|c| c.display_value.as_str()),
+        Some("Line 1\nLine 2\nLine 3")
+    );
+    assert!(vp.cells.iter().find(|c| c.a1 == "A5").is_none());
+
+    // Clear formatting on B1 and remove hyperlink on C1 + save & reopen round-trip
+    let step2 = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: step1.doc_version,
+            operations: vec![
+                OfficeEditOperation::XlsxPatchRangeStyle {
+                    sheet_index: 0,
+                    range_a1: "B1".to_owned(),
+                    bold: None,
+                    italic: None,
+                    underline: None,
+                    strikethrough: None,
+                    font_size_pt: None,
+                    text_color: None,
+                    fill_color: None,
+                    border_preset: None,
+                    horizontal_align: None,
+                    vertical_align: None,
+                    wrap_text: None,
+                    clear_formatting: true,
+                },
+                OfficeEditOperation::XlsxSetHyperlink {
+                    sheet_index: 0,
+                    cell_a1: "C1".to_owned(),
+                    url: None,
+                    display_text: None,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(step2.applied, "xlsx clear refusal: {:?}", step2.refusal);
+    let (saved_xlsx, verify_xlsx) = wb.save_in_place_bytes().unwrap();
+    assert!(verify_xlsx.passed);
+    let reopened_wb = OfficeDocumentSession::open_bytes(
+        None,
+        Some("batch1.xlsx".to_owned()),
+        None,
+        saved_xlsx,
+        false,
+        None,
+    )
+    .unwrap();
+    let rvp = reopened_wb.read_xlsx_viewport(0, 0, 0, 8, 5, None).unwrap();
+    assert!(!rvp.cells.iter().find(|c| c.a1 == "B1").unwrap().bold);
+    assert!(
+        rvp.cells
+            .iter()
+            .find(|c| c.a1 == "C1")
+            .unwrap()
+            .hyperlink
+            .is_none()
+    );
+
+    // 2. DOCX: Text color, highlight, font size, line spacing, indent step, and Clear Formatting round-trip
+    let mut doc =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Docx, None, None).unwrap();
+    let dv0 = doc.snapshot().unwrap().doc_version;
+    let d1 = doc
+        .apply_edits(&OfficeEditRequest {
+            expect_version: dv0,
+            operations: vec![
+                OfficeEditOperation::DocxReplaceParagraphText {
+                    paragraph_index: 0,
+                    text: "Styled Executive Summary".to_owned(),
+                },
+                OfficeEditOperation::DocxFormatParagraph {
+                    anchor: "p0".to_owned(),
+                    bold: Some(true),
+                    italic: None,
+                    underline: None,
+                    strike: None,
+                    alignment: Some("left".to_owned()),
+                    text_color: Some("#DC2626".to_owned()),
+                    highlight_color: Some("yellow".to_owned()),
+                    font_size_pt: Some(18),
+                    line_spacing_pct: Some(150),
+                    indent_delta: Some(2),
+                    clear_formatting: false,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(d1.applied, "docx refusal: {:?}", d1.refusal);
+    let outline_d1 = doc.read_outline(0, 20).unwrap();
+    match &outline_d1.docx_blocks[0] {
+        vibex_core::OfficeDocxFlowBlock::Paragraph {
+            text_color,
+            highlight_color,
+            font_size_pt,
+            line_spacing_pct,
+            indent_level,
+            ..
+        } => {
+            assert_eq!(text_color.as_deref(), Some("#DC2626"));
+            assert_eq!(highlight_color.as_deref(), Some("yellow"));
+            assert_eq!(*font_size_pt, Some(18));
+            assert_eq!(*line_spacing_pct, Some(150));
+            assert_eq!(*indent_level, 2);
+        }
+        other => panic!("expected paragraph block, got {other:?}"),
+    }
+    let d2 = doc
+        .apply_edits(&OfficeEditRequest {
+            expect_version: d1.doc_version,
+            operations: vec![OfficeEditOperation::DocxFormatParagraph {
+                anchor: "p0".to_owned(),
+                bold: None,
+                italic: None,
+                underline: None,
+                strike: None,
+                alignment: None,
+                text_color: None,
+                highlight_color: None,
+                font_size_pt: None,
+                line_spacing_pct: None,
+                indent_delta: None,
+                clear_formatting: true,
+            }],
+        })
+        .unwrap();
+    assert!(d2.applied);
+    let outline_d2 = doc.read_outline(0, 20).unwrap();
+    match &outline_d2.docx_blocks[0] {
+        vibex_core::OfficeDocxFlowBlock::Paragraph {
+            bold,
+            text_color,
+            highlight_color,
+            indent_level,
+            ..
+        } => {
+            assert!(!*bold);
+            assert!(text_color.is_none());
+            assert!(highlight_color.is_none());
+            assert_eq!(*indent_level, 0);
+        }
+        other => panic!("expected paragraph block, got {other:?}"),
+    }
+
+    // 3. PPTX: Slide background color, shape stroke, shape rotation, and step-by-step Z-order round-trip
+    let mut deck =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Pptx, None, None).unwrap();
+    let pv0 = deck.snapshot().unwrap().doc_version;
+    let p1 = deck
+        .apply_edits(&OfficeEditRequest {
+            expect_version: pv0,
+            operations: vec![
+                OfficeEditOperation::PptxSetSlideBackground {
+                    slide_index: 0,
+                    fill_color: Some("#0F172A".to_owned()),
+                },
+                OfficeEditOperation::PptxAddPresetShape {
+                    slide_index: 0,
+                    geometry: "roundRect".to_owned(),
+                    text: Some("Hero Card".to_owned()),
+                    fill_color: Some("#EEF2FF".to_owned()),
+                },
+            ],
+        })
+        .unwrap();
+    assert!(p1.applied, "pptx p1 refusal: {:?}", p1.refusal);
+    let rendered = deck
+        .render_target(&OfficeRenderTarget::PptxSlide { slide_index: 0 }, 1.0)
+        .unwrap();
+    let shape_id = rendered
+        .interactive_boxes
+        .last()
+        .unwrap()
+        .anchor
+        .rsplit_once("/shape-")
+        .map(|(_, id)| id.to_owned())
+        .unwrap();
+    let p2 = deck
+        .apply_edits(&OfficeEditRequest {
+            expect_version: p1.doc_version,
+            operations: vec![
+                OfficeEditOperation::PptxPatchShapeStyle {
+                    slide_index: 0,
+                    shape_id: shape_id.clone(),
+                    font_size_pt: None,
+                    bold: None,
+                    italic: None,
+                    underline: None,
+                    text_color: None,
+                    fill_color: None,
+                    alignment: None,
+                    stroke_color: Some("#2563EB".to_owned()),
+                    stroke_width_pt: Some(2),
+                    rotation_deg: Some(90),
+                },
+                OfficeEditOperation::PptxReorderShape {
+                    slide_index: 0,
+                    shape_id,
+                    to_front: false,
+                    step_only: true,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(p2.applied, "pptx p2 refusal: {:?}", p2.refusal);
+    let (saved_pptx, verify_pptx) = deck.save_in_place_bytes().unwrap();
+    assert!(verify_pptx.passed);
+    let mut reopened_deck = OfficeDocumentSession::open_bytes(
+        None,
+        Some("batch1.pptx".to_owned()),
+        None,
+        saved_pptx,
+        false,
+        None,
+    )
+    .unwrap();
+    let re_rendered = reopened_deck
+        .render_target(&OfficeRenderTarget::PptxSlide { slide_index: 0 }, 1.0)
+        .unwrap();
+    assert!(
+        re_rendered
+            .interactive_boxes
+            .iter()
+            .any(|b| b.rotation_deg == Some(90))
     );
 }

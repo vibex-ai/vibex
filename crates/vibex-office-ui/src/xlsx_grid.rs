@@ -68,6 +68,9 @@ struct CellBadgeStyle {
     is_numeric: bool,
     bold: bool,
     italic: bool,
+    underline: bool,
+    strikethrough: bool,
+    has_hyperlink: bool,
     fill_color: Option<Hsla>,
     text_color: Option<Hsla>,
     has_pending: bool,
@@ -445,6 +448,9 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
             || note_num.is_some()
             || cell.bold
             || cell.italic
+            || cell.underline
+            || cell.strikethrough
+            || cell.hyperlink.is_some()
             || fill_hsla.is_some()
             || fg_hsla.is_some()
             || cell.value_kind == OfficeCellValueKind::Number
@@ -457,6 +463,9 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
                         is_numeric: cell.value_kind == OfficeCellValueKind::Number,
                         bold: cell.bold,
                         italic: cell.italic,
+                        underline: cell.underline,
+                        strikethrough: cell.strikethrough,
+                        has_hyperlink: cell.hyperlink.is_some(),
                         fill_color: fill_hsla,
                         text_color: fg_hsla,
                         has_pending,
@@ -474,6 +483,12 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         if cell.italic {
             cls_parts.push("italic".to_owned());
         }
+        if cell.underline || cell.hyperlink.is_some() {
+            cls_parts.push("underline".to_owned());
+        }
+        if cell.strikethrough {
+            cls_parts.push("line-through".to_owned());
+        }
         if cell.value_kind == OfficeCellValueKind::Number && !is_numeric_cols[lc as usize] {
             cls_parts.push("tabular-nums".to_owned());
             cls_parts.push("text-right".to_owned());
@@ -489,6 +504,12 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
             .text_color
             .as_deref()
             .and_then(|hex| format_tailwind_hex_class(hex, base.dark, false))
+            .or_else(|| {
+                cell.hyperlink
+                    .is_some()
+                    .then(|| format_tailwind_hex_class("#2563EB", base.dark, false))
+                    .flatten()
+            })
         {
             cls_parts.push(fg_cls);
         }
@@ -524,6 +545,9 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
                 .and_then(|hex| parse_hex_color(hex, base.dark, false));
             if cell.bold
                 || cell.italic
+                || cell.underline
+                || cell.strikethrough
+                || cell.hyperlink.is_some()
                 || cell.value_kind == OfficeCellValueKind::Number
                 || fill_hsla.is_some()
                 || fg_hsla.is_some()
@@ -534,6 +558,9 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
                         is_numeric: cell.value_kind == OfficeCellValueKind::Number,
                         bold: cell.bold,
                         italic: cell.italic,
+                        underline: cell.underline,
+                        strikethrough: cell.strikethrough,
+                        has_hyperlink: cell.hyperlink.is_some(),
                         fill_color: fill_hsla,
                         text_color: fg_hsla,
                         has_pending: false,
@@ -926,6 +953,23 @@ pub fn parse_clipboard_tabular_matrix(raw: &str) -> Option<Vec<Vec<String>>> {
         row.resize(max_cols, String::new());
     }
     Some(rows)
+}
+
+/// Transposes a rectangular `rows x cols` tabular matrix into `cols x rows` for
+/// Excel-style Transpose Paste (`转置粘贴`).
+pub fn transpose_tabular_matrix(matrix: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let row_count = matrix.len();
+    let col_count = matrix.iter().map(Vec::len).max().unwrap_or(0);
+    if row_count == 0 || col_count == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![vec![String::new(); row_count]; col_count];
+    for (r, row) in matrix.into_iter().enumerate() {
+        for (c, cell) in row.into_iter().enumerate() {
+            out[c][r] = cell;
+        }
+    }
+    out
 }
 
 /// Destination A1 range, expanded/tiled 2D cell-input matrix, and zero-based
@@ -1741,6 +1785,7 @@ pub fn render_persistent_xlsx_stage(
     formula_editing: Signal<bool>,
     formula_draft: Signal<String>,
     pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
+    format_painter_source: Signal<Option<(usize, String)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -1793,6 +1838,7 @@ pub fn render_persistent_xlsx_stage(
                 formula_draft,
                 active_cell_edit,
                 pending_xlsx_cut,
+                format_painter_source,
                 edit_serial_counter,
                 ai_popover_open,
                 note_popover_open,
@@ -1822,6 +1868,7 @@ pub fn render_persistent_xlsx_stage(
                                 formula_draft,
                                 active_cell_edit,
                                 pending_xlsx_cut,
+                                format_painter_source,
                                 edit_serial_counter,
                                 Arc::clone(&b_table),
                             )
@@ -1856,6 +1903,7 @@ fn render_formula_subheader(
     formula_draft: Signal<String>,
     active_cell_edit: Signal<Option<ActiveCellEdit>>,
     pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
+    format_painter_source: Signal<Option<(usize, String)>>,
     edit_serial_counter: Signal<u64>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
@@ -2146,6 +2194,21 @@ fn render_formula_subheader(
         .items_center()
         .gap(px(4.0))
         .flex_shrink_0();
+    if let Some((_fp_sheet, fp_src)) = format_painter_source.get() {
+        let pill_label = locale.tr_fmt(
+            "Painter {range} · Click target · Esc",
+            "格式刷 {range} · 点击目标 · Esc",
+            "格式刷 {range} · 點擊目標 · Esc",
+            &[("range", fp_src)],
+        );
+        trailing_quick = trailing_quick.child(mini_bar_btn(
+            &pill_label,
+            Some(icons::x_mark()),
+            true,
+            theme,
+            move || format_painter_source.set(None),
+        ));
+    }
     if let Some(cut) = pending_xlsx_cut.get() {
         let cut_target = if cut.sheet_index == snap.active_sheet_index {
             cut.range_a1
@@ -2547,6 +2610,7 @@ fn mount_persistent_data_table(
     formula_draft: Signal<String>,
     active_cell_edit: Signal<Option<ActiveCellEdit>>,
     pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
+    format_painter_source: Signal<Option<(usize, String)>>,
     edit_serial_counter: Signal<u64>,
     bridge: Arc<OfficeBridge>,
 ) -> impl IntoElement {
@@ -2722,13 +2786,17 @@ fn mount_persistent_data_table(
             box_el = box_el.bg(bg);
         }
 
+        let resolved_fg = vis
+            .and_then(|v| v.text_color)
+            .or_else(|| vis.is_some_and(|v| v.has_hyperlink).then_some(base.primary))
+            .unwrap_or(base.fg);
         let mut txt = text(cell.text.clone())
             .flex_1()
             .min_w(px(0.0))
             .number_of_lines(1)
             .line_height(nsh_core::LineHeight::from(px(row_h)))
             .text_size(px(font_pt))
-            .text_color(vis.and_then(|v| v.text_color).unwrap_or(base.fg))
+            .text_color(resolved_fg)
             .truncate();
         if let Some(v) = vis {
             if v.bold {
@@ -2736,6 +2804,12 @@ fn mount_persistent_data_table(
             }
             if v.italic {
                 txt = txt.italic();
+            }
+            if v.underline || v.has_hyperlink {
+                txt = txt.underline();
+            }
+            if v.strikethrough {
+                txt = txt.line_through();
             }
             if v.is_numeric {
                 txt = txt.tabular_nums().text_right();
@@ -2948,6 +3022,7 @@ fn mount_persistent_data_table(
             });
             active_cell_edit.set(None);
             formula_editing.set(false);
+            let mut selected_target_a1: Option<String> = None;
             if let Some(range) = sel.range {
                 let vr1 = range.start.row.min(range.end.row);
                 let vr2 = range.start.row.max(range.end.row);
@@ -2963,6 +3038,7 @@ fn mount_persistent_data_table(
                 } else {
                     format!("{a1_start}:{a1_end}")
                 };
+                selected_target_a1 = Some(range_str.clone());
                 let anchor = format!("{sheet_name}!{range_str}");
                 let formula_or_raw = cell_meta.get(&(r1, c1)).and_then(|(_, raw)| raw.clone());
                 b_sel.send(OfficeUiCommand::SelectAnchor {
@@ -2976,6 +3052,7 @@ fn mount_persistent_data_table(
                 let abs_col = col_start + c;
                 optimistic_primary_cell.set(Some((sheet_index, r, abs_col)));
                 let a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
+                selected_target_a1 = Some(a1.clone());
                 let anchor = format!("{sheet_name}!{a1}");
                 let (disp, formula_or_raw) = cell_meta
                     .get(&(r, abs_col))
@@ -3000,6 +3077,7 @@ fn mount_persistent_data_table(
                         .map_or(25, |p| p.col_start + p.col_count.saturating_sub(1))
                 });
                 let range_str = format!("A{}:{}{}", r + 1, col_index_to_letters(last_col), r + 1);
+                selected_target_a1 = Some(range_str.clone());
                 let anchor = format!("{sheet_name}!{range_str}");
                 b_sel.send(OfficeUiCommand::SelectAnchor {
                     anchor,
@@ -3013,6 +3091,7 @@ fn mount_persistent_data_table(
                 let col_ltr = col_index_to_letters(abs_col);
                 let last_row = row_mapping.window_excel_rows.last().copied().unwrap_or(59);
                 let range_str = format!("{col_ltr}1:{col_ltr}{}", last_row + 1);
+                selected_target_a1 = Some(range_str.clone());
                 let anchor = format!("{sheet_name}!{range_str}");
                 b_sel.send(OfficeUiCommand::SelectAnchor {
                     anchor,
@@ -3020,6 +3099,24 @@ fn mount_persistent_data_table(
                     formula_or_raw: None,
                     editable: editable_doc,
                 });
+            }
+            if let Some((fp_sheet, fp_source)) = format_painter_source.get_untracked() {
+                if fp_sheet == sheet_index {
+                    if let Some(dst_a1) = selected_target_a1
+                        && dst_a1 != fp_source
+                    {
+                        format_painter_source.set(None);
+                        b_sel.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxApplyFormat {
+                                sheet_index,
+                                source_range_a1: fp_source,
+                                target_range_a1: dst_a1,
+                            },
+                        ]));
+                    }
+                } else {
+                    format_painter_source.set(None);
+                }
             }
             if let Some((commit_sheet, commit_a1, commit_val)) = pending_commit {
                 pending_xlsx_cut.set(None);
@@ -4969,6 +5066,11 @@ mod tests {
             merge_span: None,
             wrap_text: false,
             has_border: false,
+            underline: false,
+            strikethrough: false,
+            font_size_pt: None,
+            vertical_align: None,
+            hyperlink: None,
         }
     }
 
@@ -5685,5 +5787,63 @@ mod tests {
         assert_eq!(grid.cell_classes.len(), 1);
         assert_eq!(grid.cell_classes[0].row, 2);
         assert_eq!(grid.cell_classes[0].column, 2);
+    }
+
+    #[test]
+    fn transpose_matrix_and_rich_cell_style_classes_cover_underline_strike_and_hyperlinks() {
+        let matrix = vec![
+            vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
+            vec!["1".to_owned(), "2".to_owned(), "3".to_owned()],
+        ];
+        assert_eq!(
+            transpose_tabular_matrix(matrix),
+            vec![
+                vec!["A".to_owned(), "1".to_owned()],
+                vec!["B".to_owned(), "2".to_owned()],
+                vec!["C".to_owned(), "3".to_owned()],
+            ]
+        );
+        assert!(transpose_tabular_matrix(Vec::new()).is_empty());
+
+        let mut styled = sample_cell(0, 0, OfficeCellValueKind::Text, "Deprecated");
+        styled.underline = true;
+        styled.strikethrough = true;
+
+        let mut linked = sample_cell(0, 1, OfficeCellValueKind::Text, "Docs");
+        linked.hyperlink = Some("https://vibex.dev".to_owned());
+
+        let vp = OfficeSheetViewport {
+            doc_version: "v3".to_owned(),
+            sheet_index: 0,
+            sheet_name: "Links".to_owned(),
+            row_start: 0,
+            col_start: 0,
+            row_count: 5,
+            col_count: 2,
+            total_rows: 5,
+            total_cols: 2,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            column_widths_pt: vec![100.0, 100.0],
+            row_heights_pt: vec![24.0; 5],
+            charts: Vec::new(),
+            selection_stats: None,
+            hidden_rows: Vec::new(),
+            hidden_cols: Vec::new(),
+            auto_filter_range: None,
+            active_column_filter: None,
+            cells: vec![styled, linked],
+        };
+        let snap = OfficeUiSnapshot {
+            document: Some(PtrEqArc::new(sample_doc(Vec::new()))),
+            xlsx_viewport: Some(PtrEqArc::new(vp)),
+            ..OfficeUiSnapshot::default()
+        };
+        let grid = prepare_grid_from_snapshot(&snap).expect("prepared rich grid");
+        assert_eq!(grid.cell_classes.len(), 2);
+        assert!(grid.cell_classes[0].class.contains("underline"));
+        assert!(grid.cell_classes[0].class.contains("line-through"));
+        assert!(grid.cell_classes[1].class.contains("underline"));
+        assert!(grid.cell_classes[1].class.contains("text-[#"));
     }
 }

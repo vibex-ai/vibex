@@ -30,14 +30,24 @@ pub enum OfficeDockPopover {
     #[default]
     None,
     DocxParagraphStyle,
+    DocxTextFormat,
     XlsxFillColor,
     XlsxNumberFormat,
     XlsxColumnFilter,
     XlsxDataOps,
+    XlsxHyperlink,
     XlsxFreezePanes,
     XlsxConditionalFormatting,
     XlsxSheetOps,
     PptxInsertShape,
+    PptxSlideBackground,
+}
+
+/// Ephemeral drafts for the XLSX cell hyperlink editor popover.
+#[derive(Clone, Copy)]
+pub struct XlsxHyperlinkPopoverState {
+    pub url_draft: Signal<String>,
+    pub label_draft: Signal<String>,
 }
 
 /// Cached checked-values draft keyed by `(sheet_index, col, doc_version)` for the
@@ -66,6 +76,7 @@ pub fn render_bottom_floating_dock(
     theme: OfficeTheme,
     dock_popover: Signal<OfficeDockPopover>,
     filter_state: XlsxFilterPopoverState,
+    format_painter_source: Signal<Option<(usize, String)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     sheet_renaming: Signal<Option<usize>>,
@@ -98,6 +109,7 @@ pub fn render_bottom_floating_dock(
         theme,
         dock_popover,
         filter_state,
+        format_painter_source,
         ai_popover_open,
         note_popover_open,
         Arc::clone(&bridge),
@@ -403,6 +415,7 @@ fn render_center_tool_pod(
     theme: OfficeTheme,
     dock_popover: Signal<OfficeDockPopover>,
     filter_state: XlsxFilterPopoverState,
+    format_painter_source: Signal<Option<(usize, String)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -463,6 +476,7 @@ fn render_center_tool_pod(
             theme,
             dock_popover,
             filter_state,
+            format_painter_source,
             ai_popover_open,
             note_popover_open,
             bridge,
@@ -778,6 +792,7 @@ fn render_edit_mode_pod(
     theme: OfficeTheme,
     dock_popover: Signal<OfficeDockPopover>,
     filter_state: XlsxFilterPopoverState,
+    format_painter_source: Signal<Option<(usize, String)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -865,6 +880,21 @@ fn render_edit_mode_pod(
                         toggle_dock_popover(
                             dock_popover,
                             OfficeDockPopover::PptxInsertShape,
+                            ai_popover_open,
+                            note_popover_open,
+                        )
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Backdrop ▾", "背景 ▾", "背景 ▾"),
+                    Some(icons::palette()),
+                    dock_popover.get() == OfficeDockPopover::PptxSlideBackground,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::PptxSlideBackground,
                             ai_popover_open,
                             note_popover_open,
                         )
@@ -1032,6 +1062,12 @@ fn render_edit_mode_pod(
                                 underline: None,
                                 strike: None,
                                 alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: None,
+                                line_spacing_pct: None,
+                                indent_delta: None,
+                                clear_formatting: false,
                             },
                         ]));
                     },
@@ -1053,6 +1089,12 @@ fn render_edit_mode_pod(
                                 underline: None,
                                 strike: None,
                                 alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: None,
+                                line_spacing_pct: None,
+                                indent_delta: None,
+                                clear_formatting: false,
                             },
                         ]));
                     },
@@ -1074,6 +1116,12 @@ fn render_edit_mode_pod(
                                 underline: Some(!cur_underline),
                                 strike: None,
                                 alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: None,
+                                line_spacing_pct: None,
+                                indent_delta: None,
+                                clear_formatting: false,
                             },
                         ]));
                     },
@@ -1095,8 +1143,29 @@ fn render_edit_mode_pod(
                                 underline: None,
                                 strike: Some(!cur_strike),
                                 alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: None,
+                                line_spacing_pct: None,
+                                indent_delta: None,
+                                clear_formatting: false,
                             },
                         ]));
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Format ▾", "排版与配色 ▾", "排版與配色 ▾"),
+                    Some(icons::palette()),
+                    dock_popover.get() == OfficeDockPopover::DocxTextFormat,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::DocxTextFormat,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
                     },
                 ));
 
@@ -1206,13 +1275,21 @@ fn render_edit_mode_pod(
             let cell_state = active_xlsx_cell_state(snap);
             let cur_bold = cell_state.map(|c| c.bold).unwrap_or(false);
             let cur_italic = cell_state.map(|c| c.italic).unwrap_or(false);
+            let cur_underline = cell_state.map(|c| c.underline).unwrap_or(false);
+            let cur_strike = cell_state.map(|c| c.strikethrough).unwrap_or(false);
             let cur_wrap = cell_state.map(|c| c.wrap_text).unwrap_or(false);
             let cur_border = cell_state.map(|c| c.has_border).unwrap_or(false);
+            let painter_active = format_painter_source.get().is_some();
 
             let b_bold = Arc::clone(&bridge);
             let r_bold = range_a1.clone();
             let b_italic = Arc::clone(&bridge);
             let r_italic = range_a1.clone();
+            let b_under = Arc::clone(&bridge);
+            let r_under = range_a1.clone();
+            let b_strike = Arc::clone(&bridge);
+            let r_strike = range_a1.clone();
+            let r_painter = range_a1.clone();
             let b_border = Arc::clone(&bridge);
             let r_border = range_a1.clone();
             let b_wrap = Arc::clone(&bridge);
@@ -1234,11 +1311,16 @@ fn render_edit_mode_pod(
                                 range_a1: r_bold.clone(),
                                 bold: Some(!cur_bold),
                                 italic: None,
+                                underline: None,
+                                strikethrough: None,
+                                font_size_pt: None,
                                 text_color: None,
                                 fill_color: None,
                                 border_preset: None,
                                 horizontal_align: None,
+                                vertical_align: None,
                                 wrap_text: None,
+                                clear_formatting: false,
                             },
                         ]));
                     },
@@ -1258,17 +1340,94 @@ fn render_edit_mode_pod(
                                 range_a1: r_italic.clone(),
                                 bold: None,
                                 italic: Some(!cur_italic),
+                                underline: None,
+                                strikethrough: None,
+                                font_size_pt: None,
                                 text_color: None,
                                 fill_color: None,
                                 border_preset: None,
                                 horizontal_align: None,
+                                vertical_align: None,
                                 wrap_text: None,
+                                clear_formatting: false,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_monogram_btn(
+                    "U",
+                    false,
+                    false,
+                    true,
+                    cur_underline,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_under.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r_under.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: Some(!cur_underline),
+                                strikethrough: None,
+                                font_size_pt: None,
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: None,
+                                vertical_align: None,
+                                wrap_text: None,
+                                clear_formatting: false,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_monogram_btn(
+                    "S",
+                    false,
+                    false,
+                    false,
+                    cur_strike,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_strike.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r_strike.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strikethrough: Some(!cur_strike),
+                                font_size_pt: None,
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: None,
+                                vertical_align: None,
+                                wrap_text: None,
+                                clear_formatting: false,
                             },
                         ]));
                     },
                 ))
                 .child(pod_text_btn(
-                    locale.tr("Fill ▾", "底色 ▾", "底色 ▾"),
+                    locale.tr("Painter", "格式刷", "格式刷"),
+                    Some(icons::copy()),
+                    painter_active,
+                    snap.busy,
+                    theme,
+                    move || {
+                        if format_painter_source.get_untracked().is_some() {
+                            format_painter_source.set(None);
+                        } else {
+                            format_painter_source.set(Some((sheet_idx, r_painter.clone())));
+                        }
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Style ▾", "外观 ▾", "外觀 ▾"),
                     Some(icons::palette()),
                     dock_popover.get() == OfficeDockPopover::XlsxFillColor,
                     snap.busy,
@@ -1311,11 +1470,16 @@ fn render_edit_mode_pod(
                                 range_a1: r_border.clone(),
                                 bold: None,
                                 italic: None,
+                                underline: None,
+                                strikethrough: None,
+                                font_size_pt: None,
                                 text_color: None,
                                 fill_color: None,
                                 border_preset: Some(preset.to_owned()),
                                 horizontal_align: None,
+                                vertical_align: None,
                                 wrap_text: None,
+                                clear_formatting: false,
                             },
                         ]));
                     },
@@ -1333,11 +1497,16 @@ fn render_edit_mode_pod(
                                 range_a1: r_wrap.clone(),
                                 bold: None,
                                 italic: None,
+                                underline: None,
+                                strikethrough: None,
+                                font_size_pt: None,
                                 text_color: None,
                                 fill_color: None,
                                 border_preset: None,
                                 horizontal_align: None,
+                                vertical_align: None,
                                 wrap_text: Some(!cur_wrap),
+                                clear_formatting: false,
                             },
                         ]));
                     },
@@ -1366,11 +1535,16 @@ fn render_edit_mode_pod(
                                 range_a1: r_al.clone(),
                                 bold: None,
                                 italic: None,
+                                underline: None,
+                                strikethrough: None,
+                                font_size_pt: None,
                                 text_color: None,
                                 fill_color: None,
                                 border_preset: None,
                                 horizontal_align: Some(ak.clone()),
+                                vertical_align: None,
                                 wrap_text: None,
+                                clear_formatting: false,
                             },
                         ]));
                     },
@@ -1726,6 +1900,7 @@ pub fn render_dock_popover_overlay(
     dock_popover: Signal<OfficeDockPopover>,
     conditional_threshold_draft: Signal<String>,
     filter_state: XlsxFilterPopoverState,
+    hyperlink_state: XlsxHyperlinkPopoverState,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -1794,20 +1969,333 @@ pub fn render_dock_popover_overlay(
             ));
             col.into_element()
         }
-        OfficeDockPopover::XlsxFillColor => {
-            let mut row = view()
-                .p(px(8.0))
-                .rounded(px(12.0))
-                .bg(theme.island_bg)
-                .border_1()
-                .border_color(theme.island_rim)
-                .shadow_lg()
+        OfficeDockPopover::DocxTextFormat => {
+            let anchor = active_docx_paragraph_state(snap)
+                .map(|p| p.anchor)
+                .unwrap_or_else(|| "p0".to_owned());
+            let mut card = popover_card_shell(264.0, theme);
+
+            // 1. Text color swatches
+            let mut fg_row = view().w_full().flex_row().items_center().gap(px(5.0));
+            for (hex_opt, swatch_rgb, label) in [
+                (None, 0x000000u32, locale.tr("Auto", "默认", "預設")),
+                (Some("#1E293B"), 0x1E293B, "Ink"),
+                (Some("#DC2626"), 0xDC2626, "Red"),
+                (Some("#D97706"), 0xD97706, "Amber"),
+                (Some("#15803D"), 0x15803D, "Green"),
+                (Some("#2563EB"), 0x2563EB, "Blue"),
+                (Some("#7C3AED"), 0x7C3AED, "Violet"),
+            ] {
+                let b = Arc::clone(&bridge);
+                let a = anchor.clone();
+                let color_val = Some(hex_opt.unwrap_or("none").to_owned());
+                let is_auto = hex_opt.is_none();
+                let chip: AnyElement = if is_auto {
+                    text(label)
+                        .text_size(px(10.5))
+                        .text_color(base.fg_secondary)
+                        .into_element()
+                } else {
+                    view()
+                        .size(px(16.0))
+                        .rounded(px(4.5))
+                        .bg(rgb(swatch_rgb))
+                        .border_1()
+                        .border_color(theme.paper_border)
+                        .into_element()
+                };
+                fg_row = fg_row.child(
+                    button()
+                        .on_press(move || {
+                            dock_popover.set(OfficeDockPopover::None);
+                            b.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::DocxFormatParagraph {
+                                    anchor: a.clone(),
+                                    bold: None,
+                                    italic: None,
+                                    underline: None,
+                                    strike: None,
+                                    alignment: None,
+                                    text_color: color_val.clone(),
+                                    highlight_color: None,
+                                    font_size_pt: None,
+                                    line_spacing_pct: None,
+                                    indent_delta: None,
+                                    clear_formatting: false,
+                                },
+                            ]));
+                        })
+                        .h(px(24.0))
+                        .px(px(if is_auto { 6.0 } else { 3.5 }))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(base.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(chip),
+                );
+            }
+
+            // 2. Highlight swatches
+            let mut hl_row = view().w_full().flex_row().items_center().gap(px(5.0));
+            for (hl_opt, swatch_rgb, label) in [
+                (None, 0x000000u32, locale.tr("None", "无高亮", "無醒目")),
+                (Some("yellow"), 0xFEF08A, "Yellow"),
+                (Some("green"), 0xBBF7D0, "Green"),
+                (Some("cyan"), 0xA5F3FC, "Cyan"),
+                (Some("pink"), 0xFBCFE8, "Pink"),
+                (Some("lightGray"), 0xE2E8F0, "Gray"),
+            ] {
+                let b = Arc::clone(&bridge);
+                let a = anchor.clone();
+                let hl_val = Some(hl_opt.unwrap_or("none").to_owned());
+                let is_none = hl_opt.is_none();
+                let chip: AnyElement = if is_none {
+                    text(label)
+                        .text_size(px(10.5))
+                        .text_color(base.fg_secondary)
+                        .into_element()
+                } else {
+                    view()
+                        .size(px(16.0))
+                        .rounded(px(4.5))
+                        .bg(rgb(swatch_rgb))
+                        .border_1()
+                        .border_color(theme.paper_border)
+                        .into_element()
+                };
+                hl_row = hl_row.child(
+                    button()
+                        .on_press(move || {
+                            dock_popover.set(OfficeDockPopover::None);
+                            b.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::DocxFormatParagraph {
+                                    anchor: a.clone(),
+                                    bold: None,
+                                    italic: None,
+                                    underline: None,
+                                    strike: None,
+                                    alignment: None,
+                                    text_color: None,
+                                    highlight_color: hl_val.clone(),
+                                    font_size_pt: None,
+                                    line_spacing_pct: None,
+                                    indent_delta: None,
+                                    clear_formatting: false,
+                                },
+                            ]));
+                        })
+                        .h(px(24.0))
+                        .px(px(if is_none { 6.0 } else { 3.5 }))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(base.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(chip),
+                );
+            }
+
+            // 3. Font sizes
+            let mut size_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for sz in [10u16, 12, 14, 16, 18, 22] {
+                let b = Arc::clone(&bridge);
+                let a = anchor.clone();
+                size_row = size_row.child(pod_text_btn(
+                    format!("{sz}"),
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxFormatParagraph {
+                                anchor: a.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strike: None,
+                                alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: Some(sz),
+                                line_spacing_pct: None,
+                                indent_delta: None,
+                                clear_formatting: false,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            // 4. Line spacing
+            let mut ls_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for (pct, lbl) in [
+                (100u16, "1.0×"),
+                (115, "1.15×"),
+                (150, "1.5×"),
+                (200, "2.0×"),
+            ] {
+                let b = Arc::clone(&bridge);
+                let a = anchor.clone();
+                ls_row = ls_row.child(pod_text_btn(
+                    lbl,
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxFormatParagraph {
+                                anchor: a.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strike: None,
+                                alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: None,
+                                line_spacing_pct: Some(pct),
+                                indent_delta: None,
+                                clear_formatting: false,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            // 5. Indent + Clear formatting
+            let b_outdent = Arc::clone(&bridge);
+            let a_outdent = anchor.clone();
+            let b_indent = Arc::clone(&bridge);
+            let a_indent = anchor.clone();
+            let b_clear = bridge;
+            let a_clear = anchor;
+
+            let indent_row = view()
+                .w_full()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0));
+                .gap(px(4.0))
+                .child(pod_text_btn(
+                    locale.tr("Outdent", "减少缩进", "減少縮排"),
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_outdent.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxFormatParagraph {
+                                anchor: a_outdent.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strike: None,
+                                alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: None,
+                                line_spacing_pct: None,
+                                indent_delta: Some(-1),
+                                clear_formatting: false,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Indent", "增加缩进", "增加縮排"),
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_indent.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxFormatParagraph {
+                                anchor: a_indent.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strike: None,
+                                alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: None,
+                                line_spacing_pct: None,
+                                indent_delta: Some(1),
+                                clear_formatting: false,
+                            },
+                        ]));
+                    },
+                ));
 
+            card = card
+                .child(
+                    text(locale.tr("Text color", "文字颜色", "文字色彩"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(fg_row)
+                .child(
+                    text(locale.tr("Highlight", "荧光高亮", "螢光醒目"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(hl_row)
+                .child(
+                    text(locale.tr("Font size (pt)", "字号 (pt)", "字級 (pt)"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(size_row)
+                .child(
+                    text(locale.tr("Line spacing", "段落行距", "段落行距"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(ls_row)
+                .child(indent_row)
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(base.divider_border),
+                )
+                .child(popover_item_btn(
+                    locale.tr("Clear paragraph formatting", "清除段落格式", "清除段落格式"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_clear.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxFormatParagraph {
+                                anchor: a_clear.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strike: None,
+                                alignment: None,
+                                text_color: None,
+                                highlight_color: None,
+                                font_size_pt: None,
+                                line_spacing_pct: None,
+                                indent_delta: None,
+                                clear_formatting: true,
+                            },
+                        ]));
+                    },
+                ));
+            card.into_element()
+        }
+        OfficeDockPopover::XlsxFillColor => {
+            let mut card = popover_card_shell(272.0, theme);
+
+            // 1. Fill swatches
+            let mut fill_row = view().w_full().flex_row().items_center().gap(px(5.0));
             for (hex_opt, swatch_rgb, label) in [
-                (None, 0x000000u32, locale.tr("Clear", "无底色", "無底色")),
+                (None, 0x000000u32, locale.tr("None", "无底色", "無底色")),
                 (Some("#FEF3C7"), 0xFEF3C7, "Amber"),
                 (Some("#DBEAFE"), 0xDBEAFE, "Blue"),
                 (Some("#DCFCE7"), 0xDCFCE7, "Green"),
@@ -1821,19 +2309,19 @@ pub fn render_dock_popover_overlay(
                 let fill = Some(hex_opt.unwrap_or("none").to_owned());
                 let swatch: AnyElement = if clear {
                     text(label)
-                        .text_size(px(11.0))
+                        .text_size(px(10.5))
                         .text_color(base.fg_secondary)
                         .into_element()
                 } else {
                     view()
-                        .size(px(18.0))
-                        .rounded(px(5.0))
+                        .size(px(16.0))
+                        .rounded(px(4.5))
                         .bg(rgb(swatch_rgb))
                         .border_1()
                         .border_color(theme.paper_border)
                         .into_element()
                 };
-                row = row.child(
+                fill_row = fill_row.child(
                     button()
                         .on_press(move || {
                             dock_popover.set(OfficeDockPopover::None);
@@ -1843,17 +2331,22 @@ pub fn render_dock_popover_overlay(
                                     range_a1: r.clone(),
                                     bold: None,
                                     italic: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                    font_size_pt: None,
                                     text_color: None,
                                     fill_color: fill.clone(),
                                     border_preset: None,
                                     horizontal_align: None,
+                                    vertical_align: None,
                                     wrap_text: None,
+                                    clear_formatting: false,
                                 },
                             ]));
                         })
-                        .h(px(26.0))
-                        .px(px(if clear { 8.0 } else { 4.0 }))
-                        .rounded(px(7.0))
+                        .h(px(24.0))
+                        .px(px(if clear { 6.0 } else { 3.5 }))
+                        .rounded(px(6.0))
                         .hover(move |s| s.bg(base.surface_hover))
                         .flex_row()
                         .items_center()
@@ -1861,7 +2354,255 @@ pub fn render_dock_popover_overlay(
                         .child(swatch),
                 );
             }
-            row.into_element()
+
+            // 2. Text color swatches
+            let mut fg_row = view().w_full().flex_row().items_center().gap(px(5.0));
+            for (hex_opt, swatch_rgb, label) in [
+                (None, 0x000000u32, locale.tr("Auto", "默认", "預設")),
+                (Some("#0F172A"), 0x0F172A, "Ink"),
+                (Some("#DC2626"), 0xDC2626, "Red"),
+                (Some("#D97706"), 0xD97706, "Amber"),
+                (Some("#15803D"), 0x15803D, "Green"),
+                (Some("#2563EB"), 0x2563EB, "Blue"),
+                (Some("#7C3AED"), 0x7C3AED, "Violet"),
+            ] {
+                let b = Arc::clone(&bridge);
+                let r = range_a1.clone();
+                let is_auto = hex_opt.is_none();
+                let color_val = Some(hex_opt.unwrap_or("none").to_owned());
+                let swatch: AnyElement = if is_auto {
+                    text(label)
+                        .text_size(px(10.5))
+                        .text_color(base.fg_secondary)
+                        .into_element()
+                } else {
+                    view()
+                        .size(px(16.0))
+                        .rounded(px(4.5))
+                        .bg(rgb(swatch_rgb))
+                        .border_1()
+                        .border_color(theme.paper_border)
+                        .into_element()
+                };
+                fg_row = fg_row.child(
+                    button()
+                        .on_press(move || {
+                            dock_popover.set(OfficeDockPopover::None);
+                            b.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::XlsxPatchRangeStyle {
+                                    sheet_index: sheet_idx,
+                                    range_a1: r.clone(),
+                                    bold: None,
+                                    italic: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                    font_size_pt: None,
+                                    text_color: color_val.clone(),
+                                    fill_color: None,
+                                    border_preset: None,
+                                    horizontal_align: None,
+                                    vertical_align: None,
+                                    wrap_text: None,
+                                    clear_formatting: false,
+                                },
+                            ]));
+                        })
+                        .h(px(24.0))
+                        .px(px(if is_auto { 6.0 } else { 3.5 }))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(base.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(swatch),
+                );
+            }
+
+            // 3. Font sizes
+            let mut size_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for sz in [10u16, 11, 12, 14, 16, 20] {
+                let b = Arc::clone(&bridge);
+                let r = range_a1.clone();
+                size_row = size_row.child(pod_text_btn(
+                    format!("{sz}"),
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strikethrough: None,
+                                font_size_pt: Some(sz),
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: None,
+                                vertical_align: None,
+                                wrap_text: None,
+                                clear_formatting: false,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            // 4. Vertical alignment
+            let mut valign_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for (v_key, v_lbl) in [
+                ("top", locale.tr("Top", "顶部对齐", "頂部對齊")),
+                ("center", locale.tr("Middle", "垂直居中", "垂直置中")),
+                ("bottom", locale.tr("Bottom", "底部对齐", "底部對齊")),
+            ] {
+                let b = Arc::clone(&bridge);
+                let r = range_a1.clone();
+                let vk = v_key.to_owned();
+                valign_row = valign_row.child(pod_text_btn(
+                    v_lbl,
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strikethrough: None,
+                                font_size_pt: None,
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: None,
+                                vertical_align: Some(vk.clone()),
+                                wrap_text: None,
+                                clear_formatting: false,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            // 5. Fine-grained border presets
+            let mut border_row = view().w_full().flex_row().flex_wrap().gap(px(4.0));
+            for (preset, lbl) in [
+                ("all", locale.tr("All", "全部", "全部")),
+                ("outer", locale.tr("Outer", "外框", "外框")),
+                ("bottom", locale.tr("Bottom", "底边", "底邊")),
+                ("double_bottom", locale.tr("Double", "双底线", "雙底線")),
+                ("dashed_all", locale.tr("Dashed", "虚线", "虛線")),
+                ("none", locale.tr("None", "无框线", "無框線")),
+            ] {
+                let b = Arc::clone(&bridge);
+                let r = range_a1.clone();
+                let p = preset.to_owned();
+                border_row = border_row.child(pod_text_btn(
+                    lbl,
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strikethrough: None,
+                                font_size_pt: None,
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: Some(p.clone()),
+                                horizontal_align: None,
+                                vertical_align: None,
+                                wrap_text: None,
+                                clear_formatting: false,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            let b_clear = bridge;
+            let r_clear = range_a1;
+
+            card = card
+                .child(
+                    text(locale.tr("Cell fill", "填充底色", "填滿底色"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(fill_row)
+                .child(
+                    text(locale.tr("Text color", "文字颜色", "文字色彩"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(fg_row)
+                .child(
+                    text(locale.tr("Font size (pt)", "字号 (pt)", "字級 (pt)"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(size_row)
+                .child(
+                    text(locale.tr("Vertical align", "垂直对齐", "垂直對齊"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(valign_row)
+                .child(
+                    text(locale.tr("Borders", "边框预设", "框線預設"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(border_row)
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(base.divider_border),
+                )
+                .child(popover_item_btn(
+                    locale.tr("Clear range formatting", "清除选区格式", "清除選區格式"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_clear.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxPatchRangeStyle {
+                                sheet_index: sheet_idx,
+                                range_a1: r_clear.clone(),
+                                bold: None,
+                                italic: None,
+                                underline: None,
+                                strikethrough: None,
+                                font_size_pt: None,
+                                text_color: None,
+                                fill_color: None,
+                                border_preset: None,
+                                horizontal_align: None,
+                                vertical_align: None,
+                                wrap_text: None,
+                                clear_formatting: true,
+                            },
+                        ]));
+                    },
+                ));
+            card.into_element()
         }
         OfficeDockPopover::XlsxNumberFormat => {
             let mut col = popover_card_shell(210.0, theme);
@@ -1963,6 +2704,33 @@ pub fn render_dock_popover_overlay(
             let r_unhide_col = range_a1.clone();
             let b_autofit = Arc::clone(&bridge);
             let r_autofit = range_a1.clone();
+            let b_autofit_rows = Arc::clone(&bridge);
+            let r_autofit_rows = range_a1.clone();
+            let b_row_h_28 = Arc::clone(&bridge);
+            let r_row_h_28 = range_a1.clone();
+            let b_row_h_40 = Arc::clone(&bridge);
+            let r_row_h_40 = range_a1.clone();
+            let b_row_h_reset = Arc::clone(&bridge);
+            let r_row_h_reset = range_a1.clone();
+            let b_dedup = Arc::clone(&bridge);
+            let r_dedup = if range_a1.contains(':') {
+                range_a1.clone()
+            } else if let Some(vp) = snap.xlsx_viewport.as_ref() {
+                let last_col =
+                    crate::xlsx_grid::col_index_to_letters(vp.total_cols.saturating_sub(1));
+                let last_row = vp.total_rows.max(2);
+                format!("A1:{last_col}{last_row}")
+            } else {
+                range_a1.clone()
+            };
+            let b_paste_val = Arc::clone(&bridge);
+            let b_paste_trans = Arc::clone(&bridge);
+            let sel_anchor_for_paste = snap.selection.as_ref().map(|s| s.anchor.clone());
+            let sel_anchor_for_trans = sel_anchor_for_paste.clone();
+            let active_cell_link = active_xlsx_cell_state(snap).and_then(|c| c.hyperlink.clone());
+            let active_cell_disp = active_xlsx_cell_state(snap)
+                .map(|c| c.display_value.clone())
+                .unwrap_or_default();
             let b_clr = Arc::clone(&bridge);
             let r_clr = range_a1;
 
@@ -2218,26 +2986,374 @@ pub fn render_dock_popover_overlay(
                 }));
             }
 
-            list = list.child(popover_item_btn(
-                locale.tr(
-                    "AutoFit selected column width",
-                    "自动适配列宽 (AutoFit)",
-                    "自動調整欄寬 (AutoFit)",
-                ),
-                theme,
-                move || {
-                    dock_popover.set(OfficeDockPopover::None);
-                    b_autofit.send(OfficeUiCommand::ApplyEdits(vec![
-                        OfficeEditOperation::XlsxAutoFitColumns {
-                            sheet_index: sheet_idx,
-                            range_a1: r_autofit.clone(),
-                        },
-                    ]));
-                },
-            ));
+            list = list
+                .child(popover_item_btn(
+                    locale.tr(
+                        "AutoFit selected column width",
+                        "自动适配列宽 (AutoFit)",
+                        "自動調整欄寬 (AutoFit)",
+                    ),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_autofit.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxAutoFitColumns {
+                                sheet_index: sheet_idx,
+                                range_a1: r_autofit.clone(),
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr(
+                        "AutoFit selected row height",
+                        "行高自适应 (AutoFit)",
+                        "自動調整列高 (AutoFit)",
+                    ),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_autofit_rows.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxAutoFitRows {
+                                sheet_index: sheet_idx,
+                                range_a1: r_autofit_rows.clone(),
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Set row height 28 pt", "设行高 28 pt", "設列高 28 pt"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_row_h_28.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetRowHeight {
+                                sheet_index: sheet_idx,
+                                range_a1: r_row_h_28.clone(),
+                                height_pt: Some(28),
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Set row height 40 pt", "设行高 40 pt", "設列高 40 pt"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_row_h_40.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetRowHeight {
+                                sheet_index: sheet_idx,
+                                range_a1: r_row_h_40.clone(),
+                                height_pt: Some(40),
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Reset default row height", "恢复默认行高", "重設預設列高"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_row_h_reset.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetRowHeight {
+                                sheet_index: sheet_idx,
+                                range_a1: r_row_h_reset.clone(),
+                                height_pt: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(base.divider_border),
+                )
+                .child(popover_item_btn(
+                    locale.tr(
+                        "Insert or edit hyperlink",
+                        "插入或编辑超链接",
+                        "插入或編輯超連結",
+                    ),
+                    theme,
+                    move || {
+                        hyperlink_state
+                            .url_draft
+                            .set(active_cell_link.clone().unwrap_or_default());
+                        hyperlink_state.label_draft.set(active_cell_disp.clone());
+                        dock_popover.set(OfficeDockPopover::XlsxHyperlink);
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr(
+                        "Remove duplicate rows",
+                        "删除重复行 (保留首行)",
+                        "移除重複列 (保留首列)",
+                    ),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_dedup.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxRemoveDuplicates {
+                                sheet_index: sheet_idx,
+                                range_a1: r_dedup.clone(),
+                                has_header: true,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr(
+                        "Paste values only (Shift+Mod+V)",
+                        "仅粘贴数值 (Shift+Mod+V)",
+                        "僅貼上數值 (Shift+Mod+V)",
+                    ),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        let b = Arc::clone(&b_paste_val);
+                        let sel_anchor = sel_anchor_for_paste.clone();
+                        spawn(async move {
+                            let raw = clipboard_text().await;
+                            let Some(matrix) =
+                                crate::xlsx_grid::parse_clipboard_tabular_matrix(&raw)
+                            else {
+                                return;
+                            };
+                            let Some(planned) = crate::xlsx_grid::plan_xlsx_paste_target(
+                                sel_anchor.as_deref(),
+                                matrix,
+                            ) else {
+                                return;
+                            };
+                            b.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::XlsxSetRangeValues {
+                                    sheet_index: sheet_idx,
+                                    range_a1: planned.range_a1,
+                                    values: planned.inputs,
+                                },
+                            ]));
+                        });
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Transpose paste", "转置粘贴", "轉置貼上"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        let b = Arc::clone(&b_paste_trans);
+                        let sel_anchor = sel_anchor_for_trans.clone();
+                        spawn(async move {
+                            let raw = clipboard_text().await;
+                            let Some(matrix) =
+                                crate::xlsx_grid::parse_clipboard_tabular_matrix(&raw)
+                            else {
+                                return;
+                            };
+                            let transposed = crate::xlsx_grid::transpose_tabular_matrix(matrix);
+                            let Some(planned) = crate::xlsx_grid::plan_xlsx_paste_target(
+                                sel_anchor.as_deref(),
+                                transposed,
+                            ) else {
+                                return;
+                            };
+                            b.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::XlsxSetRangeInputs {
+                                    sheet_index: sheet_idx,
+                                    range_a1: planned.range_a1,
+                                    inputs: planned.inputs,
+                                },
+                            ]));
+                        });
+                    },
+                ));
 
-            popover_card_shell(236.0, theme)
-                .child(scroll().w_full().max_h(px(340.0)).child(list))
+            popover_card_shell(244.0, theme)
+                .child(scroll().w_full().max_h(px(360.0)).child(list))
+                .into_element()
+        }
+        OfficeDockPopover::XlsxHyperlink => {
+            let cell_a1 = range_a1.split(':').next().unwrap_or("A1").to_owned();
+            let b_apply = Arc::clone(&bridge);
+            let b_submit = Arc::clone(&bridge);
+            let b_remove = bridge;
+            let cell_apply = cell_a1.clone();
+            let cell_submit = cell_a1.clone();
+            let cell_remove = cell_a1.clone();
+
+            popover_card_shell(272.0, theme)
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(4.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(locale.tr("Cell hyperlink", "单元格超链接", "儲存格超連結"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(base.fg),
+                        )
+                        .child(
+                            text(cell_a1)
+                                .text_size(px(11.0))
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(base.primary),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || hyperlink_state.url_draft.get())
+                                .placeholder(locale.tr(
+                                    "https://example.com",
+                                    "输入链接地址 (https://example.com)",
+                                    "輸入連結網址 (https://example.com)",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .auto_focus(true)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    hyperlink_state.url_draft.set(v.to_owned());
+                                })
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        dock_popover.set(OfficeDockPopover::None);
+                                    }
+                                })
+                                .on_submit(move |v: &str| {
+                                    let url = v.trim().to_owned();
+                                    let label = hyperlink_state.label_draft.get_untracked();
+                                    let label_opt =
+                                        (!label.trim().is_empty()).then(|| label.trim().to_owned());
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_submit.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::XlsxSetHyperlink {
+                                            sheet_index: sheet_idx,
+                                            cell_a1: cell_submit.clone(),
+                                            url: (!url.is_empty()).then_some(url),
+                                            display_text: label_opt,
+                                        },
+                                    ]));
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || hyperlink_state.label_draft.get())
+                                .placeholder(locale.tr(
+                                    "Display text (optional)",
+                                    "显示文本（可选）",
+                                    "顯示文字（選填）",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    hyperlink_state.label_draft.set(v.to_owned());
+                                })
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        dock_popover.set(OfficeDockPopover::None);
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .pt(px(4.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_remove.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::XlsxSetHyperlink {
+                                            sheet_index: sheet_idx,
+                                            cell_a1: cell_remove.clone(),
+                                            url: None,
+                                            display_text: None,
+                                        },
+                                    ]));
+                                })
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded(px(7.0))
+                                .bg(theme.sub_well_bg)
+                                .hover(move |s| s.bg(base.surface_hover))
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(locale.tr("Remove", "移除链接", "移除連結"))
+                                        .text_size(px(11.0))
+                                        .text_color(base.fg_secondary),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let url = hyperlink_state.url_draft.get_untracked();
+                                    let trimmed = url.trim().to_owned();
+                                    let label = hyperlink_state.label_draft.get_untracked();
+                                    let label_opt =
+                                        (!label.trim().is_empty()).then(|| label.trim().to_owned());
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_apply.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::XlsxSetHyperlink {
+                                            sheet_index: sheet_idx,
+                                            cell_a1: cell_apply.clone(),
+                                            url: (!trimmed.is_empty()).then_some(trimmed),
+                                            display_text: label_opt,
+                                        },
+                                    ]));
+                                })
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded(px(7.0))
+                                .bg(base.primary)
+                                .hover(move |s| s.bg(vibex_nsh_ui::with_alpha(base.primary, 0.90)))
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(locale.tr("Apply", "应用超链接", "套用超連結"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(base.primary_fg),
+                                ),
+                        ),
+                )
                 .into_element()
         }
         OfficeDockPopover::XlsxConditionalFormatting => {
@@ -2712,6 +3828,72 @@ pub fn render_dock_popover_overlay(
                 }));
             }
             col.into_element()
+        }
+        OfficeDockPopover::PptxSlideBackground => {
+            let slide_idx = snap.active_page_or_slide;
+            let mut row = view()
+                .p(px(8.0))
+                .rounded(px(12.0))
+                .bg(theme.island_bg)
+                .border_1()
+                .border_color(theme.island_rim)
+                .shadow_lg()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0));
+
+            for (hex_opt, swatch_rgb, label) in [
+                (
+                    None,
+                    0x000000u32,
+                    locale.tr("Layout", "默认板式", "預設版面"),
+                ),
+                (Some("#FFFFFF"), 0xFFFFFF, "Paper"),
+                (Some("#F8FAFC"), 0xF8FAFC, "Cloud"),
+                (Some("#FFFBEB"), 0xFFFBEB, "Warm"),
+                (Some("#EEF2FF"), 0xEEF2FF, "Indigo"),
+                (Some("#1E293B"), 0x1E293B, "Slate"),
+                (Some("#0F172A"), 0x0F172A, "Midnight"),
+            ] {
+                let b = Arc::clone(&bridge);
+                let is_default = hex_opt.is_none();
+                let fill = hex_opt.map(str::to_owned);
+                let swatch: AnyElement = if is_default {
+                    text(label)
+                        .text_size(px(11.0))
+                        .text_color(base.fg_secondary)
+                        .into_element()
+                } else {
+                    view()
+                        .size(px(18.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(swatch_rgb))
+                        .border_1()
+                        .border_color(theme.paper_border)
+                        .into_element()
+                };
+                row = row.child(
+                    button()
+                        .on_press(move || {
+                            dock_popover.set(OfficeDockPopover::None);
+                            b.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::PptxSetSlideBackground {
+                                    slide_index: slide_idx,
+                                    fill_color: fill.clone(),
+                                },
+                            ]));
+                        })
+                        .h(px(26.0))
+                        .px(px(if is_default { 8.0 } else { 4.0 }))
+                        .rounded(px(7.0))
+                        .hover(move |s| s.bg(base.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(swatch),
+                );
+            }
+            row.into_element()
         }
     };
 

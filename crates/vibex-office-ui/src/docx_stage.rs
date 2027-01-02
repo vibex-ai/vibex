@@ -242,6 +242,133 @@ fn attach_reveal_if_targeted(
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DocxWordStats {
+    pub words: usize,
+    pub chars: usize,
+    pub reading_minutes: usize,
+}
+
+fn accumulate_word_stats(text: &str, words: &mut usize, chars: &mut usize) {
+    let mut in_latin_word = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            in_latin_word = false;
+            continue;
+        }
+        *chars += 1;
+        let is_cjk = matches!(
+            ch as u32,
+            0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0x3040..=0x30FF
+                | 0xAC00..=0xD7AF
+        );
+        if is_cjk {
+            *words += 1;
+            in_latin_word = false;
+        } else if ch.is_alphanumeric() || ch == '\'' || ch == '-' {
+            if !in_latin_word {
+                *words += 1;
+                in_latin_word = true;
+            }
+        } else {
+            in_latin_word = false;
+        }
+    }
+}
+
+pub fn compute_docx_word_stats(blocks: &[OfficeDocxFlowBlock]) -> DocxWordStats {
+    let mut words = 0usize;
+    let mut chars = 0usize;
+    for block in blocks {
+        match block {
+            OfficeDocxFlowBlock::Paragraph { text, .. } => {
+                accumulate_word_stats(text, &mut words, &mut chars);
+            }
+            OfficeDocxFlowBlock::Table { rows, .. } => {
+                for row in rows {
+                    for cell in row {
+                        accumulate_word_stats(&cell.text, &mut words, &mut chars);
+                    }
+                }
+            }
+        }
+    }
+    let reading_minutes = if words == 0 {
+        0
+    } else {
+        ((words as f64) / 220.0).ceil().max(1.0) as usize
+    };
+    DocxWordStats {
+        words,
+        chars,
+        reading_minutes,
+    }
+}
+
+fn parse_docx_hex_color(hex: &str, dark_mode: bool) -> Option<Hsla> {
+    let cleaned = hex.trim().trim_start_matches('#');
+    let six = if cleaned.len() == 8 {
+        &cleaned[2..]
+    } else if cleaned.len() == 6 {
+        cleaned
+    } else {
+        return None;
+    };
+    let val = u32::from_str_radix(six, 16).ok()?;
+    let hsla: Hsla = rgb(val).into();
+    if dark_mode && hsla.l < 0.25 {
+        Some(Hsla {
+            h: hsla.h,
+            s: (hsla.s * 0.85).min(0.8),
+            l: (0.86 - hsla.l * 0.6).clamp(0.65, 0.90),
+            a: 1.0,
+        })
+    } else {
+        Some(hsla)
+    }
+}
+
+fn resolve_docx_highlight_bg(name: &str, dark_mode: bool) -> Option<Hsla> {
+    let normalized = name.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "none" {
+        return None;
+    }
+    let hex_code: u32 = match normalized.as_str() {
+        "yellow" => 0xFEF08A,
+        "green" => 0xBBF7D0,
+        "cyan" => 0xA5F3FC,
+        "magenta" | "pink" => 0xFBCFE8,
+        "blue" => 0xBFDBFE,
+        "red" => 0xFECACA,
+        "lightgray" | "light_gray" | "gray" => 0xE2E8F0,
+        other => u32::from_str_radix(other.trim_start_matches('#'), 16).ok()?,
+    };
+    let base_hsla: Hsla = rgb(hex_code).into();
+    Some(vibex_nsh_ui::with_alpha(
+        base_hsla,
+        if dark_mode { 0.28 } else { 0.55 },
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct FlowParagraphVisual<'a> {
+    alignment: Option<&'a str>,
+    heading_level: Option<u8>,
+    is_list_item: bool,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+    text_color: Option<&'a str>,
+    highlight_color: Option<&'a str>,
+    font_size_pt: Option<u16>,
+    line_spacing_pct: Option<u16>,
+    indent_level: u8,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_adaptive_flow_inner(
     snap: &OfficeUiSnapshot,
@@ -305,6 +432,20 @@ fn render_adaptive_flow_inner(
                 &[("n", summary.content_controls.to_string())],
             ));
         }
+        if let Some(outline) = snap.outline.as_ref() {
+            let stats = compute_docx_word_stats(&outline.docx_blocks);
+            if stats.words > 0 {
+                meta_parts.push(locale.tr_fmt(
+                    "{w} words · ~{m} min",
+                    "{w} 字 · 约 {m} 分钟",
+                    "{w} 字 · 約 {m} 分鐘",
+                    &[
+                        ("w", stats.words.to_string()),
+                        ("m", stats.reading_minutes.to_string()),
+                    ],
+                ));
+            }
+        }
 
         doc_col = doc_col.child(
             view()
@@ -340,6 +481,11 @@ fn render_adaptive_flow_inner(
                     italic,
                     underline,
                     strike,
+                    text_color,
+                    highlight_color,
+                    font_size_pt,
+                    line_spacing_pct,
+                    indent_level,
                 } => {
                     if para_text.trim().is_empty() && heading_level.is_none() {
                         continue;
@@ -348,13 +494,20 @@ fn render_adaptive_flow_inner(
                         snap,
                         anchor,
                         para_text,
-                        alignment.as_deref(),
-                        *heading_level,
-                        *is_list_item,
-                        *bold,
-                        *italic,
-                        *underline,
-                        *strike,
+                        FlowParagraphVisual {
+                            alignment: alignment.as_deref(),
+                            heading_level: *heading_level,
+                            is_list_item: *is_list_item,
+                            bold: *bold,
+                            italic: *italic,
+                            underline: *underline,
+                            strikethrough: *strike,
+                            text_color: text_color.as_deref(),
+                            highlight_color: highlight_color.as_deref(),
+                            font_size_pt: *font_size_pt,
+                            line_spacing_pct: *line_spacing_pct,
+                            indent_level: *indent_level,
+                        },
                         can_edit,
                         inline_edit_open,
                         inline_edit_draft,
@@ -403,13 +556,7 @@ fn render_flow_paragraph_block(
     snap: &OfficeUiSnapshot,
     anchor: &str,
     para_text: &str,
-    alignment: Option<&str>,
-    heading_level: Option<u8>,
-    is_list_item: bool,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strikethrough: bool,
+    visual: FlowParagraphVisual<'_>,
     can_edit: bool,
     inline_edit_open: Signal<bool>,
     inline_edit_draft: Signal<String>,
@@ -430,14 +577,17 @@ fn render_flow_paragraph_block(
     let is_inline_editing = is_selected && can_edit && inline_edit_open.get();
     let is_reveal_target = pending_reveal.is_some_and(|(_, target)| target == anchor);
 
-    let (font_px, weight, top_space) = match heading_level {
+    let (font_px, weight, top_space) = match visual.heading_level {
         Some(1) => (21.0 * scale, FontWeight::BOLD, 12.0),
         Some(2) => (17.5 * scale, FontWeight::SEMIBOLD, 8.0),
         Some(3) => (15.5 * scale, FontWeight::SEMIBOLD, 6.0),
         Some(_) => (14.5 * scale, FontWeight::SEMIBOLD, 4.0),
         None => (
-            14.0 * scale,
-            if bold {
+            visual
+                .font_size_pt
+                .map(|pt| (pt as f32 * 1.18).clamp(11.0, 34.0) * scale)
+                .unwrap_or(14.0 * scale),
+            if visual.bold {
                 FontWeight::SEMIBOLD
             } else {
                 FontWeight::NORMAL
@@ -445,6 +595,7 @@ fn render_flow_paragraph_block(
             0.0,
         ),
     };
+    let indent_px = (visual.indent_level.min(6) as f32) * 24.0 * scale;
 
     let mut wrapper = attach_reveal_if_targeted(
         view().w_full().pt(px(top_space)).relative(),
@@ -547,42 +698,58 @@ fn render_flow_paragraph_block(
         return wrapper.child(editor_box).into_element();
     }
 
+    let highlight_bg = visual
+        .highlight_color
+        .and_then(|h| resolve_docx_highlight_bg(h, base.dark));
     let (bg, border) = if is_selected {
         (theme.selection_wash, theme.selection_border)
     } else if has_pending {
         (theme.proposal_wash, theme.proposal_border)
+    } else if let Some(hl) = highlight_bg {
+        (hl, rgba(0x00000000).into())
     } else {
         (rgba(0x00000000).into(), rgba(0x00000000).into())
     };
 
-    let display_str = if is_list_item {
+    let display_str = if visual.is_list_item {
         format!("•  {para_text}")
     } else {
         para_text.to_owned()
     };
 
+    let resolved_fg = visual
+        .text_color
+        .and_then(|c| parse_docx_hex_color(c, base.dark))
+        .unwrap_or_else(|| {
+            if visual.heading_level.is_some() {
+                base.fg
+            } else {
+                vibex_nsh_ui::mix_hsla(base.fg, base.fg_secondary, 0.14)
+            }
+        });
+
     let mut label_el = text(display_str)
         .text_size(px(font_px))
         .font_weight(weight)
-        .text_color(if heading_level.is_some() {
-            base.fg
-        } else {
-            vibex_nsh_ui::mix_hsla(base.fg, base.fg_secondary, 0.14)
-        })
+        .text_color(resolved_fg)
         .flex_1();
-    label_el = match alignment {
+    if let Some(pct) = visual.line_spacing_pct {
+        let lh = (font_px * (pct as f32 / 100.0) * 1.35).clamp(font_px * 1.1, font_px * 3.0);
+        label_el = label_el.line_height(nsh_core::LineHeight::from(px(lh)));
+    }
+    label_el = match visual.alignment {
         Some("center") => label_el.text_center(),
         Some("right" | "end") => label_el.text_right(),
         Some("both" | "distribute") => label_el.text_justify(),
         _ => label_el.text_left(),
     };
-    if italic {
+    if visual.italic {
         label_el = label_el.italic();
     }
-    if underline {
+    if visual.underline {
         label_el = label_el.underline();
     }
-    if strikethrough {
+    if visual.strikethrough {
         label_el = label_el.line_through();
     }
 
@@ -620,7 +787,8 @@ fn render_flow_paragraph_block(
             }
         })
         .w_full()
-        .px(px(10.0))
+        .pl(px(10.0 + indent_px))
+        .pr(px(10.0))
         .py(px(6.0))
         .rounded(px(8.0))
         .bg(bg)
@@ -659,10 +827,10 @@ fn render_flow_paragraph_block(
                 snap,
                 anchor,
                 para_text,
-                alignment,
-                bold,
-                italic,
-                underline,
+                visual.alignment,
+                visual.bold,
+                visual.italic,
+                visual.underline,
                 can_edit,
                 inline_edit_open,
                 inline_edit_draft,
@@ -1201,6 +1369,12 @@ fn render_block_action_bar(
                         underline: None,
                         strike: None,
                         alignment: None,
+                        text_color: None,
+                        highlight_color: None,
+                        font_size_pt: None,
+                        line_spacing_pct: None,
+                        indent_delta: None,
+                        clear_formatting: false,
                     },
                 ]));
             }))
@@ -1213,6 +1387,12 @@ fn render_block_action_bar(
                         underline: None,
                         strike: None,
                         alignment: None,
+                        text_color: None,
+                        highlight_color: None,
+                        font_size_pt: None,
+                        line_spacing_pct: None,
+                        indent_delta: None,
+                        clear_formatting: false,
                     },
                 ]));
             }))
@@ -1225,6 +1405,12 @@ fn render_block_action_bar(
                         underline: Some(!underline),
                         strike: None,
                         alignment: None,
+                        text_color: None,
+                        highlight_color: None,
+                        font_size_pt: None,
+                        line_spacing_pct: None,
+                        indent_delta: None,
+                        clear_formatting: false,
                     },
                 ]));
             }));
@@ -1250,6 +1436,12 @@ fn render_block_action_bar(
                         underline: None,
                         strike: None,
                         alignment: Some(av.clone()),
+                        text_color: None,
+                        highlight_color: None,
+                        font_size_pt: None,
+                        line_spacing_pct: None,
+                        indent_delta: None,
+                        clear_formatting: false,
                     },
                 ]));
             }));
