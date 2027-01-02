@@ -170,8 +170,8 @@
       "extensions": [
         ".svg"
       ],
-      "expectedFileCount": 275,
-      "treeSha256": "b2f00ab705bd467072675ed865f2ded002fd3f5ea10fe611bc821336988bd9a3",
+      "expectedFileCount": 276,
+      "treeSha256": "0a7e6edb6454170e0433d197ebe8d9178e0b6b9804e2eae8ed247a93e399e155",
       "licenseExpression": "AGPL-3.0-or-later AND Apache-2.0 AND CC-BY-4.0 AND ISC AND MIT AND CC0-1.0 AND LicenseRef-Third-Party-Brand-Marks",
       "source": "https://github.com/vibex-ai/vibex/tree/main/apps/desktop/assets/icons",
       "licenseEvidence": "89 Lucide SVGs (ISC); 15 SVG Logos and 3 Simple Icons SVGs (CC0-1.0); 1 Material Icon Theme, 4 VSCode Icons SVGs, 1 Ant Design icon, and 1 GitHub Octicons SVG (MIT); 1 VS Code Codicons SVG (CC-BY-4.0); 1 Pictogrammers Material Design Icons SVG (Apache-2.0); 1 Vibex mark and 7 drawn interface icons (AGPL-3.0-or-later); 52 Agent brand SVGs from the Agent Client Protocol registry and official vendor sources; 59 OpenRouter model/provider brand SVGs vectorized from the OpenRouter model catalog and linked provider marks; 24 provider marks from the LobeHub static icon set (MIT), redistributed as monochrome vectors; several monochrome provider marks redrawn from the same vendors' public logos for theme-paintable use. All vendor brand marks are third-party marks: brand names and marks remain the property of their respective owners.",
@@ -241,6 +241,12 @@
           "fileCount": 24,
           "licenseExpression": "MIT",
           "source": "https://github.com/lobehub/lobe-icons"
+        },
+        {
+          "name": "AI API brand mark",
+          "fileCount": 1,
+          "licenseExpression": "LicenseRef-Third-Party-Brand-Marks",
+          "source": "https://aiapi.network/brand/icon.svg"
         },
         {
           "name": "VS Code Codicons",

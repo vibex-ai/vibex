@@ -443,6 +443,7 @@ pub const PROVIDER_PRESET_VOLCENGINE_CODING_PLAN: &str = "volcengine-coding-plan
 pub const PROVIDER_PRESET_ALIBABA_CODING_PLAN: &str = "alibaba-coding-plan";
 pub const PROVIDER_PRESET_ANYROUTER: &str = "anyrouter";
 pub const PROVIDER_PRESET_OPEN_DESIGN: &str = "opendesign";
+pub const PROVIDER_PRESET_AIAPI_NETWORK: &str = "aiapi-network";
 
 fn endpoints(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
     entries
@@ -1356,6 +1357,20 @@ pub fn provider_presets() -> Vec<ProviderPreset> {
                 ],
             )
         },
+        ProviderPreset {
+            website: Some("https://aiapi.network".to_string()),
+            keys_url: Some("https://aiapi.network/keys".to_string()),
+            key_hint: Some("starts with aiapi_".to_string()),
+            ..preset(
+                PROVIDER_PRESET_AIAPI_NETWORK,
+                "AI API (aiapi.network)",
+                &[
+                    (chat, "https://api.aiapi.network/v1"),
+                    (responses, "https://api.aiapi.network/v1"),
+                    (messages, "https://api.aiapi.network"),
+                ],
+            )
+        },
     ];
     presets.retain(|preset| {
         preset
@@ -2145,6 +2160,31 @@ mod tests {
         assert_eq!(
             anyrouter.endpoint_for(ProviderModelWireApi::OpenaiResponses),
             Some("http://anyrouter.top/v1")
+        );
+    }
+
+    /// AI API serves every text model on all three protocols, and only the OpenAI
+    /// ones live under `/v1`.
+    #[test]
+    fn aiapi_network_keeps_the_anthropic_and_openai_roots_apart() {
+        let aiapi = provider_preset(PROVIDER_PRESET_AIAPI_NETWORK).unwrap();
+        for wire_api in [
+            ProviderModelWireApi::OpenaiChatCompletions,
+            ProviderModelWireApi::OpenaiResponses,
+        ] {
+            assert_eq!(
+                aiapi.endpoint_for(wire_api),
+                Some("https://api.aiapi.network/v1")
+            );
+        }
+        assert_eq!(
+            aiapi.endpoint_for(ProviderModelWireApi::AnthropicMessages),
+            Some("https://api.aiapi.network")
+        );
+        assert!(!aiapi.no_key);
+        assert!(
+            aiapi.catalog_id.is_none(),
+            "the model list comes from the gateway, not from models.dev"
         );
     }
 
