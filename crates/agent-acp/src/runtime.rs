@@ -135,6 +135,11 @@ use crate::antigravity::{
     read_antigravity_turn_usage_since, session_request_meta as antigravity_session_request_meta,
 };
 use crate::auth::{append_known_terminal_auth_fallback, parse_initialize_auth_catalog};
+use crate::background_work::{
+    BackgroundWorkRegistry, OPENCODE_CHILD_SESSION_UPDATES, OPENCODE_CHILD_UPDATE_METHOD,
+    acp_subagent_update, async_task_update, opencode_child_update, subagent_lifecycle,
+    tool_call_update,
+};
 use crate::claude::{claude_config_home, find_claude_transcript};
 use crate::claude_session;
 use crate::codex;
@@ -1053,7 +1058,7 @@ fn build_agent_initialize_params(
     if process_streams_terminal_output_deltas(agent_id) {
         v1_policy = v1_policy.with_streamed_terminal_output();
     }
-    protocol::build_initialize_params_with_policy(
+    let mut params = protocol::build_initialize_params_with_policy(
         read_text_file && advertise_client_fs,
         write_text_file && advertise_client_fs,
         terminal_tools,
@@ -1061,7 +1066,25 @@ fn build_agent_initialize_params(
         mcp_servers,
         crate::dialect::agent_supports_parameterized_model_picker(agent_id.as_str()),
         v1_policy,
-    )
+    );
+    if agent_id.as_str() == OPENCODE_AGENT_ID
+        && let Some(meta) = params
+            .pointer_mut("/clientCapabilities/_meta")
+            .and_then(Value::as_object_mut)
+    {
+        meta.insert(
+            OPENCODE_CHILD_SESSION_UPDATES.to_string(),
+            Value::Bool(true),
+        );
+    }
+    if agent_id.as_str() == "codex"
+        && let Some(capabilities) = params
+            .get_mut("clientCapabilities")
+            .and_then(Value::as_object_mut)
+    {
+        capabilities.insert("subagents".to_string(), json!({}));
+    }
+    params
 }
 
 fn negotiated_session_config_operations(
@@ -4269,6 +4292,7 @@ struct AcpAttachmentShared {
     /// The background work Claude Code reported, as the rows of the session's
     /// background task list. See [`crate::claude_sdk::ClaudeBackgroundTaskBoard`].
     claude_task_board: crate::claude_sdk::ClaudeBackgroundTaskBoard,
+    background_work: BackgroundWorkRegistry,
 }
 
 struct AcpSessionAttachment {
@@ -5893,11 +5917,6 @@ impl AcpSessionAttachment {
     /// Holds a command the Agent sent to the background, so the idle sweep
     /// leaves its process running until the command reports back.
     fn observe_background_command(&self, update: &Value) {
-        let backgrounded = update
-            .get("rawInput")
-            .and_then(|input| input.get("run_in_background"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let Some(tool_call_id) = update
             .get("toolCallId")
             .or_else(|| update.get("id"))
@@ -5905,18 +5924,91 @@ impl AcpSessionAttachment {
         else {
             return;
         };
-        if !backgrounded {
-            return;
+        let backgrounded = update
+            .pointer("/rawInput/run_in_background")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let failed_or_cancelled = matches!(
+            update.get("status").and_then(Value::as_str),
+            Some("failed" | "cancelled" | "canceled")
+        );
+        if let Ok(mut state) = self.state.lock() {
+            if failed_or_cancelled {
+                state
+                    .background_commands
+                    .retain(|(id, _)| id != tool_call_id);
+            } else if backgrounded
+                && !state
+                    .background_commands
+                    .iter()
+                    .any(|(id, _)| id == tool_call_id)
+            {
+                state
+                    .background_commands
+                    .push_back((tool_call_id.to_string(), Instant::now()));
+            }
         }
-        if let Ok(mut state) = self.state.lock()
-            && !state
-                .background_commands
-                .iter()
-                .any(|(id, _)| id == tool_call_id)
-        {
-            state
-                .background_commands
-                .push_back((tool_call_id.to_string(), Instant::now()));
+    }
+
+    fn observe_background_work(&self, update: &Value, kind: &str) {
+        let work = match kind {
+            "tool_call" | "tool_call_update" => {
+                let id = update
+                    .get("toolCallId")
+                    .or_else(|| update.get("id"))
+                    .and_then(Value::as_str);
+                let tool_call_owned = id.is_some_and(|id| {
+                    self.state
+                        .lock()
+                        .is_ok_and(|state| state.background_work.tool_call_is_owned(id))
+                });
+                tool_call_update(update, tool_call_owned)
+            }
+            "subagent_update" => acp_subagent_update(update),
+            "session_info_update" => subagent_lifecycle(update),
+            "async_task_spawned" | "async_task_progress" | "async_task_state_update" => {
+                async_task_update(update, kind)
+            }
+            _ => None,
+        };
+        let Some(work) = work else {
+            return;
+        };
+        let identity = self.process().compatibility_identity.clone();
+        let event = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.background_work.apply(work, &identity));
+        if let Some(event) = event {
+            self.emit_session_state_event(AcpEvent::Canonical(event));
+        }
+    }
+
+    fn observe_opencode_child_update(&self, params: &Value) {
+        let Some(work) = opencode_child_update(params, &self.native_session_id) else {
+            return;
+        };
+        let identity = self.process().compatibility_identity.clone();
+        let event = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.background_work.apply(work, &identity));
+        if let Some(event) = event {
+            self.emit_session_state_event(AcpEvent::Canonical(event));
+        }
+    }
+
+    fn stop_background_work(&self) {
+        let identity = self.process().compatibility_identity.clone();
+        let events = self
+            .state
+            .lock()
+            .map(|mut state| state.background_work.stop_all(&identity))
+            .unwrap_or_default();
+        for event in events {
+            self.emit_session_state_event(AcpEvent::Canonical(event));
         }
     }
 
@@ -7270,10 +7362,11 @@ impl AcpSessionAttachment {
                     || !state.pending_terminal_creates.is_empty()
                     || state.terminal_creates_in_flight > 0,
                 active_terminal: !state.active_terminal_ids.is_empty(),
-                background_work: state.claude_background_work.has_active(&ClaudeWorkKey {
-                    binding_id: self.binding_id.as_str().to_string(),
-                    activation_generation: self.activation_generation(),
-                }),
+                background_work: state.background_work.active_count() > 0
+                    || state.claude_background_work.has_active(&ClaudeWorkKey {
+                        binding_id: self.binding_id.as_str().to_string(),
+                        activation_generation: self.activation_generation(),
+                    }),
             })
             .unwrap_or(ActiveWorkSnapshot {
                 active_turn: true,
@@ -7317,6 +7410,7 @@ impl AcpSessionAttachment {
                     && state.pending_terminal_creates.is_empty()
                     && state.terminal_creates_in_flight == 0
                     && state.active_terminal_ids.is_empty()
+                    && state.background_work.active_count() == 0
                     && state.claude_background_work.can_idle_sweep(&ClaudeWorkKey {
                         binding_id: self.binding_id.as_str().to_string(),
                         activation_generation: self.activation_generation(),
@@ -7913,11 +8007,19 @@ impl AcpSessionAttachment {
             pending_permissions,
             active_terminal_count: state.active_terminal_ids.len().min(u32::MAX as usize) as u32,
             active_background_work_count: state
-                .claude_background_work
-                .active_count(&ClaudeWorkKey {
+                .background_work
+                .active_count()
+                .saturating_add(
+                    state
+                        .background_commands
+                        .iter()
+                        .filter(|(id, _)| !state.background_work.tracks_tool_call(id))
+                        .count(),
+                )
+                .saturating_add(state.claude_background_work.active_count(&ClaudeWorkKey {
                     binding_id: self.binding_id.as_str().to_string(),
                     activation_generation: self.activation_generation(),
-                })
+                }))
                 .saturating_add(state.claude_sdk_holds.task_count(Instant::now()))
                 .min(u32::MAX as usize) as u32,
             lease_counts: RuntimeLeaseRoleCounts::default(),
@@ -8293,7 +8395,8 @@ impl AcpSessionAttachment {
         // A turn the Agent started on its own has no prompt that the crash
         // could fail, so it ends here.
         self.end_agent_turn(None);
-        let stopped_tasks = if let Ok(mut state) = self.state.lock() {
+        let identity = self.process().compatibility_identity.clone();
+        let (stopped_work, stopped_tasks) = if let Ok(mut state) = self.state.lock() {
             state.pending_permissions.clear();
             state.pending_elicitations.clear();
             state.pending_terminal_creates.clear();
@@ -8301,10 +8404,16 @@ impl AcpSessionAttachment {
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
             state.claude_sdk_holds.clear();
-            state.claude_task_board.drain_stopped()
+            (
+                state.background_work.stop_all(&identity),
+                state.claude_task_board.drain_stopped(),
+            )
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
+        for event in stopped_work {
+            self.emit_session_state_event(AcpEvent::Canonical(event));
+        }
         self.emit_claude_task_rows(stopped_tasks);
     }
 
@@ -8380,10 +8489,20 @@ impl AcpSessionAttachment {
         self.begin_agent_turn_for_update(kind);
         self.observe_agent_turn_update(kind, update);
         if matches!(kind, "tool_call" | "tool_call_update") {
+            self.observe_background_work(update, kind);
             self.observe_background_command(update);
             if let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) {
                 self.observe_claude_scheduled_wakeup(update, tool_call_id);
             }
+        } else if matches!(
+            kind,
+            "subagent_update"
+                | "session_info_update"
+                | "async_task_spawned"
+                | "async_task_progress"
+                | "async_task_state_update"
+        ) {
+            self.observe_background_work(update, kind);
         }
         // Any recognized session update proves the Adapter was alive during the
         // turn, even when it carries no model output (command confirmations,
@@ -8739,6 +8858,10 @@ impl AcpSessionAttachment {
             "token_usage" => {
                 self.merge_token_usage_update(update);
             }
+            "subagent_update"
+            | "async_task_spawned"
+            | "async_task_progress"
+            | "async_task_state_update" => {}
             kind if IGNORED_SESSION_UPDATE_KINDS.contains(&kind) => {}
             other => {
                 self.emit_turn_event(AcpEvent::Unknown {
@@ -11889,6 +12012,14 @@ impl AcpProcess {
     /// own that the caller still has to record; see
     /// [`Self::record_agent_mode_adoption`].
     fn handle_notification(&self, method: &str, value: &Value) -> Option<AgentModeAdoption> {
+        if method == OPENCODE_CHILD_UPDATE_METHOD {
+            let params = value.get("params")?;
+            let root_session_id = params.get("rootSessionId").and_then(Value::as_str);
+            let _ = self.with_routed_native(root_session_id, method, |attachment| {
+                attachment.observe_opencode_child_update(params);
+            });
+            return None;
+        }
         if method.starts_with("_claude/") {
             let params = value.get("params")?;
             let _ = self.with_routed_params(params, method, |attachment| {
@@ -18071,6 +18202,7 @@ impl AcpRuntimeClient {
         attachment.clear_turn_and_host_requests();
         // Detached, the session hears nothing more from its tasks; end the
         // rows its task list still shows rather than leave them running.
+        attachment.stop_background_work();
         attachment.stop_claude_task_rows();
         let remaining = attachment.lease.detach().unwrap_or_default();
         if remaining == 0 {
@@ -34608,6 +34740,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn opencode_initialize_advertises_only_its_child_update_extension() {
+        let opencode = AgentId::parse("opencode").unwrap();
+        let params = build_agent_initialize_params(&opencode, true, true, false, true, true);
+        assert_eq!(
+            params["clientCapabilities"]["_meta"][OPENCODE_CHILD_SESSION_UPDATES],
+            json!(true)
+        );
+        assert!(params["clientCapabilities"].get("subagents").is_none());
+
+        let gemini = AgentId::parse("gemini").unwrap();
+        let params = build_agent_initialize_params(&gemini, true, true, false, true, true);
+        assert!(
+            params["clientCapabilities"]["_meta"]
+                .get(OPENCODE_CHILD_SESSION_UPDATES)
+                .is_none()
+        );
+        assert!(params["clientCapabilities"].get("subagents").is_none());
+
+        let codex = AgentId::parse("codex").unwrap();
+        let params = build_agent_initialize_params(&codex, true, true, false, true, true);
+        assert_eq!(params["clientCapabilities"]["subagents"], json!({}));
+        assert!(
+            params["clientCapabilities"]["_meta"]
+                .get(OPENCODE_CHILD_SESSION_UPDATES)
+                .is_none()
+        );
+    }
+
     fn tool_call_of(events: &[AcpEvent]) -> &vibex_core::ToolCallPayload {
         events
             .iter()
@@ -46385,6 +46546,228 @@ for line in sys.stdin:
                 .is_none()
         );
         assert!(client.process_registry.snapshot(&process_id).is_err());
+    }
+
+    #[tokio::test]
+    async fn background_work_holds_attachment_across_idle_sweep_interrupt_and_teardown() {
+        let workspace = tempfile::tempdir().unwrap();
+        let db_path = workspace.path().join("vibex.db");
+        let client = Arc::new(AcpRuntimeClient::new(ProviderConfigService::new(&db_path)));
+        let manager = Arc::new(AgentManager::new(&db_path).unwrap());
+        let bridge =
+            Arc::new(AcpRuntimeSwitchBridge::new(&db_path, client.clone(), manager).unwrap());
+        let backend = AcpRuntimeLifecycleBackend::new(bridge)
+            .with_limits(
+                Duration::from_secs(24 * 60 * 60),
+                2,
+                Duration::from_secs(24 * 60 * 60),
+                8,
+            )
+            .unwrap();
+        let spawn_snapshot = lifecycle_spawn_snapshot(ProviderProfileId::new());
+        let process_key = lifecycle_process_key(workspace.path(), &spawn_snapshot);
+        let session_id = VibexSessionId::new();
+        let router = Arc::downgrade(&client.attachment_router);
+        let lease = client
+            .process_registry
+            .acquire_reusable_with_snapshot(
+                process_key.clone(),
+                Some(spawn_snapshot.clone()),
+                move |process_instance_id| {
+                    let router = router.clone();
+                    async move {
+                        let mut process = test_process(
+                            process_instance_id,
+                            None,
+                            None,
+                            None,
+                            Arc::new(DisabledAcpTerminalHost),
+                            false,
+                            false,
+                        );
+                        Arc::get_mut(&mut process)
+                            .expect("fresh test process must be uniquely owned")
+                            .attachment_router = router;
+                        Ok(process)
+                    }
+                },
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        let handle = register_lifecycle_attachment(&client, &session_id, lease, 0).await;
+        let now = unix_timestamp_ms();
+        client
+            .attachment_router
+            .registry
+            .touch(handle.fence(), now)
+            .unwrap();
+        let idle_now = now + Duration::from_secs(24 * 60 * 60).as_millis() as i64 + 1;
+        let payload = handle.payload();
+        let root_session_id = handle.fence().native_session_id.clone();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        payload.set_session_event_sender(sender);
+        let process = payload.process();
+
+        // Unrelated root-session updates must be ignored without touching holds or events.
+        process.handle_notification(
+            OPENCODE_CHILD_UPDATE_METHOD,
+            &json!({
+                "params": {
+                    "rootSessionId": "other-root",
+                    "childSessionId": "child-ignored",
+                    "status": "created",
+                    "title": "Unrelated child"
+                }
+            }),
+        );
+        assert!(!payload.active_work_snapshot().background_work);
+        assert!(payload.config_is_idle());
+        assert!(receiver.try_recv().is_err());
+
+        // Matching OpenCode child lifecycle holds the attachment across idle sweep and config checks.
+        process.handle_notification(
+            OPENCODE_CHILD_UPDATE_METHOD,
+            &json!({
+                "params": {
+                    "rootSessionId": root_session_id,
+                    "childSessionId": "child-1",
+                    "status": "created",
+                    "title": "Explore workspace"
+                }
+            }),
+        );
+        assert!(payload.active_work_snapshot().background_work);
+        assert!(!payload.config_is_idle());
+        assert_eq!(
+            payload
+                .runtime_attachment_snapshot(&session_id, RuntimeAttachmentStatus::Ready)
+                .unwrap()
+                .active_background_work_count,
+            1
+        );
+        assert_eq!(
+            backend
+                .sweep(idle_now, &[])
+                .await
+                .unwrap()
+                .attachments_removed,
+            0
+        );
+        let ProviderSessionEvent::Event(started_event) = receiver
+            .try_recv()
+            .expect("out-of-turn background work must reach the session sink")
+        else {
+            panic!("expected a background-work collaboration event");
+        };
+        assert!(matches!(
+            started_event.payload,
+            vibex_core::TimelinePayload::Collaboration(ref collaboration)
+                if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+                    && collaboration.status == ToolCallStatus::Started
+                    && collaboration.summary == "Explore workspace"
+        ));
+
+        // Interrupting a foreground turn does not stop running background work.
+        payload.clear_turn_and_host_requests();
+        assert!(payload.active_work_snapshot().background_work);
+        assert_eq!(
+            payload
+                .runtime_attachment_snapshot(&session_id, RuntimeAttachmentStatus::Ready)
+                .unwrap()
+                .active_background_work_count,
+            1
+        );
+
+        // Standard ACP `subagent_update` adds a second tracked item without emitting `Unknown`.
+        payload.begin_turn(TurnSink::Buffer(Vec::new())).unwrap();
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "sub-2",
+                "title": "Review diff",
+                "state": { "state": "running" }
+            }
+        }));
+        let turn_events = payload.finish_turn(false).unwrap();
+        assert!(
+            !turn_events
+                .iter()
+                .any(|event| matches!(event, AcpEvent::Unknown { .. })),
+            "handled subagent_update must not emit AcpEvent::Unknown"
+        );
+        assert!(turn_events.iter().any(|event| matches!(
+            event,
+            AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                event: crate::CanonicalAgentEvent::Collaboration(collaboration),
+                ..
+            }) if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+                && collaboration.status == ToolCallStatus::Started
+                && collaboration.agent_label.as_deref() == Some("Review diff")
+        )));
+        assert_eq!(
+            payload
+                .runtime_attachment_snapshot(&session_id, RuntimeAttachmentStatus::Ready)
+                .unwrap()
+                .active_background_work_count,
+            2
+        );
+
+        // Completing the first child publishes Completed while the second keeps the hold.
+        process.handle_notification(
+            OPENCODE_CHILD_UPDATE_METHOD,
+            &json!({
+                "params": {
+                    "rootSessionId": root_session_id,
+                    "childSessionId": "child-1",
+                    "status": "completed"
+                }
+            }),
+        );
+        let ProviderSessionEvent::Event(completed_event) = receiver
+            .try_recv()
+            .expect("terminal background work must reach the session sink")
+        else {
+            panic!("expected a terminal collaboration event");
+        };
+        assert!(matches!(
+            completed_event.payload,
+            vibex_core::TimelinePayload::Collaboration(ref collaboration)
+                if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+                    && collaboration.status == ToolCallStatus::Completed
+        ));
+        assert_eq!(
+            payload
+                .runtime_attachment_snapshot(&session_id, RuntimeAttachmentStatus::Ready)
+                .unwrap()
+                .active_background_work_count,
+            1
+        );
+        assert_eq!(
+            backend
+                .sweep(idle_now, &[])
+                .await
+                .unwrap()
+                .attachments_removed,
+            0
+        );
+
+        // Detaching the attachment closes remaining active background work as stopped.
+        client.detach_attachment(handle.fence()).await;
+        let ProviderSessionEvent::Event(stopped_event) = receiver
+            .try_recv()
+            .expect("attachment teardown must close active background work")
+        else {
+            panic!("expected a stopped collaboration event");
+        };
+        assert!(matches!(
+            stopped_event.payload,
+            vibex_core::TimelinePayload::Collaboration(ref collaboration)
+                if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+                    && collaboration.status == ToolCallStatus::Failed
+        ));
+        assert!(!payload.active_work_snapshot().background_work);
+        assert!(payload.config_is_idle());
     }
 
     #[tokio::test]

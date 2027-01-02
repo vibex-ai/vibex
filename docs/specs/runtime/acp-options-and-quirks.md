@@ -828,3 +828,86 @@ stderr retryable error -> show correlated retry state
 
 The bridge restores a bounded provider-neutral turn lifecycle while keeping the
 non-standard stderr dependency isolated to the OpenCode profile.
+
+## Scenario: ACP Background Work Lifecycle
+
+### 1. Scope / Trigger
+
+An ACP turn may finish while an Agent-owned child or background task is still
+running. The attachment must remain alive, and every client must see that work
+as active until an explicit terminal event arrives.
+
+### 2. Signatures
+
+```text
+decode_background_work(notification, attachment) -> Option<BackgroundWorkUpdate>
+BackgroundWorkRegistry::apply(update, compatibility_identity) -> Option<NormalizedAgentEvent>
+BackgroundWorkRegistry::stop_all(compatibility_identity) -> Vec<NormalizedAgentEvent>
+```
+
+### 3. Contracts
+
+- Keep the active registry on the fenced ACP attachment. Native task identity
+  never crosses a binding or activation generation and is never persisted as a
+  provider-native id.
+- Normalize explicit child-session lifecycle, `subagent_update` state,
+  explicit background tool-call state and adapter task events into the existing
+  `background_task` collaboration payload. Repeated starts become progress;
+  only a recorded active item may emit its terminal state. Coalesce child
+  session ids and aliased async-task ids onto one stable correlation id so
+  launcher tool calls and child lifecycle streams do not duplicate or strand
+  active rows.
+- Advertise an Agent-specific lifecycle capability only to that Agent
+  (`_meta["opencode/child-session-updates"]` for OpenCode, `subagents` for
+  Codex). Ignore unknown methods, malformed states, unrelated root-session
+  events and unrecognized lifecycle strings without guessing a task state.
+  Codex's standard child-session support and background-task updates remain
+  separate normalized lifecycle sources.
+- Active background work blocks idle sweep, warm-process eviction and session
+  configuration changes, and contributes to the live attachment count.
+- A completed parent prompt does not settle or hide active background work.
+  Timeline collaboration events reach desktop, mobile and TUI through the
+  existing session event path; the TUI derives its task band from that same
+  timeline projection.
+- Process loss or attachment detach closes remaining active rows as stopped.
+  An interrupted foreground turn alone does not stop background work.
+- Bound registry entries, native identifiers and display strings; do not put a
+  task's command line or child session id in summaries or diagnostics.
+
+### 4. Validation & Error Matrix
+
+- Wrong root session -> no registry or timeline change.
+- Unknown state, malformed update or duplicate terminal event -> ignore.
+- Duplicate active update -> progress for the existing correlation id.
+- Registry capacity reached -> reject only the new item; preserve existing
+  holds and rows.
+- Attachment stop or process crash -> emit terminal updates for all active
+  items before dropping the session event sink.
+
+### 5. Good/Base/Bad Cases
+
+- Good: the main prompt ends, two child sessions remain active, both keep the
+  attachment resident and appear in the background-work band until completion.
+- Base: an Agent that uses only a synchronous foreground tool call continues
+  through the ordinary turn lifecycle without a synthetic background row.
+- Bad: infer completion from `end_turn`, an absent child update, process
+  inactivity or a guessed child session id.
+
+### 6. Tests Required
+
+- Decoder tests cover OpenCode child updates, generic ACP subagent state,
+  background tool-call metadata, DeepSeek lifecycle markers and unknown states.
+- Registry tests cover duplicate starts, progress, terminal transitions,
+  per-root isolation, bounded capacity and attachment-stop cleanup.
+- Runtime tests verify the OpenCode-only initialize capability, runtime hold,
+  idle/configuration sweep exclusion, event delivery and attachment teardown.
+- Surface tests verify the collaboration count follows the live timeline and
+  returns to zero at terminal status.
+
+### 7. Wrong vs Correct
+
+```text
+Wrong: session/prompt ends -> mark session idle -> let idle sweep stop ACP
+Correct: child lifecycle remains active -> retain fenced attachment -> publish
+         normalized collaboration progress -> release only on terminal state
+```

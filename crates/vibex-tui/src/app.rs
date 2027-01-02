@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use vibex_backend::DomainCapabilities;
 use vibex_backend::{BackendCapabilitySnapshot, BackendFacade, BackendOperation, BackendResult};
 use vibex_core::{AgentSession, AgentSessionState, RemoteDeviceDetail, VibexSessionId};
-use vibex_desktop_model::{SidebarState, TimelineRow};
+use vibex_desktop_model::{SidebarState, TimelineRow, active_collaborations};
 use vibex_ui::shell::{CompactNavigation, GlobalDestination, SessionDestination, ShellKind};
 use vibex_ui::{AgentWorkflowController, ManagementWorkflowController};
 
@@ -5705,9 +5705,13 @@ impl App {
 
     /// How much background work the session is running.
     pub fn background_task_count(&self) -> usize {
-        // The runtime does not yet publish a background-task list to this
-        // client, so the honest answer is zero rather than a guess.
-        0
+        if !self.page_owns_session() {
+            return 0;
+        }
+        active_collaborations(&self.agent.state.timeline.items)
+            .iter()
+            .filter(|task| task.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION)
+            .count()
     }
 
     /// The session's current plan, as the last plan-shaped block reported it.
@@ -12039,6 +12043,70 @@ mod tests {
             block_from_row(&untimed, vibex_ui::locale::Locale::En).timestamp_ms,
             None
         );
+    }
+
+    #[test]
+    fn background_task_band_counts_only_running_background_collaborations() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = settings_app(&directory.path().join("vibex-ui-state.json"));
+        let session_id = vibex_core::VibexSessionId::new();
+        let item = |sequence, action: &str, correlation: &str, status| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms: sequence,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::Collaboration,
+            correlation_id: None,
+            provider_correlation_id: Some(correlation.to_string()),
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::Collaboration(vibex_core::CollaborationPayload {
+                action: action.to_string(),
+                status,
+                summary: "Background work".to_string(),
+                agent_label: Some("Subagent".to_string()),
+                delegation_id: None,
+                child_session_id: None,
+                raw_extension: None,
+            }),
+        };
+        app.agent.state.timeline.items = vec![
+            item(
+                1,
+                vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION,
+                "background-child-1",
+                vibex_core::ToolCallStatus::Started,
+            ),
+            item(
+                2,
+                "delegate",
+                "foreground-delegate-1",
+                vibex_core::ToolCallStatus::Started,
+            ),
+        ];
+        // A new-session draft owns no live session, so its task band stays hidden.
+        assert_eq!(app.background_task_count(), 0);
+
+        app.page = Page::Agent;
+        assert_eq!(app.background_task_count(), 1);
+
+        app.agent.state.timeline.items = vec![
+            item(
+                1,
+                vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION,
+                "background-child-1",
+                vibex_core::ToolCallStatus::Started,
+            ),
+            item(
+                2,
+                vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION,
+                "background-child-1",
+                vibex_core::ToolCallStatus::Completed,
+            ),
+        ];
+        assert_eq!(app.background_task_count(), 0);
     }
 
     #[test]
