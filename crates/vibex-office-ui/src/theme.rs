@@ -5,8 +5,8 @@
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{
     COMPACT_BREAKPOINT, FLOATING_BOTTOM_CLEARANCE, FLOATING_EDGE_INSET, LEFT_ISLAND_W, NshTheme,
-    RIGHT_ISLAND_W, SpatialWorkbenchTheme, WORKBENCH_STATUS_BAR_H, WORKBENCH_SUBHEADER_H,
-    WORKBENCH_TOOLBAR_H, with_alpha,
+    NshThemePalette, RIGHT_ISLAND_W, SpatialWorkbenchTheme, WORKBENCH_STATUS_BAR_H,
+    WORKBENCH_SUBHEADER_H, WORKBENCH_TOOLBAR_H, with_alpha,
 };
 
 use crate::bridge::{OfficeMetafileBackdrop, OfficeUiSnapshot};
@@ -56,8 +56,11 @@ pub struct OfficeTheme {
 
 impl OfficeTheme {
     pub fn from_snapshot(snap: &OfficeUiSnapshot) -> Self {
-        let spatial =
-            SpatialWorkbenchTheme::from_palette_or_mode(snap.theme_palette, snap.dark_mode);
+        Self::from_palette_or_mode(snap.theme_palette, snap.dark_mode)
+    }
+
+    pub fn from_palette_or_mode(theme_palette: Option<NshThemePalette>, dark_mode: bool) -> Self {
+        let spatial = SpatialWorkbenchTheme::from_palette_or_mode(theme_palette, dark_mode);
         let base = spatial.base;
 
         // Document print pages and slides preserve authored light print fidelity while

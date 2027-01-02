@@ -454,9 +454,11 @@ fn render_left_sheet_capsule(
 
     let mut outer = floating_pod_shell(theme).child(tabs_well);
 
-    if let Some(vp) = snap.xlsx_viewport.as_ref()
-        && let Some(stats) = vp.selection_stats.as_ref()
-        && stats.non_empty_count > 1
+    if let Some(stats) = snap.xlsx_selection_stats.as_ref().or_else(|| {
+        snap.xlsx_viewport
+            .as_ref()
+            .and_then(|vp| vp.selection_stats.as_ref())
+    }) && stats.non_empty_count > 1
     {
         let summary = match (stats.sum, stats.average) {
             (Some(sum), Some(avg)) if stats.numeric_count >= 2 => format!(

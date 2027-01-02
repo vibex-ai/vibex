@@ -266,6 +266,7 @@ pub struct OfficeUiSnapshot {
     pub git_diff_tab: OfficeGitDiffTab,
 
     pub selection: Option<OfficeActiveSelection>,
+    pub xlsx_selection_stats: Option<OfficeSelectionStats>,
     pub reveal_request: Option<(u64, String)>,
     pub h_scroll_request: Option<(u64, f32)>,
     pub selected_proposal_id: Option<OfficeProposalId>,
@@ -318,6 +319,7 @@ impl Default for OfficeUiSnapshot {
             metafile_backdrop: OfficeMetafileBackdrop::Checkerboard,
             git_diff_tab: OfficeGitDiffTab::Semantic,
             selection: None,
+            xlsx_selection_stats: None,
             reveal_request: None,
             h_scroll_request: None,
             selected_proposal_id: None,
@@ -440,7 +442,7 @@ impl OfficeUiSnapshot {
     }
 }
 
-fn anchors_overlap(a: &str, b: &str) -> bool {
+pub(crate) fn anchors_overlap(a: &str, b: &str) -> bool {
     a == b
         || a.strip_prefix(b)
             .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('!'))

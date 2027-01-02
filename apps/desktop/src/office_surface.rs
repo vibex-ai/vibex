@@ -31,11 +31,12 @@ use vibex_core::{
     OfficeFormatSummary, OfficeGitDiffSummary, OfficeMetafilePayload, OfficeOutlinePage,
     OfficeProposalDecision, OfficeProposalDiffRender, OfficeProposalId, OfficeProposalStatus,
     OfficeReadContentRequest, OfficeReadContentResponse, OfficeRenderTarget, OfficeRenderedImage,
-    OfficeSaveReceipt, OfficeSearchPage, OfficeSessionId, OfficeSheetViewport, OfficeVerifyReport,
-    OpenOfficeSessionRequest, ReadOfficeMetafileRequest, ReadOfficeOutlineRequest,
-    ReadXlsxViewportRequest, RenderOfficePageRequest, RenderOfficeProposalDiffRequest,
-    SaveOfficeDocumentRequest, SearchOfficeDocumentRequest, StepOfficeHistoryRequest,
-    UnlockOfficeTemplateRequest, WorkspaceId, clamp_xlsx_viewport_dimensions,
+    OfficeSaveReceipt, OfficeSearchPage, OfficeSelectionStats, OfficeSessionId,
+    OfficeSheetViewport, OfficeVerifyReport, OpenOfficeSessionRequest, ReadOfficeMetafileRequest,
+    ReadOfficeOutlineRequest, ReadXlsxViewportRequest, RenderOfficePageRequest,
+    RenderOfficeProposalDiffRequest, SaveOfficeDocumentRequest, SearchOfficeDocumentRequest,
+    StepOfficeHistoryRequest, UnlockOfficeTemplateRequest, WorkspaceId,
+    clamp_xlsx_viewport_dimensions,
 };
 use vibex_desktop_model::{
     DEFAULT_EDITOR_AUTOSAVE_DELAY_MS, EditorAutosaveMode, clamp_editor_autosave_delay_ms,
@@ -697,6 +698,7 @@ pub struct OfficeSurface {
     git_diff: Option<PtrEqArc<OfficeGitDiffSummary>>,
     git_base_pages: PtrEqArc<[OfficeRenderedPageEntry]>,
     review_notes: Vec<OfficeReviewNote>,
+    review_notes_arc: PtrEqArc<[OfficeReviewNote]>,
     next_review_note_id: u32,
 
     active_page_or_slide: usize,
@@ -715,6 +717,7 @@ pub struct OfficeSurface {
     git_diff_tab: OfficeGitDiffTab,
 
     selection: Option<OfficeActiveSelection>,
+    xlsx_selection_stats: Option<OfficeSelectionStats>,
     reveal_serial: u64,
     reveal_request: Option<(u64, String)>,
     h_scroll_serial: u64,
@@ -872,6 +875,7 @@ impl OfficeSurface {
             git_diff: None,
             git_base_pages: PtrEqArc::from_arc(Arc::from([])),
             review_notes: Vec::new(),
+            review_notes_arc: PtrEqArc::from_arc(Arc::from([])),
             next_review_note_id: 1,
             active_page_or_slide: 0,
             active_sheet_index: 0,
@@ -888,6 +892,7 @@ impl OfficeSurface {
             metafile_backdrop: OfficeMetafileBackdrop::Checkerboard,
             git_diff_tab: OfficeGitDiffTab::Semantic,
             selection: None,
+            xlsx_selection_stats: None,
             reveal_serial: 0,
             reveal_request: None,
             h_scroll_serial: 0,
@@ -1469,7 +1474,15 @@ impl OfficeSurface {
             .xlsx_viewport
             .as_ref()
             .is_some_and(|vp| vp.auto_filter_range.is_some());
-        self.xlsx_viewport = bundle.xlsx_viewport.map(PtrEqArc::new);
+        let mut xlsx_viewport = bundle.xlsx_viewport;
+        self.xlsx_selection_stats = xlsx_viewport.as_mut().and_then(|vp| {
+            vp.selection_stats.take().or_else(|| {
+                self.selection
+                    .as_ref()
+                    .and_then(|sel| compute_viewport_selection_stats(vp, &sel.anchor))
+            })
+        });
+        self.xlsx_viewport = xlsx_viewport.map(PtrEqArc::new);
         self.metafile = bundle.metafile.map(PtrEqArc::new);
         self.selected_proposal_id = bundle.selected_proposal_id;
         self.active_proposal_diff = bundle.proposal_diff.map(PtrEqArc::new);
@@ -1583,6 +1596,7 @@ impl OfficeSurface {
         self.outline = None;
         self.rendered_pages = PtrEqArc::from_arc(Arc::from([]));
         self.xlsx_viewport = None;
+        self.xlsx_selection_stats = None;
         self.metafile = None;
         self.search_results = None;
         self.active_proposal_diff = None;
@@ -1680,12 +1694,17 @@ impl OfficeSurface {
                         page_or_slide: Some(self.active_page_or_slide),
                         sheet_index: Some(self.active_sheet_index),
                     });
+                    self.sync_review_notes_arc();
                     self.review_drawer_open = true;
                     self.mark_dirty(cx);
                 }
             }
             OfficeUiCommand::RemoveReviewNote(note_id) => {
+                let prev_len = self.review_notes.len();
                 self.review_notes.retain(|n| n.id != note_id);
+                if self.review_notes.len() != prev_len {
+                    self.sync_review_notes_arc();
+                }
                 self.mark_dirty(cx);
             }
             OfficeUiCommand::DispatchReviewNotesToChat {
@@ -1801,6 +1820,7 @@ impl OfficeSurface {
             }
             OfficeUiCommand::SelectSheet(sheet_index) => {
                 self.active_sheet_index = sheet_index;
+                self.xlsx_selection_stats = None;
                 self.fetch_xlsx_viewport(
                     sheet_index,
                     0,
@@ -1877,10 +1897,9 @@ impl OfficeSurface {
                 ) {
                     if let Some(vp_arc) = self.xlsx_viewport.as_ref() {
                         if let Some(stats) = compute_viewport_selection_stats(vp_arc, &anchor) {
-                            let mut next_vp = (**vp_arc).clone();
-                            next_vp.selection_stats = Some(stats);
-                            self.xlsx_viewport = Some(PtrEqArc::new(next_vp));
+                            self.xlsx_selection_stats = Some(stats);
                         } else if anchor.contains(':') {
+                            self.xlsx_selection_stats = None;
                             self.fetch_xlsx_viewport(
                                 self.active_sheet_index,
                                 vp_arc.row_start,
@@ -1890,7 +1909,11 @@ impl OfficeSurface {
                                 Some(anchor),
                                 cx,
                             );
+                        } else {
+                            self.xlsx_selection_stats = None;
                         }
+                    } else {
+                        self.xlsx_selection_stats = None;
                     }
                 } else if seeded_raw.is_none()
                     && editable
@@ -1905,6 +1928,7 @@ impl OfficeSurface {
             }
             OfficeUiCommand::ClearSelection => {
                 self.selection = None;
+                self.xlsx_selection_stats = None;
                 self.mark_dirty(cx);
             }
             OfficeUiCommand::QuoteSelectionToChat { anchor } => {
@@ -2255,12 +2279,12 @@ impl OfficeSurface {
             let _ = entity.update(cx, |this, cx| match outcome {
                 Ok(mut viewport) => {
                     if this.active_sheet_index == viewport.sheet_index {
-                        if viewport.selection_stats.is_none()
-                            && let Some(sel) = this.selection.as_ref()
-                        {
-                            viewport.selection_stats =
-                                compute_viewport_selection_stats(&viewport, &sel.anchor);
-                        }
+                        let stats = viewport.selection_stats.take().or_else(|| {
+                            this.selection.as_ref().and_then(|sel| {
+                                compute_viewport_selection_stats(&viewport, &sel.anchor)
+                            })
+                        });
+                        this.xlsx_selection_stats = stats;
                         if let Some(sel) = this.selection.as_mut()
                             && let Some((r, c)) = parse_a1_cell_zero_based(
                                 sel.anchor.split(':').next().unwrap_or(&sel.anchor),
@@ -2905,12 +2929,12 @@ impl OfficeSurface {
                             }
                             if let Some(mut vp) = patch.next_xlsx_viewport {
                                 this.auto_filter_enabled = vp.auto_filter_range.is_some();
-                                if vp.selection_stats.is_none()
-                                    && let Some(sel) = this.selection.as_ref()
-                                {
-                                    vp.selection_stats =
-                                        compute_viewport_selection_stats(&vp, &sel.anchor);
-                                }
+                                this.xlsx_selection_stats =
+                                    vp.selection_stats.take().or_else(|| {
+                                        this.selection.as_ref().and_then(|sel| {
+                                            compute_viewport_selection_stats(&vp, &sel.anchor)
+                                        })
+                                    });
                                 this.xlsx_viewport = Some(PtrEqArc::new(vp));
                             }
 
@@ -2953,6 +2977,7 @@ impl OfficeSurface {
         self.external_disk_conflict = false;
         self.edit_refusal = None;
         self.selection = None;
+        self.xlsx_selection_stats = None;
         self.busy = true;
         self.display_title = match kind {
             OfficeCreateKind::Docx => "Untitled.docx".to_owned(),
@@ -2962,7 +2987,10 @@ impl OfficeSurface {
         self.request_path = None;
         self.local_path = None;
         self.navigator_user_toggled = false;
-        self.review_notes.clear();
+        if !self.review_notes.is_empty() {
+            self.review_notes.clear();
+            self.sync_review_notes_arc();
+        }
         self.mark_dirty(cx);
 
         let previous_session = self.active_session_id.take();
@@ -3447,6 +3475,10 @@ impl OfficeSurface {
         .detach();
     }
 
+    fn sync_review_notes_arc(&mut self) {
+        self.review_notes_arc = PtrEqArc::from_arc(Arc::from(self.review_notes.as_slice()));
+    }
+
     fn build_snapshot(&self, revision: u64, cx: &Context<Self>) -> Arc<OfficeUiSnapshot> {
         let reduced_motion = crate::motion::reduced_motion(cx);
         let appearance = current_nsh_appearance(reduced_motion, cx);
@@ -3478,7 +3510,7 @@ impl OfficeSurface {
             active_proposal_diff: self.active_proposal_diff.clone(),
             git_diff: self.git_diff.clone(),
             git_base_pages: self.git_base_pages.clone(),
-            review_notes: PtrEqArc::from_arc(Arc::from(self.review_notes.as_slice())),
+            review_notes: self.review_notes_arc.clone(),
             active_page_or_slide: self.active_page_or_slide,
             active_sheet_index: self.active_sheet_index,
             zoom_percent: self.zoom_percent,
@@ -3493,6 +3525,7 @@ impl OfficeSurface {
             metafile_backdrop: self.metafile_backdrop,
             git_diff_tab: self.git_diff_tab,
             selection: self.selection.clone(),
+            xlsx_selection_stats: self.xlsx_selection_stats.clone(),
             reveal_request: self.reveal_request.clone(),
             h_scroll_request: self.h_scroll_request,
             selected_proposal_id: self.selected_proposal_id.clone(),

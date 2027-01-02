@@ -34,14 +34,15 @@ use nsh_core::{
     prelude::*,
 };
 use vibex_core::{
-    OfficeCellValueKind, OfficeEditOperation, OfficeSheetViewport, clamp_xlsx_viewport_dimensions,
+    OfficeCellValueKind, OfficeDocumentSnapshot, OfficeEditOperation, OfficeProposalStatus,
+    OfficeSheetViewport, clamp_xlsx_viewport_dimensions,
 };
-use vibex_nsh_ui::{empty_state, icon_btn, icons, primary_btn};
+use vibex_nsh_ui::{NshThemePalette, empty_state, icon_btn, icons, primary_btn};
 
 use crate::{
     bridge::{
-        OfficeBridge, OfficeInteractionMode, OfficeUiCommand, OfficeUiSnapshot,
-        parse_a1_cell_zero_based, parse_a1_range_zero_based,
+        OfficeBridge, OfficeInteractionMode, OfficeReviewNote, OfficeUiCommand, OfficeUiSnapshot,
+        PtrEqArc, anchors_overlap, parse_a1_cell_zero_based, parse_a1_range_zero_based,
     },
     docx_stage::{flow_review_badge, mini_bar_btn},
     status_bar::OfficeDockPopover,
@@ -304,18 +305,56 @@ impl PartialEq for PreparedViewportGrid {
     }
 }
 
+/// O(1)-comparable projection of [`OfficeUiSnapshot`] containing only the
+/// fields read by [`prepare_grid_from_inputs`].
+///
+/// High-frequency non-structural updates (`selection`, `xlsx_selection_stats`,
+/// `navigator_open`, `review_drawer_open`, `status_notice`, `busy`, etc.) keep
+/// `PreparedGridInputs` equal via `PtrEqArc` pointer identity, allowing the
+/// reactive memo graph to skip full grid rebuilds and downstream `DataTable`
+/// invalidations completely.
+#[derive(Clone, PartialEq)]
+struct PreparedGridInputs {
+    document: Option<PtrEqArc<OfficeDocumentSnapshot>>,
+    xlsx_viewport: Option<PtrEqArc<OfficeSheetViewport>>,
+    review_notes: PtrEqArc<[OfficeReviewNote]>,
+    zoom_percent: u16,
+    interaction_mode: OfficeInteractionMode,
+    dark_mode: bool,
+    theme_palette: Option<NshThemePalette>,
+}
+
+impl PreparedGridInputs {
+    fn from_snapshot(snap: &OfficeUiSnapshot) -> Self {
+        Self {
+            document: snap.document.clone(),
+            xlsx_viewport: snap.xlsx_viewport.clone(),
+            review_notes: snap.review_notes.clone(),
+            zoom_percent: snap.zoom_percent,
+            interaction_mode: snap.interaction_mode,
+            dark_mode: snap.dark_mode,
+            theme_palette: snap.theme_palette,
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewportGrid> {
-    let doc = snap.document.as_ref()?;
-    let vp: &OfficeSheetViewport = snap.xlsx_viewport.as_ref()?;
-    let theme = OfficeTheme::from_snapshot(snap);
+    prepare_grid_from_inputs(&PreparedGridInputs::from_snapshot(snap))
+}
+
+fn prepare_grid_from_inputs(inputs: &PreparedGridInputs) -> Option<PreparedViewportGrid> {
+    let doc = inputs.document.as_ref()?;
+    let vp: &OfficeSheetViewport = inputs.xlsx_viewport.as_ref()?;
+    let theme = OfficeTheme::from_palette_or_mode(inputs.theme_palette, inputs.dark_mode);
     let base = theme.base;
-    let zoom_scale = (snap.zoom_percent.clamp(70, 200) as f32) / 100.0;
+    let zoom_scale = (inputs.zoom_percent.clamp(70, 200) as f32) / 100.0;
     let col_count = vp.col_count.clamp(1, 64);
     let row_count_window = vp.row_count.clamp(1, 250);
     let total_rows = vp.total_rows.max(vp.row_start + row_count_window).max(60);
     let total_cols = vp.total_cols.max(vp.col_start + col_count).max(26);
     let editable_doc = doc.access_mode.allows_in_place_save();
-    let can_edit = snap.effective_interaction_mode() == OfficeInteractionMode::Edit && editable_doc;
+    let can_edit = inputs.interaction_mode == OfficeInteractionMode::Edit && editable_doc;
 
     let row_mapping = Arc::new(VisibleRowMapping::new(
         total_rows,
@@ -415,6 +454,13 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         .map(|lc| non_empty_votes[lc] > 0 && numeric_votes[lc] * 2 >= non_empty_votes[lc])
         .collect();
 
+    let has_any_pending_proposals = doc
+        .proposals
+        .iter()
+        .any(|p| p.status == OfficeProposalStatus::Pending);
+    let has_any_review_notes = !inputs.review_notes.is_empty();
+    let check_anchors = has_any_pending_proposals || has_any_review_notes;
+
     let mut cell_classes: Vec<DataTableCellClass> = Vec::new();
     for cell in &vp.cells {
         if cell.col < vp.col_start {
@@ -431,10 +477,33 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
             continue;
         }
 
-        let a1 = format!("{}{}", col_index_to_letters(cell.col), cell.row + 1);
-        let full_anchor = format!("{}!{a1}", vp.sheet_name);
-        let has_pending = snap.anchor_has_pending_proposal(&full_anchor);
-        let note_num = snap.review_note_number_for_anchor(&full_anchor);
+        let (has_pending, note_num) = if check_anchors {
+            let full_anchor = format!(
+                "{}!{}{}",
+                vp.sheet_name,
+                col_index_to_letters(cell.col),
+                cell.row + 1
+            );
+            let has_pending = has_any_pending_proposals
+                && doc.proposals.iter().any(|p| {
+                    p.status == OfficeProposalStatus::Pending
+                        && p.hunks
+                            .iter()
+                            .any(|h| anchors_overlap(&h.anchor, &full_anchor))
+                });
+            let note_num = if has_any_review_notes {
+                inputs
+                    .review_notes
+                    .iter()
+                    .position(|n| anchors_overlap(&n.anchor, &full_anchor))
+                    .map(|idx| idx + 1)
+            } else {
+                None
+            };
+            (has_pending, note_num)
+        } else {
+            (false, None)
+        };
         let has_comment = cell.comment.is_some();
         let has_validation = cell.validation_options.is_some();
 
@@ -1825,10 +1894,8 @@ pub fn render_persistent_xlsx_stage(
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
-    let prepared = computed(move || {
-        let snap = effective_snap.get();
-        prepare_grid_from_snapshot(&snap)
-    });
+    let grid_inputs = computed(move || PreparedGridInputs::from_snapshot(&effective_snap.get()));
+    let prepared = computed(move || grid_inputs.with(prepare_grid_from_inputs));
     let has_viewport = computed(move || prepared.with(Option::is_some));
     let active_cell_edit = signal(None::<ActiveCellEdit>);
     let edit_serial_counter = signal(0_u64);
@@ -5434,13 +5501,13 @@ pub fn col_index_to_letters(mut index: u32) -> String {
 #[cfg(test)]
 mod tests {
     use vibex_core::{
-        OfficeAccessMode, OfficeDocumentSnapshot, OfficeEngineFamily, OfficeFormatSummary,
-        OfficeProposalChangeHunk, OfficeProposalId, OfficeProposalStatus, OfficeProposalSummary,
-        OfficeSessionId, OfficeVariantRole, OfficeViewportCell, OfficeXlsxSummary,
+        OfficeAccessMode, OfficeEngineFamily, OfficeFormatSummary, OfficeProposalChangeHunk,
+        OfficeProposalId, OfficeProposalSummary, OfficeSelectionStats, OfficeSessionId,
+        OfficeVariantRole, OfficeViewportCell, OfficeXlsxSummary,
     };
 
     use super::*;
-    use crate::bridge::{OfficeReviewNote, PtrEqArc};
+    use crate::bridge::OfficeActiveSelection;
 
     fn sample_cell(
         row: u32,
@@ -6299,5 +6366,203 @@ mod tests {
                 .get(&(0, 1))
                 .is_some_and(|b| b.has_validation)
         );
+    }
+
+    #[test]
+    fn prepared_grid_inputs_skips_rebuilds_on_selection_stats_drawer_and_notice_changes() {
+        let vp = OfficeSheetViewport {
+            doc_version: "v5".to_owned(),
+            sheet_index: 0,
+            sheet_name: "Budget".to_owned(),
+            row_start: 0,
+            col_start: 0,
+            row_count: 10,
+            col_count: 4,
+            total_rows: 100,
+            total_cols: 10,
+            frozen_rows: 1,
+            frozen_cols: 0,
+            column_widths_pt: vec![100.0; 4],
+            row_heights_pt: vec![24.0; 10],
+            charts: Vec::new(),
+            selection_stats: None,
+            hidden_rows: Vec::new(),
+            hidden_cols: Vec::new(),
+            auto_filter_range: None,
+            active_column_filter: None,
+            cells: vec![sample_cell(0, 0, OfficeCellValueKind::Number, "100")],
+        };
+        let doc_arc = PtrEqArc::new(sample_doc(Vec::new()));
+        let vp_arc = PtrEqArc::new(vp.clone());
+        let notes_arc: PtrEqArc<[OfficeReviewNote]> = PtrEqArc::from_arc(Arc::from([]));
+
+        let base_snap = OfficeUiSnapshot {
+            revision: 1,
+            dark_mode: true,
+            theme_palette: Some(NshThemePalette::default_for_mode(true)),
+            zoom_percent: 100,
+            interaction_mode: OfficeInteractionMode::Edit,
+            document: Some(doc_arc.clone()),
+            xlsx_viewport: Some(vp_arc.clone()),
+            review_notes: notes_arc.clone(),
+            ..OfficeUiSnapshot::default()
+        };
+        let base_inputs = PreparedGridInputs::from_snapshot(&base_snap);
+
+        // Non-structural high-frequency changes (selection, stats, drawers, notices, busy)
+        // must compare strictly equal when PtrEqArc pointers are shared.
+        let mut selection_mut = base_snap.clone();
+        selection_mut.revision = 2;
+        selection_mut.selection = Some(OfficeActiveSelection {
+            anchor: "Budget!B2:D5".to_owned(),
+            label: "B2:D5".to_owned(),
+            formula_or_raw: Some("=SUM(A1:A5)".to_owned()),
+            editable: true,
+        });
+        selection_mut.xlsx_selection_stats = Some(OfficeSelectionStats {
+            non_empty_count: 4,
+            numeric_count: 4,
+            sum: Some(400.0),
+            average: Some(100.0),
+            min: Some(100.0),
+            max: Some(100.0),
+        });
+        selection_mut.navigator_open = !base_snap.navigator_open;
+        selection_mut.review_drawer_open = !base_snap.review_drawer_open;
+        selection_mut.status_notice = Some("Copied 4 cells".to_owned());
+        selection_mut.busy = true;
+        assert!(
+            PreparedGridInputs::from_snapshot(&selection_mut) == base_inputs,
+            "selection, stats, drawer toggle, and notice updates must not invalidate grid inputs"
+        );
+
+        // Structural / visual input changes must compare unequal.
+        let mut new_vp_snap = base_snap.clone();
+        new_vp_snap.xlsx_viewport = Some(PtrEqArc::new(vp));
+        assert!(PreparedGridInputs::from_snapshot(&new_vp_snap) != base_inputs);
+
+        let mut new_doc_snap = base_snap.clone();
+        new_doc_snap.document = Some(PtrEqArc::new(sample_doc(Vec::new())));
+        assert!(PreparedGridInputs::from_snapshot(&new_doc_snap) != base_inputs);
+
+        let mut new_notes_snap = base_snap.clone();
+        new_notes_snap.review_notes = PtrEqArc::from_arc(Arc::from(vec![OfficeReviewNote {
+            id: 1,
+            anchor: "Budget!A1".to_owned(),
+            target_label: "A1".to_owned(),
+            text: "Check".to_owned(),
+            page_or_slide: None,
+            sheet_index: Some(0),
+        }]));
+        assert!(PreparedGridInputs::from_snapshot(&new_notes_snap) != base_inputs);
+
+        let mut zoom_snap = base_snap.clone();
+        zoom_snap.zoom_percent = 125;
+        assert!(PreparedGridInputs::from_snapshot(&zoom_snap) != base_inputs);
+
+        let mut mode_snap = base_snap.clone();
+        mode_snap.interaction_mode = OfficeInteractionMode::Read;
+        assert!(PreparedGridInputs::from_snapshot(&mode_snap) != base_inputs);
+
+        let mut dark_snap = base_snap.clone();
+        dark_snap.dark_mode = false;
+        assert!(PreparedGridInputs::from_snapshot(&dark_snap) != base_inputs);
+
+        let mut palette_snap = base_snap.clone();
+        palette_snap.theme_palette = Some(NshThemePalette::default_for_mode(false));
+        assert!(PreparedGridInputs::from_snapshot(&palette_snap) != base_inputs);
+    }
+
+    #[test]
+    fn prepare_grid_anchor_fast_path_matches_pending_proposals_and_review_notes_accurately() {
+        let vp = OfficeSheetViewport {
+            doc_version: "v6".to_owned(),
+            sheet_index: 0,
+            sheet_name: "Summary".to_owned(),
+            row_start: 0,
+            col_start: 0,
+            row_count: 4,
+            col_count: 3,
+            total_rows: 4,
+            total_cols: 3,
+            frozen_rows: 0,
+            frozen_cols: 0,
+            column_widths_pt: vec![100.0; 3],
+            row_heights_pt: vec![24.0; 4],
+            charts: Vec::new(),
+            selection_stats: None,
+            hidden_rows: Vec::new(),
+            hidden_cols: Vec::new(),
+            auto_filter_range: None,
+            active_column_filter: None,
+            cells: vec![
+                sample_cell(0, 0, OfficeCellValueKind::Text, "A1"),
+                sample_cell(0, 1, OfficeCellValueKind::Text, "B1"),
+                sample_cell(1, 2, OfficeCellValueKind::Number, "42"),
+            ],
+        };
+
+        // 1. Only non-pending (Accepted) proposals and 0 review notes -> fast path produces no badges.
+        let accepted_proposal = OfficeProposalSummary {
+            proposal_id: OfficeProposalId::new(),
+            author: "Agent".to_owned(),
+            note: None,
+            status: OfficeProposalStatus::Accepted,
+            base_version: "v6".to_owned(),
+            hunks: vec![OfficeProposalChangeHunk {
+                anchor: "Summary!A1".to_owned(),
+                before_excerpt: "A1".to_owned(),
+                after_excerpt: "A1-done".to_owned(),
+            }],
+            recalculated_cells: 0,
+            verify_report: None,
+        };
+        let empty_badge_snap = OfficeUiSnapshot {
+            document: Some(PtrEqArc::new(sample_doc(vec![accepted_proposal]))),
+            xlsx_viewport: Some(PtrEqArc::new(vp.clone())),
+            ..OfficeUiSnapshot::default()
+        };
+        let clean_grid = prepare_grid_from_snapshot(&empty_badge_snap).expect("clean grid");
+        assert_eq!(clean_grid.badge_cols, vec![false, false, false]);
+        assert!(clean_grid.badge_map.is_empty());
+
+        // 2. Pending proposal on A1 + review note #1 on C2 resolve accurately on their exact cells.
+        let pending_proposal = OfficeProposalSummary {
+            proposal_id: OfficeProposalId::new(),
+            author: "Agent".to_owned(),
+            note: Some("Fix A1".to_owned()),
+            status: OfficeProposalStatus::Pending,
+            base_version: "v6".to_owned(),
+            hunks: vec![OfficeProposalChangeHunk {
+                anchor: "Summary!A1".to_owned(),
+                before_excerpt: "A1".to_owned(),
+                after_excerpt: "A1-new".to_owned(),
+            }],
+            recalculated_cells: 0,
+            verify_report: None,
+        };
+        let note = OfficeReviewNote {
+            id: 7,
+            anchor: "Summary!C2".to_owned(),
+            target_label: "C2".to_owned(),
+            text: "Audit".to_owned(),
+            page_or_slide: None,
+            sheet_index: Some(0),
+        };
+        let annotated_snap = OfficeUiSnapshot {
+            document: Some(PtrEqArc::new(sample_doc(vec![pending_proposal]))),
+            xlsx_viewport: Some(PtrEqArc::new(vp)),
+            review_notes: PtrEqArc::from_arc(Arc::from(vec![note])),
+            ..OfficeUiSnapshot::default()
+        };
+        let annotated_grid = prepare_grid_from_snapshot(&annotated_snap).expect("annotated grid");
+        assert_eq!(annotated_grid.badge_cols, vec![true, false, true]);
+        let a1_badge = annotated_grid.badge_map.get(&(0, 0)).expect("A1 badge");
+        assert!(a1_badge.has_pending);
+        assert_eq!(a1_badge.note_num, None);
+        let c2_badge = annotated_grid.badge_map.get(&(1, 2)).expect("C2 badge");
+        assert!(!c2_badge.has_pending);
+        assert_eq!(c2_badge.note_num, Some(1));
+        assert!(!annotated_grid.badge_map.contains_key(&(0, 1)));
     }
 }
