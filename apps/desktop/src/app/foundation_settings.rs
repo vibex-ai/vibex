@@ -8010,7 +8010,10 @@ impl VibexWorkbench {
                     && self.onboarding.welcome_showcase_hovered.is_none()
             }
         };
-        let should_run = self.onboarding.open && on_welcome && !cx.reduce_motion();
+        let should_run = self.onboarding.open
+            && on_welcome
+            && !cx.reduce_motion()
+            && self.onboarding.renderer == crate::onboarding_nsh::OnboardingRenderer::Gpui;
         if !should_run {
             self.onboarding.welcome_carousel_task = None;
             return;

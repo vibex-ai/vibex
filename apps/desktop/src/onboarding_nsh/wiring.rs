@@ -714,13 +714,22 @@ mod tests {
     #[test]
     fn stage_metrics_adapt_between_split_and_compact_viewports() {
         let wide = NshStageMetrics::for_viewport(1280.0, 820.0, 38.0);
-        assert!(wide.show_showcase);
-        assert!(wide.showcase_width >= 356.0);
-        assert!(wide.content_width >= 480.0);
+        assert!(wide.show_step_rail);
+        assert!(wide.step_rail_width >= 196.0);
+        assert!(wide.content_width >= 720.0);
 
         let narrow = NshStageMetrics::for_viewport(760.0, 680.0, 38.0);
-        assert!(!narrow.show_showcase);
-        assert_eq!(narrow.showcase_width, 0.0);
-        assert!(narrow.stage_width <= 580.0);
+        assert!(!narrow.show_step_rail);
+        assert_eq!(narrow.step_rail_width, 0.0);
+        assert!(narrow.stage_width <= 760.0);
+        assert!(narrow.content_width >= 500.0);
+
+        let minimum = NshStageMetrics::for_viewport(360.0, 620.0, 38.0);
+        assert!(!minimum.show_step_rail);
+        assert!(minimum.content_width >= 280.0);
+
+        let split = NshStageMetrics::for_viewport(920.0, 680.0, 38.0);
+        assert!(split.show_step_rail);
+        assert!(split.content_width >= 550.0);
     }
 }

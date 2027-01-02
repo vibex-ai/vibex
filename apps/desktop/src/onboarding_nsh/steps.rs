@@ -85,6 +85,7 @@ fn render_step_heading(
 pub(crate) fn render_welcome_step(
     snap: &OnboardingNshSnapshot,
     metrics: NshStageMetrics,
+    ui: OnboardingUiSignals,
     avatar_clock: AvatarLiveClock,
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
@@ -191,11 +192,19 @@ pub(crate) fn render_welcome_step(
         let mut row = view().w_full().flex_row().items_stretch().gap(px(9.0));
         for (tab, icon, title, subtitle) in chunk {
             let tab = *tab;
-            let active = metrics.show_showcase && snap.welcome_tab == tab;
+            let active =
+                metrics.show_step_rail && ui.showcase_open.get() && snap.welcome_tab == tab;
             let b_click = bridge.clone();
-            let b_enter = bridge.clone();
-            let b_leave = bridge.clone();
-
+            let icon_bg = if active {
+                primary_wash(theme, 0.16, 0.09)
+            } else {
+                theme.tile_surface
+            };
+            let icon_fg = if active {
+                theme.primary
+            } else {
+                theme.fg_secondary
+            };
             let card_bg = if active {
                 primary_tint(theme.card_surface, theme, 0.11, 0.055)
             } else {
@@ -206,16 +215,6 @@ pub(crate) fn render_welcome_step(
                 primary_border(theme, 0.46, 0.42)
             } else {
                 with_alpha(theme.canvas_bg, 0.0)
-            };
-            let icon_bg = if active {
-                primary_wash(theme, 0.16, 0.09)
-            } else {
-                theme.tile_surface
-            };
-            let icon_fg = if active {
-                theme.primary
-            } else {
-                theme.fg_secondary
             };
 
             let leading_visual: AnyElement = if tab == WelcomeShowcaseTab::BotSpace {
@@ -242,11 +241,7 @@ pub(crate) fn render_welcome_step(
                     .flex_shrink_0()
                     .bg(icon_bg)
                     .border_1()
-                    .border_color(if active {
-                        primary_border(theme, 0.24, 0.18)
-                    } else {
-                        theme.tile_border
-                    })
+                    .border_color(theme.tile_border)
                     .items_center()
                     .justify_center()
                     .child(svg(icon.clone()).size(px(13.5)).text_color(icon_fg))
@@ -254,16 +249,11 @@ pub(crate) fn render_welcome_step(
             };
 
             let card = button()
-                .on_press(move || b_click.send(OnboardingNshCommand::SelectWelcomeTab(tab)))
-                .on_mouse_enter(move |_: &MouseEvent| {
-                    b_enter.send(OnboardingNshCommand::HoverWelcomeTab { tab, hovered: true });
+                .on_press(move || {
+                    ui.showcase_open.set(true);
+                    b_click.send(OnboardingNshCommand::SelectWelcomeTab(tab));
                 })
-                .on_mouse_leave(move |_: &MouseEvent| {
-                    b_leave.send(OnboardingNshCommand::HoverWelcomeTab {
-                        tab,
-                        hovered: false,
-                    });
-                })
+                .selected(active)
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_col()
@@ -352,7 +342,7 @@ pub(crate) fn render_welcome_step(
         )
         .child(grid);
 
-    if !metrics.show_showcase {
+    if !metrics.show_step_rail {
         col = col.child(
             view()
                 .w_full()
@@ -2617,7 +2607,7 @@ pub(crate) fn render_launchpad_step(
         ))
         .child(cards);
 
-    if !metrics.show_showcase {
+    if !metrics.show_step_rail {
         root = root.child(render_compact_summary_chips(snap, theme, bridge));
     }
 

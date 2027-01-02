@@ -50,9 +50,9 @@ use vibex_ui::bot_avatar::gallery_preset_by_id;
 use crate::app::TITLE_BAR_HEIGHT;
 use crate::onboarding::{self, OnboardingAgentStatus, WelcomeShowcaseSurface};
 
-const SPLIT_STAGE_BREAKPOINT: f32 = 880.0;
-const STAGE_SPLIT_MAX_WIDTH: f32 = 1080.0;
-const STAGE_COMPACT_MAX_WIDTH: f32 = 580.0;
+const SPLIT_STAGE_BREAKPOINT: f32 = 920.0;
+const STAGE_SPLIT_MAX_WIDTH: f32 = 1120.0;
+const STAGE_COMPACT_MAX_WIDTH: f32 = 760.0;
 const STAGE_MAX_HEIGHT: f32 = 684.0;
 const STAGE_MIN_HEIGHT: f32 = 340.0;
 
@@ -575,6 +575,7 @@ pub(crate) struct OnboardingUiSignals {
     pub palette_search: Signal<String>,
     pub show_all_agents: Signal<bool>,
     pub agent_search: Signal<String>,
+    pub showcase_open: Signal<bool>,
     pub selected_capability: Signal<OnboardingCapabilityId>,
     pub bot_showcase_preset: Signal<usize>,
     pub proxy_modal_open: Signal<bool>,
@@ -593,6 +594,7 @@ impl OnboardingUiSignals {
             palette_search: signal(String::new()),
             show_all_agents: signal(false),
             agent_search: signal(String::new()),
+            showcase_open: signal(false),
             selected_capability: signal(OnboardingCapabilityId::BotSpace),
             bot_showcase_preset: signal(0),
             proxy_modal_open: signal(false),
@@ -630,24 +632,24 @@ pub(crate) struct NshStageMetrics {
     pub outer_pad_y: f32,
     pub stage_width: f32,
     pub stage_height: f32,
-    pub show_showcase: bool,
-    pub showcase_width: f32,
+    pub show_step_rail: bool,
+    pub step_rail_width: f32,
     pub pane_pad_x: f32,
     pub content_width: f32,
 }
 
 impl NshStageMetrics {
     pub fn for_viewport(vw: f32, vh: f32, title_bar_h: f32) -> Self {
-        let show_showcase = vw >= SPLIT_STAGE_BREAKPOINT;
+        let show_step_rail = vw >= SPLIT_STAGE_BREAKPOINT;
         let outer_pad_x = if vw < 600.0 {
             16.0
-        } else if show_showcase {
+        } else if show_step_rail {
             32.0
         } else {
             24.0
         };
         let outer_pad_y = if vh < 700.0 { 14.0 } else { 26.0 };
-        let max_w = if show_showcase {
+        let max_w = if show_step_rail {
             STAGE_SPLIT_MAX_WIDTH
         } else {
             STAGE_COMPACT_MAX_WIDTH
@@ -655,22 +657,21 @@ impl NshStageMetrics {
         let stage_width = (vw - outer_pad_x * 2.0).clamp(280.0, max_w);
         let avail_h = (vh - title_bar_h - outer_pad_y * 2.0).max(STAGE_MIN_HEIGHT);
         let stage_height = avail_h.min(STAGE_MAX_HEIGHT);
-        let showcase_width = if show_showcase {
-            (stage_width * 0.46).clamp(384.0, 496.0)
+        let step_rail_width = if show_step_rail {
+            (stage_width * 0.22).clamp(196.0, 232.0)
         } else {
             0.0
         };
         let pane_pad_x = if vw < 540.0 { 20.0 } else { 34.0 };
-        let left_width = stage_width - showcase_width;
-        let content_width = (left_width - pane_pad_x * 2.0).max(220.0);
+        let content_width = (stage_width - step_rail_width - pane_pad_x * 2.0).max(220.0);
 
         Self {
             outer_pad_x,
             outer_pad_y,
             stage_width,
             stage_height,
-            show_showcase,
-            showcase_width,
+            show_step_rail,
+            step_rail_width,
             pane_pad_x,
             content_width,
         }
@@ -887,10 +888,26 @@ fn render_wizard_stage(
     showcase_motion: Motion,
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
-    let header = render_stepper_header(snap, theme, bridge.clone());
+    let preview_available = metrics.show_step_rail && metrics.content_width >= 720.0;
+    let show_showcase = preview_available && ui.showcase_open.get();
+    let showcase_width = if show_showcase {
+        (metrics.content_width * 0.40).clamp(332.0, 404.0)
+    } else {
+        0.0
+    };
+    let content_width = metrics.content_width - showcase_width;
+    let content_padding = if show_showcase {
+        24.0
+    } else {
+        metrics.pane_pad_x
+    };
+    let step_rail = render_stepper_header(snap, metrics, theme, bridge.clone());
+    let compact_progress = render_compact_progress(snap, theme, bridge.clone());
+    let top_bar =
+        render_wizard_top_bar(snap, metrics, preview_available, ui, theme, bridge.clone());
     let body_content = match snap.step {
         OnboardingNshStep::Welcome => {
-            steps::render_welcome_step(snap, metrics, avatar_clock, theme, bridge.clone())
+            steps::render_welcome_step(snap, metrics, ui, avatar_clock, theme, bridge.clone())
         }
         OnboardingNshStep::Appearance => {
             steps::render_appearance_step(snap, metrics, ui, theme, bridge.clone())
@@ -903,7 +920,7 @@ fn render_wizard_stage(
             steps::render_launchpad_step(snap, metrics, theme, bridge.clone())
         }
     };
-    let footer = render_wizard_footer(snap, ui, theme, bridge.clone());
+    let footer = render_wizard_footer(snap, theme, bridge.clone());
 
     let stage_bg = theme.canvas_bg;
     let stage_border = with_alpha(theme.fg, if theme.dark { 0.095 } else { 0.105 });
@@ -913,50 +930,38 @@ fn render_wizard_stage(
         if theme.dark { 0.30 } else { 0.42 },
     );
 
-    let center_vertically = matches!(
-        snap.step,
-        OnboardingNshStep::Welcome | OnboardingNshStep::Launchpad
-    );
-    let mut scroll_inner = view()
+    let scroll_inner = view()
         .w_full()
-        .min_h(px((metrics.stage_height - 134.0).max(180.0)))
         .flex_col()
-        .px(px(metrics.pane_pad_x))
-        .pt(px(if center_vertically { 10.0 } else { 8.0 }))
-        .pb(px(16.0))
+        .px(px(content_padding))
+        .max_w(px(content_width))
+        .pt(px(24.0))
+        .pb(px(30.0))
         .bind_motion(&body_motion)
         .child(body_content);
-    if center_vertically {
-        scroll_inner = scroll_inner.justify_center();
-    }
 
-    let left_pane = view()
+    let content_pane = view()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
         .flex_col()
+        .child(view().w_full().flex_shrink_0().child(top_bar))
+        .when(!metrics.show_step_rail, |pane| pane.child(compact_progress))
         .child(
-            view()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(metrics.pane_pad_x))
-                .pt(px(22.0))
-                .pb(px(12.0))
-                .child(header),
-        )
-        .child(
-            scroll()
-                .w_full()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(scroll_inner),
+            scroll().w_full().flex_1().min_h(px(0.0)).child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .justify_center()
+                    .child(scroll_inner),
+            ),
         )
         .child(
             view()
                 .w_full()
                 .flex_shrink_0()
                 .px(px(metrics.pane_pad_x))
-                .py(px(14.0))
+                .py(px(12.0))
                 .bg(footer_bg)
                 .border_t_1()
                 .border_color(theme.divider_border)
@@ -976,20 +981,21 @@ fn render_wizard_stage(
         .shadow_lg()
         .overflow_hidden()
         .flex_row()
-        .bind_motion(&stage_motion)
-        .child(left_pane);
-
-    if metrics.show_showcase {
-        let showcase_pane = showcases::render_showcase_pane(
+        .bind_motion(&stage_motion);
+    if metrics.show_step_rail {
+        stage = stage.child(step_rail);
+    }
+    stage = stage.child(content_pane);
+    if show_showcase {
+        stage = stage.child(showcases::render_showcase_pane(
             snap,
-            metrics.showcase_width,
+            showcase_width,
             ui,
             avatar_clock,
             theme,
             showcase_motion,
             bridge,
-        );
-        stage = stage.child(showcase_pane);
+        ));
     }
 
     // Whisper-thin top inner specular rim in dark mode for crisp architectural depth.
@@ -1009,134 +1015,382 @@ fn render_wizard_stage(
     stage.into_element()
 }
 
-/// Architectural step progress rail paired with quiet interactive step labels
-/// and a restrained top-right Skip action (uses `theme.primary`, never blue).
+/// Quiet, persistent step navigation with distinct complete and active states.
 fn render_stepper_header(
     snap: &OnboardingNshSnapshot,
+    metrics: NshStageMetrics,
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
-    let active_step = snap.step;
-    let compact = snap.viewport_width_px < 600;
+    let rail = view()
+        .w(px(metrics.step_rail_width))
+        .h_full()
+        .flex_shrink_0()
+        .px(px(16.0))
+        .py(px(22.0))
+        .bg(mix_hsla(
+            theme.canvas_bg,
+            theme.surface_card,
+            if theme.dark { 0.55 } else { 0.72 },
+        ))
+        .border_r_1()
+        .border_color(theme.divider_border)
+        .flex_col()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .pb(px(20.0))
+                .child(
+                    svg(icons::vibex_mark())
+                        .size(px(25.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            text("Vibex")
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr("SETUP GUIDE", "新手引导", "新手引導"))
+                                .text_size(px(9.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg_muted),
+                        ),
+                ),
+        )
+        .child(
+            text(locale.tr("YOUR WORKSPACE", "设置工作区", "設定工作區"))
+                .w_full()
+                .px(px(10.0))
+                .pb(px(8.0))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted),
+        );
 
-    let mut rail = view().flex_row().items_center().gap(px(4.0));
+    let mut rail = rail.flex_col().gap(px(4.0));
     for candidate in OnboardingNshStep::ALL {
-        let is_active = candidate == active_step;
-        let is_done = candidate < active_step;
-        let b_jump = bridge.clone();
-
-        let bar_color = if is_active {
+        let is_active = candidate == snap.step;
+        let is_done = candidate < snap.step;
+        let step_label = candidate.short_label(locale);
+        let step_description = match candidate {
+            OnboardingNshStep::Welcome => {
+                locale.tr("A quick introduction", "快速了解 Vibex", "快速認識 Vibex")
+            }
+            OnboardingNshStep::Appearance => {
+                locale.tr("Theme and layout", "主题与布局", "主題與版面")
+            }
+            OnboardingNshStep::Agents => {
+                locale.tr("Connect your tools", "连接编程 Agent", "連接程式 Agent")
+            }
+            OnboardingNshStep::Capabilities => locale.tr(
+                "Choose what to enable",
+                "选择要启用的能力",
+                "選擇要啟用的功能",
+            ),
+            OnboardingNshStep::Launchpad => {
+                locale.tr("Pick a starting point", "选择起始工作区", "選擇起始工作區")
+            }
+        };
+        let label_color = if is_active {
+            theme.fg
+        } else {
+            theme.fg_secondary
+        };
+        let indicator_bg = if is_active {
             theme.primary
         } else if is_done {
-            with_alpha(theme.fg, if theme.dark { 0.42 } else { 0.36 })
+            primary_tint(theme.surface_tile, theme, 0.22, 0.12)
         } else {
-            with_alpha(theme.fg, if theme.dark { 0.14 } else { 0.13 })
+            theme.surface_tile
         };
-
-        let bar_w = if compact {
-            if is_active { 24.0 } else { 14.0 }
-        } else if is_active {
-            18.0
+        let indicator_fg = if is_active {
+            vibex_nsh_ui::contrast_fg(theme.primary)
+        } else if is_done {
+            theme.primary
         } else {
-            10.0
+            theme.fg_muted
         };
-
-        let mut step_btn = button()
-            .on_press(move || b_jump.send(OnboardingNshCommand::SetStep(candidate)))
+        let b_step = bridge.clone();
+        let mut item = button()
+            .key(format!("onboarding-step-{}", candidate.index()))
+            .role(AccessibilityRole::Tab)
+            .selected(is_active)
+            .on_press(move || b_step.send(OnboardingNshCommand::SetStep(candidate)))
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(8.0))
+            .py(px(9.0))
+            .rounded(px(9.0))
+            .bg(if is_active {
+                theme.surface_active
+            } else {
+                with_alpha(theme.canvas_bg, 0.0)
+            })
             .flex_row()
             .items_center()
-            .gap(px(5.5))
-            .h(px(26.0))
-            .px(px(if compact { 4.0 } else { 6.0 }))
-            .rounded(px(6.5))
+            .gap(px(10.0))
             .transition_colors()
-            .duration(120.0)
+            .duration(110.0)
             .ease_out()
-            .hover(move |s| s.bg(theme.surface_hover))
-            .child(view().w(px(bar_w)).h(px(3.0)).rounded_full().bg(bar_color));
-
-        if is_active || !compact {
-            step_btn = step_btn.child(
-                text(candidate.short_label(locale))
-                    .text_size(px(11.5))
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
+            .hover(move |style| {
+                if is_active {
+                    style
+                } else {
+                    style.bg(theme.surface_hover)
+                }
+            })
+            .child(
+                view()
+                    .size(px(25.0))
+                    .rounded(px(8.0))
+                    .bg(indicator_bg)
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(if is_done {
+                        svg(icons::check())
+                            .size(px(13.0))
+                            .text_color(indicator_fg)
+                            .into_element()
                     } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if is_active {
-                        theme.fg
-                    } else if is_done {
-                        theme.fg_secondary
-                    } else {
-                        with_alpha(theme.fg_muted, 0.78)
+                        text(format!("{}", candidate.index() + 1))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(indicator_fg)
+                            .into_element()
                     }),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        text(step_label)
+                            .w_full()
+                            .text_size(px(12.0))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(label_color)
+                            .truncate(),
+                    )
+                    .child(
+                        text(step_description)
+                            .w_full()
+                            .text_size(px(10.0))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    ),
             );
+        if is_active {
+            item = item
+                .border_1()
+                .border_color(primary_border(theme, 0.28, 0.23));
         }
-
-        rail = rail.child(step_btn);
+        rail = rail.child(item);
     }
 
-    let b_skip = bridge;
-    let skip_label = if snap.reentry {
-        locale.tr("Close", "关闭", "關閉")
-    } else {
-        locale.tr("Skip", "跳过", "略過")
-    };
+    rail = rail.child(view().flex_1().min_h(px(0.0)));
+    rail = rail.child(
+        view()
+            .w_full()
+            .pt(px(12.0))
+            .border_t_1()
+            .border_color(theme.divider_border)
+            .child(
+                text(locale.tr(
+                    "You can change everything later in Settings.",
+                    "所有选项之后都可以在设置中调整。",
+                    "所有選項之後都可以在設定中調整。",
+                ))
+                .w_full()
+                .text_size(px(10.5))
+                .line_height(px(15.0))
+                .text_color(theme.fg_muted),
+            ),
+    );
 
-    view()
-        .w_full()
-        .min_h(px(28.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(rail)
-        .child(ghost_btn(
-            skip_label,
-            None,
-            false,
-            false,
-            26.0,
-            theme,
-            move || b_skip.send(OnboardingNshCommand::Dismiss),
-        ))
-        .into_element()
+    rail.into_element()
 }
 
-/// Pinned footer navigation rail with upward language picker on Step 1 and
-/// forward/back progression controls across Steps 2..5.
-fn render_wizard_footer(
+fn render_wizard_top_bar(
     snap: &OnboardingNshSnapshot,
+    metrics: NshStageMetrics,
+    preview_available: bool,
     ui: OnboardingUiSignals,
     theme: NshTheme,
     bridge: Arc<OnboardingNshBridge>,
 ) -> AnyElement {
-    let locale = snap.locale;
+    let locale_picker = render_language_popover_picker(snap, ui, theme, bridge.clone());
+    let close_label = if snap.reentry {
+        snap.locale.tr("Close", "关闭", "關閉")
+    } else {
+        snap.locale.tr("Skip setup", "跳过引导", "略過引導")
+    };
+    let skip = ghost_btn(close_label, None, false, false, 31.0, theme, move || {
+        bridge.send(OnboardingNshCommand::Dismiss);
+    });
+    let preview_toggle = if preview_available {
+        let is_open = ui.showcase_open.get();
+        let label = if is_open {
+            snap.locale.tr("Hide preview", "收起预览", "收起預覽")
+        } else {
+            snap.locale.tr("Preview", "产品预览", "產品預覽")
+        };
+        let icon = if is_open {
+            icons::eye_off()
+        } else {
+            icons::eye()
+        };
+        let on_press = move || ui.showcase_open.set(!ui.showcase_open.get_untracked());
+        ghost_btn(label, Some(icon), is_open, false, 31.0, theme, on_press)
+    } else {
+        view().size(px(0.0)).into_element()
+    };
 
-    if snap.step == OnboardingNshStep::Welcome {
-        let lang_picker = render_language_popover_picker(snap, ui, theme, bridge.clone());
-        let b_start = bridge;
-        return view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(lang_picker)
-            .child(forward_primary_btn(
-                locale.tr("Get started", "开始配置", "開始設定"),
-                theme,
-                move || b_start.send(OnboardingNshCommand::SetStep(OnboardingNshStep::Appearance)),
-            ))
-            .into_element();
+    view()
+        .w_full()
+        .h(px(57.0))
+        .flex_shrink_0()
+        .px(px(if metrics.show_step_rail { 14.0 } else { 12.0 }))
+        .border_b_1()
+        .border_color(theme.divider_border)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            text(snap.locale.tr("SETUP GUIDE", "新手引导", "新手引導"))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.0))
+                .child(preview_toggle)
+                .child(locale_picker)
+                .child(skip),
+        )
+        .into_element()
+}
+
+fn render_compact_progress(
+    snap: &OnboardingNshSnapshot,
+    theme: NshTheme,
+    bridge: Arc<OnboardingNshBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let current_step = snap.step;
+    let step_label = current_step.short_label(locale);
+    let mut segments = view().w_full().flex_row().items_center().gap(px(5.0));
+
+    for candidate in OnboardingNshStep::ALL {
+        let is_active = candidate == current_step;
+        let is_done = candidate < current_step;
+        let color = if is_active {
+            theme.primary
+        } else if is_done {
+            theme.fg_secondary
+        } else {
+            theme.divider_border
+        };
+        let b_step = bridge.clone();
+        segments = segments.child(
+            button()
+                .key(format!("onboarding-progress-{}", candidate.index()))
+                .role(AccessibilityRole::Tab)
+                .selected(is_active)
+                .accessibility_label(locale.tr_fmt(
+                    "Go to {step}",
+                    "前往：{step}",
+                    "前往：{step}",
+                    &[("step", candidate.short_label(locale).to_string())],
+                ))
+                .on_press(move || b_step.send(OnboardingNshCommand::SetStep(candidate)))
+                .h(px(22.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .items_center()
+                .justify_center()
+                .child(view().w_full().h(px(3.0)).rounded_full().bg(color)),
+        );
     }
 
-    let prev = snap.step.previous();
-    let next = snap.step.next();
+    view()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(20.0))
+        .pt(px(14.0))
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(step_label)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            text(locale.tr_fmt(
+                                "Step {current} of {total}",
+                                "第 {current} 步，共 {total} 步",
+                                "第 {current} 步，共 {total} 步",
+                                &[
+                                    ("current", (current_step.index() + 1).to_string()),
+                                    ("total", OnboardingNshStep::ALL.len().to_string()),
+                                ],
+                            ))
+                            .text_size(px(10.5))
+                            .tabular_nums()
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(segments),
+        )
+        .into_element()
+}
+
+/// Pinned navigation commits each step without obscuring the preferences.
+fn render_wizard_footer(
+    snap: &OnboardingNshSnapshot,
+    theme: NshTheme,
+    bridge: Arc<OnboardingNshBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let current = snap.step;
+    let prev = current.previous();
     let b_back = bridge.clone();
-    let left_slot: AnyElement = if let Some(prev_step) = prev {
+    let back: AnyElement = if let Some(previous) = prev {
         ghost_btn(
             locale.tr("Back", "上一步", "上一步"),
             Some(icons::chevron_left()),
@@ -1144,40 +1398,45 @@ fn render_wizard_footer(
             false,
             32.0,
             theme,
-            move || b_back.send(OnboardingNshCommand::SetStep(prev_step)),
+            move || b_back.send(OnboardingNshCommand::SetStep(previous)),
         )
     } else {
         view().size(px(0.0)).into_element()
     };
 
-    let step_counter = text(format!(
-        "{} / {}",
-        snap.step.index() + 1,
-        OnboardingNshStep::ALL.len()
+    let counter = text(locale.tr_fmt(
+        "{current} of {total}",
+        "{current} / {total}",
+        "{current} / {total}",
+        &[
+            ("current", (current.index() + 1).to_string()),
+            ("total", OnboardingNshStep::ALL.len().to_string()),
+        ],
     ))
-    .text_size(px(11.5))
-    .font_weight(FontWeight::MEDIUM)
+    .text_size(px(11.0))
     .tabular_nums()
     .text_color(theme.fg_muted);
 
     let b_next = bridge;
-    let right_slot: AnyElement = match next {
-        Some(next_step) => forward_primary_btn(
-            locale.tr("Continue", "继续", "繼續"),
-            theme,
-            move || b_next.send(OnboardingNshCommand::SetStep(next_step)),
-        ),
-        None => {
-            let launch_target = snap.launch_target;
-            let finish_label = if snap.reentry {
-                locale.tr("Done", "完成", "完成")
-            } else {
-                locale.tr("Start using Vibex", "开始使用 Vibex", "開始使用 Vibex")
-            };
-            forward_primary_btn(finish_label, theme, move || {
-                b_next.send(OnboardingNshCommand::Complete { launch_target });
-            })
-        }
+    let next = if let Some(next_step) = current.next() {
+        let label = if current == OnboardingNshStep::Welcome {
+            locale.tr("Get started", "开始设置", "開始設定")
+        } else {
+            locale.tr("Continue", "继续", "繼續")
+        };
+        forward_primary_btn(label, theme, move || {
+            b_next.send(OnboardingNshCommand::SetStep(next_step));
+        })
+    } else {
+        let launch_target = snap.launch_target;
+        let label = if snap.reentry {
+            locale.tr("Done", "完成", "完成")
+        } else {
+            locale.tr("Start using Vibex", "开始使用 Vibex", "開始使用 Vibex")
+        };
+        forward_primary_btn(label, theme, move || {
+            b_next.send(OnboardingNshCommand::Complete { launch_target });
+        })
     };
 
     view()
@@ -1185,10 +1444,10 @@ fn render_wizard_footer(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
-        .child(left_slot)
-        .child(step_counter)
-        .child(right_slot)
+        .gap(px(12.0))
+        .child(back)
+        .child(counter)
+        .child(next)
         .into_element()
 }
 
@@ -1197,40 +1456,40 @@ fn forward_primary_btn(
     theme: NshTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let fg = vibex_nsh_ui::contrast_fg(theme.primary);
-    let hover = mix_hsla(theme.primary, fg, 0.10);
+    let foreground = vibex_nsh_ui::contrast_fg(theme.primary);
+    let hover = mix_hsla(theme.primary, foreground, 0.10);
     button()
         .on_press(on_press)
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(6.0))
+        .gap(px(7.0))
         .h(px(34.0))
-        .px(px(15.0))
+        .px(px(14.0))
         .rounded(px(9.0))
         .flex_shrink_0()
         .bg(theme.primary)
         .transition_all()
         .duration(120.0)
         .ease_bezier(0.2, 0.0, 0.0, 1.0)
-        .hover(move |s| s.bg(hover))
-        .active(|s| s.scale(0.97).opacity(0.90))
+        .hover(move |style| style.bg(hover))
+        .active(|style| style.scale(0.97).opacity(0.90))
         .child(
             text(label)
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg),
+                .text_color(foreground),
         )
         .child(
             svg(arrow_right_icon())
                 .size(px(13.5))
                 .flex_shrink_0()
-                .text_color(fg),
+                .text_color(foreground),
         )
         .into_element()
 }
 
-pub(crate) fn arrow_right_icon() -> ImageSrc {
+fn arrow_right_icon() -> ImageSrc {
     ImageSrc::svg_markup(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>"#,
     )
