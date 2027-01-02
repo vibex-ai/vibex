@@ -2014,4 +2014,236 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn switching_bot_after_capsule_paint_patch_keeps_floating_capsule_visible() {
+        use std::{collections::HashMap, sync::Arc};
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, NodeId, Points, Size, TextEngine, TextLayout,
+            element::{EngineContext, Root},
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, TimelineItem, TimelineItemId,
+            TimelineItemKind, TimelinePayload, TimelinePayloadDepth, TimelineRedactionState,
+            TimelineSource, UserMessagePayload, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::bridge::{BotSpaceBridge, BotSpaceSnapshot, BotSpaceViewTarget};
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => {
+                        let lines = (natural_w / max).ceil().max(1.0);
+                        Size {
+                            width: Points(max),
+                            height: Points(lines * 20.0),
+                        }
+                    }
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+
+            fn layout(&self, _prepared: &usize, _size: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_a = BotId::parse("bot_local_a").unwrap();
+        let bot_b = BotId::parse("bot_remote_b").unwrap();
+        let sid_a = VibexSessionId::new();
+        let sid_b = VibexSessionId::new();
+
+        let make_status = |id: BotId, name: &str, sid: VibexSessionId| BotStatusSnapshot {
+            bot: BotRecord {
+                id,
+                slug: name.to_ascii_lowercase(),
+                name: name.to_string(),
+                description: String::new(),
+                backing_kind: Default::default(),
+                cloud_assistant_account_id: None,
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "remote".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        };
+
+        let make_user_msg = |sid: &VibexSessionId, seq: i64, body: &str| TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: sid.clone(),
+            sequence: seq,
+            timestamp_ms: 1_000 + seq,
+            source: TimelineSource::User,
+            kind: TimelineItemKind::UserMessage,
+            payload: TimelinePayload::UserMessage(UserMessagePayload {
+                text: body.into(),
+                ..Default::default()
+            }),
+            payload_depth: TimelinePayloadDepth::Summary,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            correlation_id: None,
+            provider_correlation_id: None,
+        };
+
+        #[derive(Default)]
+        struct MountedTree {
+            parents: HashMap<NodeId, NodeId>,
+            opacities: HashMap<NodeId, f32>,
+            texts: HashMap<NodeId, String>,
+        }
+
+        impl MountedTree {
+            fn apply_commit(&mut self, core: &mut Core<SimpleTextEngine>) {
+                for _ in 0..3 {
+                    core.run_component_tasks();
+                    let Some(batch) = core.commit() else {
+                        continue;
+                    };
+                    for item in batch.items {
+                        match item {
+                            MountItem::Create { id, .. } => {
+                                self.opacities.insert(id, 1.0);
+                            }
+                            MountItem::Insert { parent, child, .. } => {
+                                self.parents.insert(child, parent);
+                            }
+                            MountItem::Remove { id } => {
+                                self.parents.remove(&id);
+                            }
+                            MountItem::Delete { id } => {
+                                self.parents.remove(&id);
+                                self.opacities.remove(&id);
+                                self.texts.remove(&id);
+                            }
+                            MountItem::ViewStyle { id, style } => {
+                                self.opacities.insert(id, style.opacity);
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                self.texts.insert(id, text.text.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            fn effective_opacity_of_text(&self, needle: &str) -> Option<f32> {
+                let (&text_id, _) = self.texts.iter().find(|(_, t)| t.as_str() == needle)?;
+                let mut opacity = self.opacities.get(&text_id).copied().unwrap_or(1.0);
+                let mut cur = text_id;
+                while let Some(&parent) = self.parents.get(&cur) {
+                    opacity *= self.opacities.get(&parent).copied().unwrap_or(1.0);
+                    cur = parent;
+                }
+                Some(opacity)
+            }
+        }
+
+        // Step 1: Open Local Bot A with messages so its top floating capsule
+        // mounts visible (`opacity == 1.0`).
+        let mut snap = BotSpaceSnapshot {
+            revision: 1,
+            target: BotSpaceViewTarget::Bot(bot_a.clone()),
+            statuses: vec![make_status(bot_a.clone(), "LocalBotA", sid_a.clone())],
+            direct_timeline: vec![make_user_msg(&sid_a, 1, "hello local")].into(),
+            ..BotSpaceSnapshot::default()
+        };
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+        let _ctx = EngineContext::default().with(bridge.clone()).enter();
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(700.0),
+            },
+        );
+        let root = Root::new::<BotMainRoot>(|| ());
+        core.mount_root(&root);
+        let mut tree = MountedTree::default();
+        tree.apply_commit(&mut core);
+        assert_eq!(
+            tree.effective_opacity_of_text("LocalBotA"),
+            Some(1.0),
+            "initial Bot A floating capsule must be fully visible"
+        );
+
+        // Step 2: Simulate an intermediate frame where Bot A's capsule fades to
+        // `opacity == 0.0` via reactive paint-only patching (for example a
+        // transient empty state or hidden capsule before switching Bots).
+        snap.revision = 2;
+        snap.direct_timeline = Vec::new().into();
+        snap.direct_timeline_loading = false;
+        bridge.push_snapshot(snap.clone());
+        tree.apply_commit(&mut core);
+
+        // Step 3: Switch to Remote Bot B (first loading, then timeline arrives).
+        snap.revision = 3;
+        snap.target = BotSpaceViewTarget::Bot(bot_b.clone());
+        snap.statuses = vec![make_status(bot_b.clone(), "RemoteBotB", sid_b.clone())];
+        snap.direct_timeline = Vec::new().into();
+        snap.direct_timeline_loading = true;
+        bridge.push_snapshot(snap.clone());
+        tree.apply_commit(&mut core);
+
+        snap.revision = 4;
+        snap.direct_timeline = vec![make_user_msg(&sid_b, 1, "hello remote")].into();
+        snap.direct_timeline_loading = false;
+        bridge.push_snapshot(snap);
+        tree.apply_commit(&mut core);
+
+        assert_eq!(
+            tree.effective_opacity_of_text("RemoteBotB"),
+            Some(1.0),
+            "Remote Bot B's top floating capsule must not stick invisible (opacity 0.0) after switching from a paint-patched Bot A capsule"
+        );
+    }
 }

@@ -246,23 +246,29 @@ fn reconcile_room_interrupt_outcome(
     bot_shell.complete_queue_steer_interrupt(scope_key, still_busy)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_direct_timeline_loading(
     active_session_id: Option<&VibexSessionId>,
     view_session_id: Option<&VibexSessionId>,
     selected_session_id: Option<&VibexSessionId>,
-    has_cached_session_view: bool,
+    has_loaded_cached_session_view: bool,
     agent_loading: bool,
+    timeline_load_in_flight: bool,
+    snapshot_stale_after_switch: bool,
     direct_timeline_is_empty: bool,
 ) -> bool {
     if !direct_timeline_is_empty {
         return false;
     }
+    if snapshot_stale_after_switch {
+        return true;
+    }
     let Some(active_sid) = active_session_id else {
         return false;
     };
     if view_session_id == Some(active_sid) {
-        agent_loading
-    } else if has_cached_session_view {
+        agent_loading || timeline_load_in_flight
+    } else if has_loaded_cached_session_view {
         false
     } else {
         selected_session_id == Some(active_sid) || agent_loading
@@ -1819,7 +1825,14 @@ impl VibexWorkbench {
             direct_timeline_has_older,
             direct_timeline_loading_older,
         ) = if let Some(active_sid) = active_session_id.as_ref() {
-            let has_cached_view = self.session_views.contains_key(active_sid.as_str());
+            let has_loaded_cached_view = self
+                .session_views
+                .get(active_sid.as_str())
+                .is_some_and(|view| view.timeline.session_id.as_ref() == Some(active_sid));
+            let timeline_load_in_flight = self.view_session_id.as_ref() == Some(active_sid)
+                && self.timeline.session_id.as_ref() != Some(active_sid)
+                && (self.timeline_load_updates.upgrade().is_some()
+                    || self.session_group_view_loads.contains(active_sid.as_str()));
             let (timeline_target, has_older, older_in_flight) =
                 if self.view_session_id.as_ref() == Some(active_sid) {
                     (
@@ -1841,14 +1854,26 @@ impl VibexWorkbench {
                 Some(active_sid),
                 self.view_session_id.as_ref(),
                 self.selected_session_id.as_ref(),
-                has_cached_view,
+                has_loaded_cached_view,
                 self.agent_loading,
+                timeline_load_in_flight,
+                self.bot_shell.snapshot_stale_after_switch,
                 items.is_empty(),
             );
             (items, has_ui_surface, loading, has_older, older_in_flight)
         } else {
             let (items, _, _) = caches.direct_timeline.resolve(None);
-            (items, false, false, false, false)
+            let loading = is_direct_timeline_loading(
+                None,
+                self.view_session_id.as_ref(),
+                self.selected_session_id.as_ref(),
+                false,
+                self.agent_loading,
+                false,
+                self.bot_shell.snapshot_stale_after_switch,
+                items.is_empty(),
+            );
+            (items, false, loading, false, false)
         };
 
         let mut ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState> = BTreeMap::new();
@@ -12334,13 +12359,15 @@ mod tests {
 
         // Brand-new Bot with no session yet is genuinely empty, not loading.
         assert!(!super::is_direct_timeline_loading(
-            None, None, None, false, false, true
+            None, None, None, false, false, false, false, true
         ));
         // Non-empty timeline is never loading.
         assert!(!super::is_direct_timeline_loading(
             Some(&sid_a),
             Some(&sid_a),
             Some(&sid_a),
+            true,
+            true,
             true,
             true,
             false
@@ -12352,6 +12379,19 @@ mod tests {
             Some(&sid_a),
             false,
             true,
+            false,
+            false,
+            true
+        ));
+        // Active view whose initial timeline RPC is still in flight IS loading.
+        assert!(super::is_direct_timeline_loading(
+            Some(&sid_a),
+            Some(&sid_a),
+            Some(&sid_a),
+            false,
+            false,
+            true,
+            false,
             true
         ));
         // Active session that finished fetching 0 items is genuinely empty.
@@ -12361,25 +12401,48 @@ mod tests {
             Some(&sid_a),
             false,
             false,
+            false,
+            false,
             true
         ));
-        // Switching to an uncached session whose select_session is in flight IS loading.
+        // Switching to an uncached (or unloaded placeholder) session whose
+        // select_session is in flight IS loading.
         assert!(super::is_direct_timeline_loading(
             Some(&sid_b),
             Some(&sid_a),
             Some(&sid_b),
             false,
             false,
+            false,
+            false,
             true
         ));
-        // Switching to a cached session with 0 items is genuinely empty (not loading).
+        // Switching to a loaded cached session with 0 items is genuinely empty.
         assert!(!super::is_direct_timeline_loading(
             Some(&sid_b),
             Some(&sid_a),
             Some(&sid_b),
             true,
             false,
+            false,
+            false,
             true
+        ));
+        // During a remote/runtime switch before the incoming Bot snapshot
+        // lands, an empty timeline MUST remain in loading state so the empty
+        // hero does not flash and hide the floating capsule.
+        assert!(super::is_direct_timeline_loading(
+            Some(&sid_a),
+            None,
+            None,
+            false,
+            false,
+            false,
+            true,
+            true
+        ));
+        assert!(super::is_direct_timeline_loading(
+            None, None, None, false, false, false, true, true
         ));
     }
 

@@ -5,7 +5,10 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -3943,6 +3946,23 @@ const DIRECT_STREAM_BOTTOM_PADDING_PX: f32 = 18.0;
 /// (`8px top + 68px avatar - 7px overlap + 26px capsule = 95px`) for the
 /// hover/click activity detail popover.
 const CAPSULE_ACTIVITY_POPOVER_TOP_PX: f32 = 95.0;
+
+/// Allocates a unique per-mount key for a chat stage's floating top Bot/Group
+/// capsule.
+///
+/// The floating capsule drives its visibility via reactive paint-only styles
+/// (`.opacity`, `.scale`, `.translate_y`) that take `nsh-core`'s direct
+/// `apply_paint_patch` fast path without rewriting `node.classes`. If a stage
+/// switch reconciles a new stage's capsule onto a previously paint-patched node
+/// whose cached `ClassList` pointer still matches the new initial style
+/// (`opacity: 1.0`), `set_class_list` short-circuits on `Rc::ptr_eq` and leaves
+/// `ViewStyle.opacity` stuck at `0.0` while children remain interactive. Giving
+/// each mounted capsule a fresh key guarantees a clean node on every stage mount.
+fn next_floating_capsule_key(kind: &str, id: &str) -> String {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    format!("bot-floating-capsule:{kind}:{id}:{seq}")
+}
 /// Grace period (ms) before closing the top-capsule activity hover popover
 /// when the pointer travels between the capsule and the detail card.
 const CAPSULE_ACTIVITY_HOVER_LEAVE_GRACE_MS: u64 = 160;
@@ -8383,7 +8403,9 @@ pub fn render_direct_chat_stage(
         });
     }
 
+    let direct_stage_key = format!("direct-chat-stage:{}", bot_id.as_str());
     let floating_capsule = view()
+        .key(next_floating_capsule_key("direct", bot_id.as_str()))
         .absolute()
         .top(px(8.0))
         .left(px(0.0))
@@ -15608,6 +15630,7 @@ pub fn render_direct_chat_stage(
     });
 
     view()
+        .key(direct_stage_key)
         .relative()
         .overflow_hidden()
         .flex_1()
@@ -16039,7 +16062,9 @@ pub fn render_room_chat_stage(
         })
     };
 
+    let room_stage_key = format!("room-chat-stage:{room_id}");
     let floating_capsule = view()
+        .key(next_floating_capsule_key("room", &room_id))
         .absolute()
         .top(px(8.0))
         .left(px(0.0))
@@ -17694,6 +17719,7 @@ pub fn render_room_chat_stage(
     };
 
     view()
+        .key(room_stage_key)
         .relative()
         .overflow_hidden()
         .flex_1()
@@ -19785,6 +19811,8 @@ pub fn render_peer_bot_chat_stage(
     let composer_focused = signal(false);
     let composer_history = stored(ComposerHistoryState::default());
     let seed_key = format!("peer-direct:{instance_id}:{}", remote_bot_id.as_str());
+    let peer_stage_key = format!("peer-chat-stage:{seed_key}");
+    let peer_capsule_key = next_floating_capsule_key("peer", &seed_key);
 
     let meta_memo = {
         let instance_id = instance_id.clone();
@@ -19938,6 +19966,7 @@ pub fn render_peer_bot_chat_stage(
 
     // 1. Floating top live 3D Bot mascot + nameplate capsule (matching Direct Bot chat).
     let floating_capsule = view()
+        .key(peer_capsule_key)
         .absolute()
         .top(px(8.0))
         .left(px(0.0))
@@ -20647,6 +20676,7 @@ pub fn render_peer_bot_chat_stage(
         .child(composer_pill);
 
     view()
+        .key(peer_stage_key)
         .relative()
         .overflow_hidden()
         .flex_1()
