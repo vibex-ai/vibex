@@ -6,7 +6,10 @@
 //! - `SlideWall`: Persistent `Scroll` responsive visual storyboard grid.
 //! - `Presentation`: Full-stage distraction-free presentation playback.
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
@@ -14,7 +17,9 @@ use vibex_core::{
     OfficeDocumentSnapshot, OfficeEditOperation, OfficeEngineFamily, OfficeFormatSummary,
     OfficeHitBox,
 };
-use vibex_nsh_ui::{empty_state, icon_btn, icons, primary_btn, secondary_btn};
+use vibex_nsh_ui::{
+    empty_state, icon_btn, icons, primary_btn, secondary_btn, tonal_tooltip, with_alpha,
+};
 
 use crate::{
     bridge::{
@@ -1592,9 +1597,416 @@ fn render_wall_card(
 // Presentation Theater Mode (`OfficePptxViewLayout::Presentation`)
 // ---------------------------------------------------------------------------
 
-pub fn render_pptx_presentation_stage(
+pub const PRESENTATION_ZOOM_MIN_PCT: u16 = 50;
+pub const PRESENTATION_ZOOM_MAX_PCT: u16 = 250;
+pub const PRESENTATION_ZOOM_STEP_PCT: i32 = 20;
+
+const PRESENTATION_WHEEL_COOLDOWN: Duration = Duration::from_millis(180);
+const PRESENTATION_WHEEL_IDLE_RESET: Duration = Duration::from_millis(280);
+const PRESENTATION_WHEEL_LINE_THRESHOLD: f32 = 0.5;
+const PRESENTATION_WHEEL_POINT_THRESHOLD: f32 = 48.0;
+
+/// Slide display sizing mode inside Presentation Theater (`OfficePptxViewLayout::Presentation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PresentationScaleMode {
+    /// Automatically fits the full slide cleanly inside the theater stage with
+    /// clearance for edge navigation controls and the bottom floating HUD.
+    #[default]
+    Fit,
+    /// Maximizes the slide edge-to-edge within the theater stage while
+    /// preserving its exact aspect ratio (HUD and arrows float above).
+    Fill,
+    /// Explicit scale percentage relative to the `Fit` size (`50%`–`250%`).
+    Custom(u16),
+}
+
+/// Computed slide pixel dimensions and overflow state for Presentation mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresentationSlideLayout {
+    pub width: f32,
+    pub height: f32,
+    pub fit_width: f32,
+    pub fit_height: f32,
+    pub fill_width: f32,
+    pub fill_height: f32,
+    pub effective_percent: u16,
+    pub overflows_viewport: bool,
+}
+
+/// Computes responsive slide geometry in Presentation mode so slides fill the
+/// available theater stage by default (`Fit`), can maximize edge-to-edge (`Fill`),
+/// or zoom cleanly (`50%`–`250%`) with viewport overflow detection.
+pub fn compute_presentation_slide_layout(
+    stage_w: f32,
+    stage_h: f32,
+    page_w_pt: f32,
+    page_h_pt: f32,
+    mode: PresentationScaleMode,
+    compact: bool,
+) -> PresentationSlideLayout {
+    let sw = stage_w.max(320.0);
+    let sh = stage_h.max(240.0);
+    let pw = page_w_pt.max(100.0);
+    let ph = page_h_pt.max(75.0);
+
+    let fit_side = if compact { 20.0 } else { 76.0 };
+    let fit_top = if compact { 16.0 } else { 22.0 };
+    let fit_bottom = if compact { 68.0 } else { 76.0 };
+    let fit_avail_w = (sw - fit_side * 2.0).max(220.0);
+    let fit_avail_h = (sh - fit_top - fit_bottom).max(140.0);
+    let fit_scale = (fit_avail_w / pw).min(fit_avail_h / ph);
+    let fit_width = (pw * fit_scale).round().max(220.0);
+    let fit_height = (ph * fit_scale).round().max(124.0);
+
+    let fill_pad = if compact { 8.0 } else { 12.0 };
+    let fill_avail_w = (sw - fill_pad * 2.0).max(240.0);
+    let fill_avail_h = (sh - fill_pad * 2.0).max(150.0);
+    let fill_scale = (fill_avail_w / pw).min(fill_avail_h / ph);
+    let fill_width = (pw * fill_scale).round().max(fit_width);
+    let fill_height = (ph * fill_scale).round().max(fit_height);
+
+    let (width, height, effective_percent) = match mode {
+        PresentationScaleMode::Fit => (fit_width, fit_height, 100),
+        PresentationScaleMode::Fill => {
+            let pct = ((fill_width / fit_width.max(1.0)) * 100.0).round().clamp(
+                PRESENTATION_ZOOM_MIN_PCT as f32,
+                PRESENTATION_ZOOM_MAX_PCT as f32,
+            ) as u16;
+            (fill_width, fill_height, pct)
+        }
+        PresentationScaleMode::Custom(pct) => {
+            let clamped = pct.clamp(PRESENTATION_ZOOM_MIN_PCT, PRESENTATION_ZOOM_MAX_PCT);
+            let factor = clamped as f32 / 100.0;
+            let w = (fit_width * factor).round().max(200.0);
+            let h = (fit_height * factor).round().max(112.0);
+            (w, h, clamped)
+        }
+    };
+
+    let overflows_viewport = width > sw - 8.0 || height > sh - 8.0;
+    PresentationSlideLayout {
+        width,
+        height,
+        fit_width,
+        fit_height,
+        fill_width,
+        fill_height,
+        effective_percent,
+        overflows_viewport,
+    }
+}
+
+/// Steps presentation slide scale up/down cleanly relative to `Fit = 100%`.
+pub fn step_presentation_scale(
+    _mode: PresentationScaleMode,
+    layout: PresentationSlideLayout,
+    delta_pct: i32,
+    snap_to_fit: bool,
+) -> PresentationScaleMode {
+    let next = (layout.effective_percent as i32 + delta_pct).clamp(
+        PRESENTATION_ZOOM_MIN_PCT as i32,
+        PRESENTATION_ZOOM_MAX_PCT as i32,
+    ) as u16;
+    if snap_to_fit && next == 100 {
+        PresentationScaleMode::Fit
+    } else {
+        PresentationScaleMode::Custom(next)
+    }
+}
+
+/// Toggles between `Fit` and `Fill` (or resets `Custom` zoom back to `Fit`).
+pub fn toggle_presentation_fit_fill(mode: PresentationScaleMode) -> PresentationScaleMode {
+    match mode {
+        PresentationScaleMode::Fit => PresentationScaleMode::Fill,
+        PresentationScaleMode::Fill | PresentationScaleMode::Custom(_) => {
+            PresentationScaleMode::Fit
+        }
+    }
+}
+
+/// Debounced wheel accumulator state so a single mouse notch or trackpad flick
+/// steps exactly one slide without skipping.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PresentationWheelState {
+    pub accum: f32,
+    pub last_event_at: Option<Instant>,
+    pub last_step_at: Option<Instant>,
+}
+
+/// Evaluates a non-modifier wheel gesture in Presentation mode and returns
+/// `Some(1)` for next slide, `Some(-1)` for previous slide, or `None`.
+pub fn evaluate_presentation_wheel_step(
+    state: &mut PresentationWheelState,
+    delta: WheelDelta,
+    now: Instant,
+) -> Option<i32> {
+    if state
+        .last_step_at
+        .is_some_and(|t| now.saturating_duration_since(t) < PRESENTATION_WHEEL_COOLDOWN)
+    {
+        state.accum = 0.0;
+        state.last_event_at = Some(now);
+        return None;
+    }
+
+    if state
+        .last_event_at
+        .is_some_and(|t| now.saturating_duration_since(t) > PRESENTATION_WHEEL_IDLE_RESET)
+    {
+        state.accum = 0.0;
+    }
+    state.last_event_at = Some(now);
+
+    let (impulse, threshold) = match delta {
+        WheelDelta::Lines(l) => {
+            let primary = if l.y.abs() >= l.x.abs() { l.y } else { l.x };
+            (primary, PRESENTATION_WHEEL_LINE_THRESHOLD)
+        }
+        WheelDelta::Points(p) => {
+            let primary = if p.y.0.abs() >= p.x.0.abs() {
+                p.y.0
+            } else {
+                p.x.0
+            };
+            (primary, PRESENTATION_WHEEL_POINT_THRESHOLD)
+        }
+    };
+
+    if impulse.abs() < f32::EPSILON {
+        return None;
+    }
+    if state.accum != 0.0 && state.accum.signum() != impulse.signum() {
+        state.accum = 0.0;
+    }
+    state.accum += impulse;
+
+    if state.accum.abs() >= threshold {
+        let dir = if state.accum > 0.0 { 1 } else { -1 };
+        state.accum = 0.0;
+        state.last_step_at = Some(now);
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn active_presentation_slide_metrics(snap: &OfficeUiSnapshot) -> (usize, usize, f32, f32) {
+    let slide_total = snap
+        .document
+        .as_ref()
+        .map(|doc| match &doc.summary {
+            OfficeFormatSummary::Pptx(p) => p.slide_count.max(1),
+            _ => snap.rendered_pages.len().max(1),
+        })
+        .unwrap_or(1);
+    let cur = snap.active_page_or_slide.min(slide_total.saturating_sub(1));
+    let active_page = snap
+        .rendered_pages
+        .iter()
+        .find(|p| p.index == cur)
+        .or_else(|| snap.rendered_pages.first());
+    let (pw, ph) = active_page
+        .map(|p| (p.page_width_pt.max(100.0), p.page_height_pt.max(75.0)))
+        .unwrap_or((720.0, 405.0));
+    (cur, slide_total, pw, ph)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_persistent_pptx_presentation_stage(
+    effective_snap: Memo<Arc<OfficeUiSnapshot>>,
+    viewport_size: Signal<(f32, f32)>,
+    scale_mode: Signal<PresentationScaleMode>,
+    elapsed_secs: Signal<u64>,
+    notes_open: Signal<bool>,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let initial_size = viewport_size.get_untracked();
+    let stage_size = signal((initial_size.0.max(320.0), initial_size.1.max(240.0)));
+    let wheel_nav = signal(PresentationWheelState::default());
+    let wheel_zoom_accum = signal(0.0_f32);
+
+    let step_slide = {
+        let b = Arc::clone(&bridge);
+        move |delta: i32| {
+            let target = effective_snap.with_untracked(|s| {
+                let (cur, total, _, _) = active_presentation_slide_metrics(s);
+                let next =
+                    ((cur as i32) + delta).clamp(0, (total.saturating_sub(1)) as i32) as usize;
+                (next != cur).then_some(next)
+            });
+            if let Some(next) = target {
+                b.send(OfficeUiCommand::SelectPageOrSlide(next));
+            }
+        }
+    };
+
+    let step_zoom = move |delta_pct: i32, snap_to_fit: bool| {
+        let (sw, sh) = stage_size.get_untracked();
+        let (compact, pw, ph) = effective_snap.with_untracked(|s| {
+            let (_, _, pw, ph) = active_presentation_slide_metrics(s);
+            (s.compact_mode || sw < 720.0, pw, ph)
+        });
+        let cur_mode = scale_mode.get_untracked();
+        let layout = compute_presentation_slide_layout(sw, sh, pw, ph, cur_mode, compact);
+        scale_mode.set(step_presentation_scale(
+            cur_mode,
+            layout,
+            delta_pct,
+            snap_to_fit,
+        ));
+    };
+
+    // Presentation-scoped keybindings attached to this stage's `Owner`:
+    // registered on enter and cleaned up automatically upon exiting presentation.
+    let pres_nav_opts = KeyOptions {
+        when: nsh_core::keymap::When::NotEditing,
+        repeat: true,
+        over_focused: nsh_core::keymap::OverFocused::Pointer,
+        ..KeyOptions::default()
+    };
+    let pres_toggle_opts = KeyOptions {
+        when: nsh_core::keymap::When::NotEditing,
+        repeat: false,
+        over_focused: nsh_core::keymap::OverFocused::Pointer,
+        ..KeyOptions::default()
+    };
+
+    for next_key in ["space", "enter", "n"] {
+        let step = step_slide.clone();
+        on_key_with(next_key, pres_nav_opts, move |_| step(1));
+    }
+    for prev_key in ["shift+space", "p"] {
+        let step = step_slide.clone();
+        on_key_with(prev_key, pres_nav_opts, move |_| step(-1));
+    }
+    {
+        let b = Arc::clone(&bridge);
+        on_key_with("home", pres_toggle_opts, move |_| {
+            let cur = effective_snap.with_untracked(|s| s.active_page_or_slide);
+            if cur != 0 {
+                b.send(OfficeUiCommand::SelectPageOrSlide(0));
+            }
+        });
+    }
+    {
+        let b = Arc::clone(&bridge);
+        on_key_with("end", pres_toggle_opts, move |_| {
+            let target = effective_snap.with_untracked(|s| {
+                let (cur, total, _, _) = active_presentation_slide_metrics(s);
+                let last = total.saturating_sub(1);
+                (cur != last).then_some(last)
+            });
+            if let Some(last) = target {
+                b.send(OfficeUiCommand::SelectPageOrSlide(last));
+            }
+        });
+    }
+    on_key_with("f", pres_toggle_opts, move |_| {
+        scale_mode.update(|m| *m = toggle_presentation_fit_fill(*m));
+    });
+    on_key_with("0", pres_toggle_opts, move |_| {
+        scale_mode.set(PresentationScaleMode::Fit);
+    });
+    for zoom_in_key in ["=", "shift+="] {
+        on_key_with(zoom_in_key, pres_nav_opts, move |_| {
+            step_zoom(PRESENTATION_ZOOM_STEP_PCT, true);
+        });
+    }
+    on_key_with("-", pres_nav_opts, move |_| {
+        step_zoom(-PRESENTATION_ZOOM_STEP_PCT, true);
+    });
+    on_key_with("s", pres_toggle_opts, move |_| {
+        notes_open.update(|open| *open = !*open);
+    });
+
+    let step_wheel = step_slide.clone();
+    view()
+        .w_full()
+        .h_full()
+        .relative()
+        .bg(rgb(0x0B0E14))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            let h = bounds.size.height.0;
+            if w > 0.0 && h > 0.0 {
+                let (prev_w, prev_h) = stage_size.get_untracked();
+                if (w - prev_w).abs() > 1.0 || (h - prev_h).abs() > 1.0 {
+                    stage_size.set((w, h));
+                }
+            }
+        })
+        .on_wheel(move |e: &WheelEvent| {
+            if e.modifiers.ctrl || e.modifiers.cmd {
+                let pct_delta = match e.delta {
+                    WheelDelta::Lines(l) => -l.y * 10.0,
+                    WheelDelta::Points(p) => -p.y.0 * 0.25,
+                };
+                if pct_delta.abs() > f32::EPSILON {
+                    let next_acc = wheel_zoom_accum.get_untracked() + pct_delta;
+                    let step = next_acc.trunc() as i32;
+                    if step != 0 {
+                        wheel_zoom_accum.set(next_acc - step as f32);
+                        step_zoom(step, false);
+                    } else {
+                        wheel_zoom_accum.set(next_acc);
+                    }
+                }
+                return;
+            }
+
+            let (sw, sh) = stage_size.get_untracked();
+            let (compact, pw, ph) = effective_snap.with_untracked(|s| {
+                let (_, _, pw, ph) = active_presentation_slide_metrics(s);
+                (s.compact_mode || sw < 720.0, pw, ph)
+            });
+            let layout = compute_presentation_slide_layout(
+                sw,
+                sh,
+                pw,
+                ph,
+                scale_mode.get_untracked(),
+                compact,
+            );
+            if layout.overflows_viewport {
+                return;
+            }
+
+            let mut nav = wheel_nav.get_untracked();
+            let dir = evaluate_presentation_wheel_step(&mut nav, e.delta, Instant::now());
+            wheel_nav.set(nav);
+            if let Some(delta) = dir {
+                step_wheel(delta);
+            }
+        })
+        .child(dynamic(move || {
+            let snap = effective_snap.get();
+            let Some(doc) = snap.document.as_ref() else {
+                return view().w_full().h_full().into_element();
+            };
+            let theme = OfficeTheme::from_snapshot(&snap);
+            let (sw, sh) = stage_size.get();
+            render_pptx_presentation_stage_inner(
+                &snap,
+                doc,
+                sw,
+                sh,
+                scale_mode,
+                elapsed_secs,
+                notes_open,
+                theme,
+                Arc::clone(&bridge),
+            )
+        }))
+        .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pptx_presentation_stage_inner(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
+    stage_w: f32,
+    stage_h: f32,
+    scale_mode: Signal<PresentationScaleMode>,
     elapsed_secs: Signal<u64>,
     notes_open: Signal<bool>,
     theme: OfficeTheme,
@@ -1602,11 +2014,16 @@ pub fn render_pptx_presentation_stage(
 ) -> AnyElement {
     let locale = snap.locale;
     let base = theme.base;
+    let compact = snap.compact_mode || stage_w < 720.0;
+    let narrow_hud = stage_w < 680.0;
+
     let slide_total = match &doc.summary {
         OfficeFormatSummary::Pptx(p) => p.slide_count.max(1),
         _ => snap.rendered_pages.len().max(1),
     };
-    let cur = snap.active_page_or_slide;
+    let cur = snap.active_page_or_slide.min(slide_total.saturating_sub(1));
+    let can_prev = cur > 0;
+    let can_next = cur + 1 < slide_total;
     let active_page = snap
         .rendered_pages
         .iter()
@@ -1620,20 +2037,49 @@ pub fn render_pptx_presentation_stage(
             .and_then(|it| it.excerpt.clone())
     });
 
-    let scale = ((snap.zoom_percent.clamp(60, 300) as f32) / 100.0) * 1.18;
+    let cur_mode = scale_mode.get();
+    let (page_w_pt, page_h_pt) = active_page
+        .map(|entry| {
+            (
+                entry.page_width_pt.max(100.0),
+                entry.page_height_pt.max(75.0),
+            )
+        })
+        .unwrap_or((720.0, 405.0));
+    let layout = compute_presentation_slide_layout(
+        stage_w, stage_h, page_w_pt, page_h_pt, cur_mode, compact,
+    );
 
+    let b_stage_click = Arc::clone(&bridge);
+    let b_stage_swipe = Arc::clone(&bridge);
     let slide_body: AnyElement = if let Some(entry) = active_page {
-        let w = (entry.page_width_pt * scale).round().max(320.0);
-        let h = (entry.page_height_pt * scale).round().max(180.0);
-        view()
-            .w(px(w))
-            .h(px(h))
+        let mut slide_card = view()
+            .w(px(layout.width))
+            .h(px(layout.height))
             .rounded(px(8.0))
             .bg(theme.paper_surface)
             .shadow_lg()
             .overflow_hidden()
-            .child(image(entry.image_src.clone()).w(px(w)).h(px(h)))
-            .into_element()
+            .child(
+                image(entry.image_src.clone())
+                    .w(px(layout.width))
+                    .h(px(layout.height)),
+            );
+
+        if layout.overflows_viewport {
+            let b_slide_press = Arc::clone(&bridge);
+            let slide_w = layout.width;
+            slide_card = slide_card.on_press(move |e: &PressEvent| {
+                if e.modifiers.shift || e.position.x.0 < slide_w * 0.22 {
+                    if can_prev {
+                        b_slide_press.send(OfficeUiCommand::SelectPageOrSlide(cur - 1));
+                    }
+                } else if can_next {
+                    b_slide_press.send(OfficeUiCommand::SelectPageOrSlide(cur + 1));
+                }
+            });
+        }
+        slide_card.into_element()
     } else {
         empty_state(
             icons::monitor(),
@@ -1644,33 +2090,349 @@ pub fn render_pptx_presentation_stage(
         )
     };
 
+    // Sibling Layer 1: Slide canvas (centered when fitting; bidirectional scroll when zoomed > stage).
+    let canvas_layer: AnyElement = if layout.overflows_viewport {
+        view()
+            .w_full()
+            .h_full()
+            .child(
+                scroll().w_full().h_full().child(
+                    scroll().horizontal().w_full().child(
+                        view()
+                            .min_w(px(stage_w))
+                            .min_h(px(stage_h))
+                            .pt(px(20.0))
+                            .pb(px(84.0))
+                            .px(px(24.0))
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .child(slide_body),
+                    ),
+                ),
+            )
+            .into_element()
+    } else {
+        let (pad_top, pad_bottom, pad_side) = match cur_mode {
+            PresentationScaleMode::Fill => {
+                let pad = if compact { 8.0 } else { 12.0 };
+                (pad, pad, pad)
+            }
+            PresentationScaleMode::Fit | PresentationScaleMode::Custom(_) => {
+                if compact {
+                    (16.0, 68.0, 20.0)
+                } else {
+                    (22.0, 76.0, 76.0)
+                }
+            }
+        };
+
+        view()
+            .w_full()
+            .h_full()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .pt(px(pad_top))
+            .pb(px(pad_bottom))
+            .px(px(pad_side))
+            .on_press(move |e: &PressEvent| {
+                if e.modifiers.shift || e.position.x.0 < stage_w * 0.22 {
+                    if can_prev {
+                        b_stage_click.send(OfficeUiCommand::SelectPageOrSlide(cur - 1));
+                    }
+                } else if can_next {
+                    b_stage_click.send(OfficeUiCommand::SelectPageOrSlide(cur + 1));
+                }
+            })
+            .on_pan_end(move |e: &PanEvent| {
+                if e.cancelled {
+                    return;
+                }
+                let dx = e.translation.x.0;
+                let dy = e.translation.y.0;
+                if dx.abs() >= 48.0 && dx.abs() > dy.abs() * 1.2 {
+                    if dx < 0.0 && can_next {
+                        b_stage_swipe.send(OfficeUiCommand::SelectPageOrSlide(cur + 1));
+                    } else if dx > 0.0 && can_prev {
+                        b_stage_swipe.send(OfficeUiCommand::SelectPageOrSlide(cur - 1));
+                    }
+                }
+            })
+            .child(slide_body)
+            .into_element()
+    };
+
+    // Sibling Layer 2: Floating Left / Right edge navigation controls.
+    let edge_inset = if compact { 8.0 } else { 16.0 };
+    let edge_w = if compact { 36.0 } else { 44.0 };
+    let edge_h = if compact { 54.0 } else { 68.0 };
+    let edge_bg = with_alpha(theme.island_bg, 0.84);
+    let edge_hover_bg = theme.island_bg;
+    let edge_rim = theme.island_rim;
+
+    let b_edge_prev = Arc::clone(&bridge);
+    let prev_tip = locale.tr(
+        "Previous slide (Left / Wheel up)",
+        "上一页 (← / 滚轮向上)",
+        "上一頁 (← / 滾輪向上)",
+    );
+    let mut left_edge_btn = button()
+        .on_press(move || {
+            if can_prev {
+                b_edge_prev.send(OfficeUiCommand::SelectPageOrSlide(cur - 1));
+            }
+        })
+        .w(px(edge_w))
+        .h(px(edge_h))
+        .rounded(px(14.0))
+        .bg(edge_bg)
+        .border_1()
+        .border_color(edge_rim)
+        .shadow_md()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .child(
+            svg(icons::chevron_left())
+                .size(px(20.0))
+                .text_color(if can_prev { base.fg } else { base.fg_muted }),
+        );
+    if can_prev {
+        left_edge_btn =
+            left_edge_btn.hover(move |s| s.bg(edge_hover_bg).border_color(base.primary));
+    } else {
+        left_edge_btn = left_edge_btn.opacity(0.28);
+    }
+
+    let b_edge_next = Arc::clone(&bridge);
+    let next_tip = locale.tr(
+        "Next slide (Right / Space / Click)",
+        "下一页 (→ / 空格 / 点击画面)",
+        "下一頁 (→ / 空白鍵 / 點擊畫面)",
+    );
+    let mut right_edge_btn = button()
+        .on_press(move || {
+            if can_next {
+                b_edge_next.send(OfficeUiCommand::SelectPageOrSlide(cur + 1));
+            }
+        })
+        .w(px(edge_w))
+        .h(px(edge_h))
+        .rounded(px(14.0))
+        .bg(edge_bg)
+        .border_1()
+        .border_color(edge_rim)
+        .shadow_md()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .child(
+            svg(icons::chevron_right())
+                .size(px(20.0))
+                .text_color(if can_next { base.fg } else { base.fg_muted }),
+        );
+    if can_next {
+        right_edge_btn =
+            right_edge_btn.hover(move |s| s.bg(edge_hover_bg).border_color(base.primary));
+    } else {
+        right_edge_btn = right_edge_btn.opacity(0.28);
+    }
+
+    let left_edge_overlay = view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(64.0))
+        .left(px(edge_inset))
+        .pointer_events(PointerEvents::BoxNone)
+        .flex_col()
+        .justify_center()
+        .child(
+            view()
+                .pointer_events(PointerEvents::Auto)
+                .tooltip(tonal_tooltip(prev_tip, base))
+                .child(left_edge_btn),
+        );
+
+    let right_edge_overlay = view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(64.0))
+        .right(px(edge_inset))
+        .pointer_events(PointerEvents::BoxNone)
+        .flex_col()
+        .justify_center()
+        .child(
+            view()
+                .pointer_events(PointerEvents::Auto)
+                .tooltip(tonal_tooltip(next_tip, base))
+                .child(right_edge_btn),
+        );
+
+    // Sibling Layer 4: Concentric Bottom Floating HUD with Slide Size & Zoom Switcher.
     let b_prev = Arc::clone(&bridge);
     let b_next = Arc::clone(&bridge);
     let b_exit = bridge;
 
-    let timer_pill = button()
-        .on_press(move || elapsed_secs.set(0))
-        .h(px(26.0))
-        .px(px(8.0))
-        .rounded(px(7.0))
+    let nav_group = view()
+        .h(px(28.0))
+        .px(px(3.0))
+        .rounded(px(8.0))
         .bg(theme.sub_well_bg)
-        .hover(move |s| s.bg(base.surface_hover))
         .flex_row()
         .items_center()
+        .gap(px(4.0))
+        .child(icon_btn(
+            icons::chevron_left(),
+            22.0,
+            13.0,
+            base.fg,
+            !can_prev,
+            base,
+            move || b_prev.send(OfficeUiCommand::SelectPageOrSlide(cur.saturating_sub(1))),
+        ))
         .child(
-            text(move || {
-                let total = elapsed_secs.get();
-                format!("{:02}:{:02}", total / 60, total % 60)
-            })
-            .text_size(px(11.5))
-            .tabular_nums()
-            .font_family(SharedString::from("monospace"))
-            .text_color(base.fg_secondary),
+            text(format!("{:02} / {:02}", cur + 1, slide_total))
+                .px(px(2.0))
+                .text_size(px(11.5))
+                .tabular_nums()
+                .font_family(SharedString::from("monospace"))
+                .text_color(base.fg),
+        )
+        .child(icon_btn(
+            icons::chevron_right(),
+            22.0,
+            13.0,
+            base.fg,
+            !can_next,
+            base,
+            move || b_next.send(OfficeUiCommand::SelectPageOrSlide(cur + 1)),
+        ));
+
+    let is_fit = cur_mode == PresentationScaleMode::Fit;
+    let is_fill = cur_mode == PresentationScaleMode::Fill;
+    let fit_tip = locale.tr("Fit to window (0)", "适应窗口 (0)", "適應視窗 (0)");
+    let fill_tip = locale.tr("Fill screen (F)", "满屏显示 (F)", "滿版顯示 (F)");
+    let zoom_out_tip = locale.tr("Zoom out (-)", "缩小画面 (-)", "縮小畫面 (-)");
+    let zoom_in_tip = locale.tr("Zoom in (+)", "放大画面 (+)", "放大畫面 (+)");
+    let reset_tip = locale.tr(
+        "Reset to Fit (0)",
+        "点击重置为适应窗口 (0)",
+        "點擊重設為適應視窗 (0)",
+    );
+
+    let mut size_group = view()
+        .h(px(28.0))
+        .px(px(3.0))
+        .rounded(px(8.0))
+        .bg(theme.sub_well_bg)
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .child(
+            view()
+                .tooltip(tonal_tooltip(fit_tip, base))
+                .child(mini_bar_btn(
+                    locale.tr("Fit", "适应", "適應"),
+                    None,
+                    is_fit,
+                    theme,
+                    move || scale_mode.set(PresentationScaleMode::Fit),
+                )),
+        )
+        .child(
+            view()
+                .tooltip(tonal_tooltip(fill_tip, base))
+                .child(mini_bar_btn(
+                    locale.tr("Fill", "满屏", "滿版"),
+                    None,
+                    is_fill,
+                    theme,
+                    move || scale_mode.set(PresentationScaleMode::Fill),
+                )),
         );
 
-    let hud = view()
-        .h(px(36.0))
-        .px(px(10.0))
+    if !narrow_hud {
+        let can_zoom_out = layout.effective_percent > PRESENTATION_ZOOM_MIN_PCT;
+        let can_zoom_in = layout.effective_percent < PRESENTATION_ZOOM_MAX_PCT;
+        size_group = size_group
+            .child(
+                view()
+                    .w(px(1.0))
+                    .h(px(14.0))
+                    .mx(px(2.0))
+                    .bg(base.card_border),
+            )
+            .child(
+                view()
+                    .tooltip(tonal_tooltip(zoom_out_tip, base))
+                    .child(icon_btn(
+                        icons::minus(),
+                        22.0,
+                        12.0,
+                        base.fg,
+                        !can_zoom_out,
+                        base,
+                        move || {
+                            scale_mode.set(step_presentation_scale(
+                                cur_mode,
+                                layout,
+                                -PRESENTATION_ZOOM_STEP_PCT,
+                                true,
+                            ));
+                        },
+                    )),
+            )
+            .child(
+                view().tooltip(tonal_tooltip(reset_tip, base)).child(
+                    button()
+                        .on_press(move || scale_mode.set(PresentationScaleMode::Fit))
+                        .h(px(22.0))
+                        .px(px(5.0))
+                        .rounded(px(5.0))
+                        .hover(move |s| s.bg(base.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(format!("{}%", layout.effective_percent))
+                                .text_size(px(11.0))
+                                .tabular_nums()
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(
+                                    if matches!(cur_mode, PresentationScaleMode::Custom(_)) {
+                                        base.primary
+                                    } else {
+                                        base.fg_secondary
+                                    },
+                                ),
+                        ),
+                ),
+            )
+            .child(
+                view()
+                    .tooltip(tonal_tooltip(zoom_in_tip, base))
+                    .child(icon_btn(
+                        icons::plus(),
+                        22.0,
+                        12.0,
+                        base.fg,
+                        !can_zoom_in,
+                        base,
+                        move || {
+                            scale_mode.set(step_presentation_scale(
+                                cur_mode,
+                                layout,
+                                PRESENTATION_ZOOM_STEP_PCT,
+                                true,
+                            ));
+                        },
+                    )),
+            );
+    }
+
+    let mut hud = view()
+        .h(px(38.0))
+        .px(px(6.0))
         .rounded(px(12.0))
         .bg(theme.island_bg)
         .border_1()
@@ -1678,70 +2440,88 @@ pub fn render_pptx_presentation_stage(
         .shadow_lg()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
-        .child(icon_btn(
-            icons::chevron_left(),
-            26.0,
-            13.5,
-            base.fg,
-            cur == 0,
-            base,
-            move || b_prev.send(OfficeUiCommand::SelectPageOrSlide(cur.saturating_sub(1))),
-        ))
-        .child(
-            text(format!(
-                "{:02} / {:02}",
-                (cur + 1).min(slide_total),
-                slide_total
-            ))
-            .text_size(px(12.0))
-            .tabular_nums()
-            .font_family(SharedString::from("monospace"))
-            .text_color(base.fg),
-        )
-        .child(icon_btn(
-            icons::chevron_right(),
-            26.0,
-            13.5,
-            base.fg,
-            cur + 1 >= slide_total,
-            base,
-            move || b_next.send(OfficeUiCommand::SelectPageOrSlide(cur + 1)),
-        ))
-        .child(timer_pill)
+        .gap(px(6.0))
+        .child(nav_group)
+        .child(size_group);
+
+    if !narrow_hud {
+        let timer_pill = button()
+            .on_press(move || elapsed_secs.set(0))
+            .h(px(28.0))
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.sub_well_bg)
+            .hover(move |s| s.bg(base.surface_hover))
+            .flex_row()
+            .items_center()
+            .child(
+                text(move || {
+                    let total = elapsed_secs.get();
+                    format!("{:02}:{:02}", total / 60, total % 60)
+                })
+                .text_size(px(11.5))
+                .tabular_nums()
+                .font_family(SharedString::from("monospace"))
+                .text_color(base.fg_secondary),
+            );
+        hud = hud.child(timer_pill);
+    }
+
+    let exit_tip = locale.tr(
+        "Exit presentation (Esc)",
+        "退出放映 (Esc)",
+        "結束放映 (Esc)",
+    );
+    hud = hud
         .child(secondary_btn(
             locale.tr("Notes", "演讲备注", "演講備忘"),
             Some(icons::message_square()),
             notes_open.get(),
             false,
-            26.0,
+            28.0,
             base,
             move || notes_open.set(!notes_open.get_untracked()),
         ))
-        .child(secondary_btn(
-            locale.tr("Exit show (Esc)", "退出放映 (Esc)", "結束放映 (Esc)"),
-            Some(icons::x_mark()),
-            false,
-            false,
-            26.0,
-            base,
-            move || {
-                b_exit.send(OfficeUiCommand::SetPptxLayout(
-                    OfficePptxViewLayout::SingleSlide,
-                ));
-            },
-        ));
+        .child(
+            view()
+                .tooltip(tonal_tooltip(exit_tip, base))
+                .child(secondary_btn(
+                    locale.tr("Exit show", "退出放映", "結束放映"),
+                    Some(icons::x_mark()),
+                    false,
+                    false,
+                    28.0,
+                    base,
+                    move || {
+                        b_exit.send(OfficeUiCommand::SetPptxLayout(
+                            OfficePptxViewLayout::SingleSlide,
+                        ));
+                    },
+                )),
+        );
+
+    let progress = ((cur + 1) as f32 / (slide_total as f32)).clamp(0.0, 1.0);
+    let progress_bar = view()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .h(px(2.5))
+        .pointer_events(PointerEvents::None)
+        .child(
+            view()
+                .h_full()
+                .w(relative(progress))
+                .bg(with_alpha(base.primary, 0.72)),
+        );
 
     let mut stage = view()
         .w_full()
         .h_full()
         .relative()
-        .bg(rgb(0x0B0E14))
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .p(px(20.0))
-        .child(slide_body);
+        .child(canvas_layer)
+        .child(left_edge_overlay)
+        .child(right_edge_overlay);
 
     if notes_open.get() {
         let note_body = slide_notes.unwrap_or_else(|| {
@@ -1753,19 +2533,20 @@ pub fn render_pptx_presentation_stage(
                 )
                 .to_owned()
         });
+        let notes_w = (stage_w - 32.0).clamp(280.0, 560.0);
         stage = stage.child(
             view()
                 .absolute()
                 .left(px(0.0))
                 .right(px(0.0))
-                .bottom(px(62.0))
+                .bottom(px(64.0))
                 .pointer_events(PointerEvents::BoxNone)
                 .flex_row()
                 .justify_center()
                 .child(
                     view()
-                        .w(px(540.0))
-                        .max_h(px(120.0))
+                        .w(px(notes_w))
+                        .max_h(px(124.0))
                         .p(px(10.0))
                         .rounded(px(10.0))
                         .bg(theme.island_bg)
@@ -1773,7 +2554,7 @@ pub fn render_pptx_presentation_stage(
                         .border_color(theme.island_rim)
                         .shadow_lg()
                         .child(
-                            scroll().w_full().max_h(px(98.0)).child(
+                            scroll().w_full().max_h(px(102.0)).child(
                                 text(note_body)
                                     .text_size(px(12.0))
                                     .text_color(base.fg_secondary),
@@ -1789,12 +2570,13 @@ pub fn render_pptx_presentation_stage(
                 .absolute()
                 .left(px(0.0))
                 .right(px(0.0))
-                .bottom(px(16.0))
+                .bottom(px(14.0))
                 .pointer_events(PointerEvents::BoxNone)
                 .flex_row()
                 .justify_center()
                 .child(hud),
         )
+        .child(progress_bar)
         .into_element()
 }
 
@@ -1813,4 +2595,165 @@ fn next_palette_cycle<'a>(current: Option<&str>, palette: &[&'a str]) -> &'a str
         return palette[(pos + 1) % palette.len()];
     }
     palette[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentation_fit_scales_slide_to_fill_viewport_with_hud_clearance() {
+        let layout = compute_presentation_slide_layout(
+            1440.0,
+            900.0,
+            720.0,
+            405.0,
+            PresentationScaleMode::Fit,
+            false,
+        );
+        // Available box is (1440 - 152) x (900 - 98) = 1288 x 802; 16:9 fits width-bound at 1288 x 725.
+        assert!(
+            (layout.width - 1288.0).abs() <= 2.0,
+            "width={}",
+            layout.width
+        );
+        assert!(
+            (layout.height - 725.0).abs() <= 2.0,
+            "height={}",
+            layout.height
+        );
+        assert_eq!(layout.effective_percent, 100);
+        assert!(!layout.overflows_viewport);
+    }
+
+    #[test]
+    fn presentation_fill_enlarges_beyond_fit_without_overflowing_stage() {
+        let fit = compute_presentation_slide_layout(
+            1600.0,
+            900.0,
+            720.0,
+            405.0,
+            PresentationScaleMode::Fit,
+            false,
+        );
+        let fill = compute_presentation_slide_layout(
+            1600.0,
+            900.0,
+            720.0,
+            405.0,
+            PresentationScaleMode::Fill,
+            false,
+        );
+        assert!(fill.width > fit.width);
+        assert!(fill.height > fit.height);
+        assert!(fill.effective_percent > 100);
+        assert!(!fill.overflows_viewport);
+    }
+
+    #[test]
+    fn presentation_custom_zoom_clamps_and_detects_viewport_overflow() {
+        let zoomed_out = compute_presentation_slide_layout(
+            1280.0,
+            800.0,
+            720.0,
+            405.0,
+            PresentationScaleMode::Custom(10),
+            false,
+        );
+        assert_eq!(zoomed_out.effective_percent, PRESENTATION_ZOOM_MIN_PCT);
+        assert!(!zoomed_out.overflows_viewport);
+
+        let zoomed_in = compute_presentation_slide_layout(
+            1280.0,
+            800.0,
+            720.0,
+            405.0,
+            PresentationScaleMode::Custom(400),
+            false,
+        );
+        assert_eq!(zoomed_in.effective_percent, PRESENTATION_ZOOM_MAX_PCT);
+        assert!(zoomed_in.overflows_viewport);
+
+        let fit = compute_presentation_slide_layout(
+            1280.0,
+            800.0,
+            720.0,
+            405.0,
+            PresentationScaleMode::Fit,
+            false,
+        );
+        let up = step_presentation_scale(PresentationScaleMode::Fit, fit, 20, true);
+        assert_eq!(up, PresentationScaleMode::Custom(120));
+        let back = step_presentation_scale(
+            up,
+            compute_presentation_slide_layout(1280.0, 800.0, 720.0, 405.0, up, false),
+            -20,
+            true,
+        );
+        assert_eq!(back, PresentationScaleMode::Fit);
+        assert_eq!(
+            toggle_presentation_fit_fill(PresentationScaleMode::Fit),
+            PresentationScaleMode::Fill
+        );
+        assert_eq!(
+            toggle_presentation_fit_fill(PresentationScaleMode::Fill),
+            PresentationScaleMode::Fit
+        );
+        assert_eq!(
+            toggle_presentation_fit_fill(PresentationScaleMode::Custom(140)),
+            PresentationScaleMode::Fit
+        );
+    }
+
+    #[test]
+    fn presentation_wheel_steps_single_slide_with_cooldown_and_reversal_reset() {
+        let mut state = PresentationWheelState::default();
+        let t0 = Instant::now();
+
+        // Small touchpad nudge below 48pt threshold accumulates without flipping.
+        assert_eq!(
+            evaluate_presentation_wheel_step(
+                &mut state,
+                WheelDelta::Points(Point {
+                    x: Points::ZERO,
+                    y: Points(24.0),
+                }),
+                t0,
+            ),
+            None
+        );
+        // Reaching 48pt advances exactly +1 slide.
+        assert_eq!(
+            evaluate_presentation_wheel_step(
+                &mut state,
+                WheelDelta::Points(Point {
+                    x: Points::ZERO,
+                    y: Points(28.0),
+                }),
+                t0 + Duration::from_millis(20),
+            ),
+            Some(1)
+        );
+        // Momentum tick inside 180ms cooldown does not double-advance.
+        assert_eq!(
+            evaluate_presentation_wheel_step(
+                &mut state,
+                WheelDelta::Points(Point {
+                    x: Points::ZERO,
+                    y: Points(90.0),
+                }),
+                t0 + Duration::from_millis(90),
+            ),
+            None
+        );
+        // After cooldown, a mouse-wheel notch up steps -1 slide.
+        assert_eq!(
+            evaluate_presentation_wheel_step(
+                &mut state,
+                WheelDelta::Lines(Point { x: 0.0, y: -1.0 }),
+                t0 + Duration::from_millis(250),
+            ),
+            Some(-1)
+        );
+    }
 }

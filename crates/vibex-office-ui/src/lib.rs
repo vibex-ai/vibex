@@ -47,6 +47,7 @@ pub use crate::bridge::{
     OfficeUiCommand, OfficeUiSnapshot, PtrEqArc, compute_viewport_selection_stats,
     parse_a1_cell_zero_based, parse_a1_range_zero_based,
 };
+pub use crate::pptx_stage::{PresentationScaleMode, PresentationSlideLayout};
 pub use crate::status_bar::OfficeDockPopover;
 pub use crate::theme::{
     COMPACT_BREAKPOINT_PX, FLOATING_BOTTOM_CLEARANCE_PX, FLOATING_EDGE_INSET_PX,
@@ -66,8 +67,9 @@ use crate::{
         render_more_menu_overlay, render_place_jump_popover,
     },
     pptx_stage::{
-        extract_shape_id, render_persistent_pptx_single_stage, render_persistent_pptx_wall_stage,
-        render_pptx_presentation_stage,
+        PRESENTATION_ZOOM_STEP_PCT, compute_presentation_slide_layout, extract_shape_id,
+        render_persistent_pptx_presentation_stage, render_persistent_pptx_single_stage,
+        render_persistent_pptx_wall_stage, step_presentation_scale,
     },
     review_drawer::render_review_drawer,
     status_bar::{
@@ -261,6 +263,7 @@ fn mount_office_workbench_tree(
     let format_painter_source = signal(None::<(usize, String)>);
     let present_elapsed_secs = signal(0_u64);
     let present_notes_open = signal(false);
+    let present_scale_mode = signal(PresentationScaleMode::Fit);
     let ai_popover_open = signal(false);
     let ai_prompt_draft = signal(String::new());
     let note_popover_open = signal(false);
@@ -279,7 +282,7 @@ fn mount_office_workbench_tree(
     let notes_draft = signal(String::new());
     let sheet_renaming = signal(None::<usize>);
     let sheet_rename_draft = signal(String::new());
-    let viewport_width = signal(1180.0_f32);
+    let viewport_size = signal((1180.0_f32, 760.0_f32));
     let pinch_zoom_accum = signal(0.0_f32);
 
     let place_anchor = element_ref();
@@ -288,7 +291,7 @@ fn mount_office_workbench_tree(
 
     let effective_snap = computed(move || {
         let raw = snapshot.get();
-        let force_compact = viewport_width.get() < COMPACT_BREAKPOINT_PX;
+        let force_compact = viewport_size.get().0 < COMPACT_BREAKPOINT_PX;
         if force_compact && !raw.compact_mode {
             let mut cloned = (*raw).clone();
             cloned.compact_mode = true;
@@ -318,6 +321,7 @@ fn mount_office_workbench_tree(
         effect(move || {
             if stage_key.get() == StageMountKey::PptxPresentation {
                 present_elapsed_secs.set(0);
+                present_scale_mode.set(PresentationScaleMode::Fit);
                 drop(set_interval(std::time::Duration::from_secs(1), move || {
                     present_elapsed_secs.update(|secs| *secs = secs.saturating_add(1));
                 }));
@@ -1059,9 +1063,35 @@ fn mount_office_workbench_tree(
             }
         });
     }
+    let step_present_scale = move |delta_pct: i32, snap_to_fit: bool| {
+        let (vw, vh) = viewport_size.get_untracked();
+        let (compact, pw, ph) = snapshot.with_untracked(|s| {
+            let cur = s.active_page_or_slide;
+            let (pw, ph) = s
+                .rendered_pages
+                .iter()
+                .find(|p| p.index == cur)
+                .or_else(|| s.rendered_pages.first())
+                .map(|p| (p.page_width_pt.max(100.0), p.page_height_pt.max(75.0)))
+                .unwrap_or((720.0, 405.0));
+            (s.compact_mode || vw < 720.0, pw, ph)
+        });
+        let cur_mode = present_scale_mode.get_untracked();
+        let layout = compute_presentation_slide_layout(vw, vh, pw, ph, cur_mode, compact);
+        present_scale_mode.set(step_presentation_scale(
+            cur_mode,
+            layout,
+            delta_pct,
+            snap_to_fit,
+        ));
+    };
     {
         let b = Arc::clone(&bridge);
         on_key("mod+=", move |_| {
+            if stage_key.get_untracked() == StageMountKey::PptxPresentation {
+                step_present_scale(PRESENTATION_ZOOM_STEP_PCT, true);
+                return;
+            }
             let cur = snapshot.with_untracked(|s| s.zoom_percent);
             b.send(OfficeUiCommand::SetZoomPercent((cur + 25).min(300)));
         });
@@ -1069,6 +1099,10 @@ fn mount_office_workbench_tree(
     {
         let b = Arc::clone(&bridge);
         on_key("mod+-", move |_| {
+            if stage_key.get_untracked() == StageMountKey::PptxPresentation {
+                step_present_scale(-PRESENTATION_ZOOM_STEP_PCT, true);
+                return;
+            }
             let cur = snapshot.with_untracked(|s| s.zoom_percent);
             b.send(OfficeUiCommand::SetZoomPercent(
                 cur.saturating_sub(25).max(50),
@@ -1077,7 +1111,13 @@ fn mount_office_workbench_tree(
     }
     {
         let b = Arc::clone(&bridge);
-        on_key("mod+0", move |_| b.send(OfficeUiCommand::FitZoomWidth));
+        on_key("mod+0", move |_| {
+            if stage_key.get_untracked() == StageMountKey::PptxPresentation {
+                present_scale_mode.set(PresentationScaleMode::Fit);
+                return;
+            }
+            b.send(OfficeUiCommand::FitZoomWidth);
+        });
     }
     {
         on_key("f2", move |_| {
@@ -1106,7 +1146,8 @@ fn mount_office_workbench_tree(
             }
         });
     }
-    // Delete / Backspace clears active XLSX selection or deletes active PPTX shape.
+    // Delete / Backspace clears active XLSX selection, deletes active PPTX shape,
+    // or steps to the previous slide while in Presentation mode.
     for del_key in ["delete", "backspace"] {
         let b = Arc::clone(&bridge);
         on_key(del_key, move |_| {
@@ -1117,6 +1158,17 @@ fn mount_office_workbench_tree(
                 let Some(doc) = s.document.as_ref() else {
                     return;
                 };
+                if del_key == "backspace"
+                    && doc.engine == OfficeEngineFamily::Pptx
+                    && s.pptx_layout == OfficePptxViewLayout::Presentation
+                {
+                    if s.active_page_or_slide > 0 {
+                        b.send(OfficeUiCommand::SelectPageOrSlide(
+                            s.active_page_or_slide - 1,
+                        ));
+                    }
+                    return;
+                }
                 if !doc.access_mode.allows_in_place_save()
                     || s.effective_interaction_mode() != OfficeInteractionMode::Edit
                 {
@@ -1359,8 +1411,13 @@ fn mount_office_workbench_tree(
                 .canvas_bg
         })
         .on_layout(move |bounds: &Bounds<Points>| {
-            if bounds.size.width.0 > 0.0 {
-                viewport_width.set(bounds.size.width.0);
+            let w = bounds.size.width.0;
+            let h = bounds.size.height.0;
+            if w > 0.0 && h > 0.0 {
+                let (prev_w, prev_h) = viewport_size.get_untracked();
+                if (w - prev_w).abs() > 1.0 || (h - prev_h).abs() > 1.0 {
+                    viewport_size.set((w, h));
+                }
             }
         })
         // 1. Reactive Top Bar & Advisory Banners (isolated from stage Scroll/DataTable!)
@@ -1427,6 +1484,34 @@ fn mount_office_workbench_tree(
                     if e.phase == PinchPhase::Start {
                         pinch_zoom_accum.set(0.0);
                     }
+                    if stage_key.get_untracked() == StageMountKey::PptxPresentation {
+                        let (vw, vh) = viewport_size.get_untracked();
+                        let (compact, pw, ph) = snapshot.with_untracked(|s| {
+                            let cur = s.active_page_or_slide;
+                            let (pw, ph) = s
+                                .rendered_pages
+                                .iter()
+                                .find(|p| p.index == cur)
+                                .or_else(|| s.rendered_pages.first())
+                                .map(|p| (p.page_width_pt.max(100.0), p.page_height_pt.max(75.0)))
+                                .unwrap_or((720.0, 405.0));
+                            (s.compact_mode || vw < 720.0, pw, ph)
+                        });
+                        let cur_mode = present_scale_mode.get_untracked();
+                        let layout =
+                            compute_presentation_slide_layout(vw, vh, pw, ph, cur_mode, compact);
+                        let next_acc = pinch_zoom_accum.get_untracked()
+                            + (layout.effective_percent as f32) * e.delta.0;
+                        let step = next_acc.trunc() as i32;
+                        if step != 0 {
+                            pinch_zoom_accum.set(next_acc - step as f32);
+                            present_scale_mode
+                                .set(step_presentation_scale(cur_mode, layout, step, false));
+                        } else {
+                            pinch_zoom_accum.set(next_acc);
+                        }
+                        return;
+                    }
                     let cur = snapshot.with_untracked(|s| s.zoom_percent);
                     let next_acc = pinch_zoom_accum.get_untracked() + (cur as f32) * e.delta.0;
                     let step = next_acc.trunc() as i32;
@@ -1446,6 +1531,7 @@ fn mount_office_workbench_tree(
                     render_persistent_stage_by_key(
                         key,
                         effective_snap,
+                        viewport_size,
                         inline_edit_open,
                         inline_edit_draft,
                         name_box_editing,
@@ -1459,6 +1545,7 @@ fn mount_office_workbench_tree(
                         data_tool_state.comment_draft,
                         notes_editing,
                         notes_draft,
+                        present_scale_mode,
                         present_elapsed_secs,
                         present_notes_open,
                         ai_popover_open,
@@ -1632,6 +1719,7 @@ fn mount_office_workbench_tree(
 fn render_persistent_stage_by_key(
     key: StageMountKey,
     effective_snap: Memo<Arc<OfficeUiSnapshot>>,
+    viewport_size: Signal<(f32, f32)>,
     inline_edit_open: Signal<bool>,
     inline_edit_draft: Signal<String>,
     name_box_editing: Signal<bool>,
@@ -1645,6 +1733,7 @@ fn render_persistent_stage_by_key(
     comment_draft: Signal<String>,
     notes_editing: Signal<bool>,
     notes_draft: Signal<String>,
+    present_scale_mode: Signal<PresentationScaleMode>,
     present_elapsed_secs: Signal<u64>,
     present_notes_open: Signal<bool>,
     ai_popover_open: Signal<bool>,
@@ -1705,25 +1794,14 @@ fn render_persistent_stage_by_key(
                 render_git_diff_stage(&snap, theme, Arc::clone(&bridge))
             }))
             .into_element(),
-        StageMountKey::PptxPresentation => view()
-            .w_full()
-            .h_full()
-            .child(dynamic(move || {
-                let snap = effective_snap.get();
-                let Some(doc) = snap.document.as_ref() else {
-                    return view().w_full().h_full().into_element();
-                };
-                let theme = OfficeTheme::from_snapshot(&snap);
-                render_pptx_presentation_stage(
-                    &snap,
-                    doc,
-                    present_elapsed_secs,
-                    present_notes_open,
-                    theme,
-                    Arc::clone(&bridge),
-                )
-            }))
-            .into_element(),
+        StageMountKey::PptxPresentation => render_persistent_pptx_presentation_stage(
+            effective_snap,
+            viewport_size,
+            present_scale_mode,
+            present_elapsed_secs,
+            present_notes_open,
+            bridge,
+        ),
         StageMountKey::Empty => view()
             .w_full()
             .h_full()

@@ -54,6 +54,7 @@ use crate::nsh_host::{
 };
 
 const DEFAULT_RENDER_SCALE: f32 = 1.5;
+const PRESENTATION_RENDER_SCALE: f32 = 2.0;
 const INITIAL_OUTLINE_LIMIT: usize = 250;
 const INITIAL_XLSX_ROW_WINDOW: u32 = 120;
 const INITIAL_XLSX_COL_WINDOW: u32 = 32;
@@ -1647,6 +1648,10 @@ impl OfficeSurface {
             }
             OfficeUiCommand::SetPptxLayout(layout) => {
                 self.pptx_layout = layout;
+                if layout == OfficePptxViewLayout::Presentation {
+                    self.ensure_presentation_slide_crisp(self.active_page_or_slide, cx);
+                    self.prewarm_next_pptx_slide(self.active_page_or_slide, cx);
+                }
                 self.mark_dirty(cx);
             }
             OfficeUiCommand::SetReviewFilter(filter) => {
@@ -1788,6 +1793,10 @@ impl OfficeSurface {
                 self.active_page_or_slide = index;
                 self.bump_reveal_request(format!("page:{index}"));
                 self.ensure_page_or_slide_rendered(index, cx);
+                if self.pptx_layout == OfficePptxViewLayout::Presentation {
+                    self.ensure_presentation_slide_crisp(index, cx);
+                    self.prewarm_next_pptx_slide(index, cx);
+                }
                 self.mark_dirty(cx);
             }
             OfficeUiCommand::SelectSheet(sheet_index) => {
@@ -2138,6 +2147,67 @@ impl OfficeSurface {
             };
             let entry = OfficeRenderedPageEntry::from_rendered(index, &rendered);
             let _ = entity.update(cx, |this, cx| {
+                let mut next = this.rendered_pages.iter().cloned().collect::<Vec<_>>();
+                next.retain(|p| p.index != index);
+                next.push(entry);
+                next.sort_by_key(|p| p.index);
+                this.rendered_pages = PtrEqArc::from_arc(Arc::from(next));
+                this.mark_dirty(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn prewarm_next_pptx_slide(&mut self, current_index: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.document.as_ref() else {
+            return;
+        };
+        if let OfficeFormatSummary::Pptx(p) = &doc.summary {
+            let next_idx = current_index + 1;
+            if next_idx < p.slide_count {
+                self.ensure_page_or_slide_rendered(next_idx, cx);
+            }
+        }
+    }
+
+    fn ensure_presentation_slide_crisp(&mut self, index: usize, cx: &mut Context<Self>) {
+        let (Some(session_id), Some(doc)) =
+            (self.active_session_id.clone(), self.document.as_ref())
+        else {
+            return;
+        };
+        let OfficeFormatSummary::Pptx(p) = &doc.summary else {
+            return;
+        };
+        if index >= p.slide_count {
+            return;
+        }
+        if let Some(existing) = self.rendered_pages.iter().find(|p| p.index == index) {
+            let target_min_w = ((existing.page_width_pt * 1.9).round() as u32).min(2400);
+            if existing.width_px >= target_min_w {
+                return;
+            }
+        }
+        let expected_sid = session_id.clone();
+        let driver = self.driver.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            driver
+                .render_page(RenderOfficePageRequest {
+                    session_id,
+                    target: OfficeRenderTarget::PptxSlide { slide_index: index },
+                    scale: PRESENTATION_RENDER_SCALE,
+                })
+                .await
+        });
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let Ok(Ok(rendered)) = runner.await else {
+                return;
+            };
+            let entry = OfficeRenderedPageEntry::from_rendered(index, &rendered);
+            let _ = entity.update(cx, |this, cx| {
+                if this.active_session_id.as_ref() != Some(&expected_sid) {
+                    return;
+                }
                 let mut next = this.rendered_pages.iter().cloned().collect::<Vec<_>>();
                 next.retain(|p| p.index != index);
                 next.push(entry);
@@ -3508,6 +3578,17 @@ impl Render for OfficeSurface {
                 window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Capture || !clipped_bounds.contains(&event.position)
                     {
+                        return;
+                    }
+                    let in_pptx_presentation = entity.upgrade().is_some_and(|e| {
+                        let this = e.read(cx);
+                        this.pptx_layout == OfficePptxViewLayout::Presentation
+                            && this
+                                .document
+                                .as_ref()
+                                .is_some_and(|d| d.engine == OfficeEngineFamily::Pptx)
+                    });
+                    if in_pptx_presentation {
                         return;
                     }
                     let zoom_mod = event.modifiers.control || event.modifiers.platform;
