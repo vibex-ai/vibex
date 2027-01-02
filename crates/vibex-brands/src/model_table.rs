@@ -412,6 +412,10 @@ pub const OPENROUTER_PROVIDER_BRANDS: &[(&str, Mark)] = &[
         themed_model_asset("model-providers/lmstudio.svg"),
     ),
     ("magpie", themed_model_asset("model-providers/magpie.svg")),
+    (
+        "aiapi-network",
+        colored_model_asset("model-providers/aiapi-network.svg"),
+    ),
 ];
 
 pub const OPENROUTER_MODEL_BRAND_PREFIXES: &[(&str, Mark)] = &[
@@ -1032,6 +1036,10 @@ const MODEL_PROVIDER_MARK_ASSETS: &[(&str, &[u8])] = &[
     (
         "model-providers/ai21.svg",
         include_bytes!("../../../apps/desktop/assets/icons/model-providers/ai21.svg"),
+    ),
+    (
+        "model-providers/aiapi-network.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/model-providers/aiapi-network.svg"),
     ),
     (
         "model-providers/aihubmix.svg",

@@ -3343,6 +3343,7 @@ pub fn classify_preset_category(
         "modelscope",
         "anyrouter",
         "opendesign",
+        "aiapi-network",
         "tencent-coding-plan",
         "volcengine-coding-plan",
         "alibaba-coding-plan",

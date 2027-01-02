@@ -12872,6 +12872,7 @@ fn provider_preset_category(preset: &vibex_core::ProviderPreset) -> ProviderPres
             | "modelscope"
             | "anyrouter"
             | "opendesign"
+            | "aiapi-network"
             | "tencent-coding-plan"
             | "volcengine-coding-plan"
             | "alibaba-coding-plan"
