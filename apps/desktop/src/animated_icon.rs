@@ -45,7 +45,8 @@ pub enum AnimatedIconKind {
     Extensions,
     /// `speedometer.svg`: gauge arc with teardrop needle sweeping toward peak.
     Speedometer,
-    /// `git-branch.svg`: branch arc flexing smoothly with an upper commit bloom.
+    /// `git-branch.svg`: branch junction gliding smoothly up the trunk as the
+    /// upper commit node blooms an active center dot.
     GitBranch,
     /// `workflow.svg`: two-stage node cascade with conduit signal flow.
     Workflow,
@@ -72,12 +73,15 @@ pub enum AnimatedIconKind {
     Archive,
     /// `clock.svg`: full 360° minute sweep and 60° hour advance.
     Clock,
-    /// `square-terminal.svg`: `>` prompt and `_` cursor gliding calmly right.
+    /// `square-terminal.svg`: steady frame with prompt and cursor dropping
+    /// cleanly to the next line as a command line types above.
     SquareTerminal,
     /// `arrow-left.svg`: arrow gliding left with subtle shaft stretch.
     ArrowLeft,
     /// `arrow-right.svg`: arrow gliding right with subtle shaft stretch.
     ArrowRight,
+    /// `arrow-down.svg`: arrow gliding downward with subtle shaft stretch.
+    ArrowDown,
     /// `rotate-ccw.svg`: static SVG sprite turning 180° counter-clockwise.
     RotateCcw,
     /// `bot.svg`: antenna wiggle, gentle bob, and eye blink.
@@ -480,6 +484,7 @@ fn paint_vector_icon(
         AnimatedIconKind::SquareTerminal => paint_square_terminal(t, bounds, color, window),
         AnimatedIconKind::ArrowLeft => paint_arrow_horizontal(t, -1.0, bounds, color, window),
         AnimatedIconKind::ArrowRight => paint_arrow_horizontal(t, 1.0, bounds, color, window),
+        AnimatedIconKind::ArrowDown => paint_arrow_down(t, bounds, color, window),
         AnimatedIconKind::Bot => paint_bot(t, bounds, color, window),
         AnimatedIconKind::Monitor => paint_monitor(t, bounds, color, window),
         AnimatedIconKind::Smartphone => paint_smartphone(t, bounds, color, window),
@@ -716,37 +721,51 @@ fn paint_git_branch(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Wi
         return;
     };
 
-    // Exact paths from `icons/vibex/git-branch.svg`:
+    // Exact paths from `icons/git-branch.svg`:
     // Stem x=6 from y=3..15, bottom commit (6, 18, r=3), upper commit (18, 6, r=3),
     // quarter-circle branch arc (6, 15) -> (15, 6).
     //
-    // A quiet nudge: the branch bows slightly as the upper commit node shifts.
+    // Smooth, non-flashing morph: every stroke remains continuous at full ink
+    // opacity while the branch fork glides cleanly up the trunk (`y = 15 -> 9.8`)
+    // and the upper commit node lifts slightly and blooms a solid active dot.
+    let spring = motion::ease_out_back(t);
     let smooth = motion::EASE_IN_OUT.eval(t);
 
-    let top_cx = 18.0 + 0.45 * smooth;
-    let top_cy = 6.0 - 0.55 * smooth;
-    let top_r = 3.0 + 0.16 * smooth;
+    let trunk_top_y = motion::lerp(3.0, 2.4, smooth);
+    let fork_y = motion::lerp(15.0, 9.8, spring);
+    let top_cx = motion::lerp(18.0, 18.6, spring);
+    let top_cy = motion::lerp(6.0, 5.4, spring);
+    let top_r = motion::lerp(3.0, 3.35, smooth);
     let attach_x = top_cx - top_r;
     let attach_y = top_cy;
 
     let dx = attach_x - 6.0;
-    let dy = 15.0 - attach_y;
-    let arch_lift = 0.7 * smooth;
+    let dy = fork_y - attach_y;
 
     let mut pb = vb.stroke(2.0);
-    pb.move_to(vb.pt(6.0, 3.0));
+    pb.move_to(vb.pt(6.0, trunk_top_y));
     pb.line_to(vb.pt(6.0, 15.0));
 
-    pb.move_to(vb.pt(6.0, 15.0));
+    pb.move_to(vb.pt(6.0, fork_y));
     pb.cubic_bezier_to(
         vb.pt(attach_x, attach_y),
-        vb.pt(6.0, 15.0 - dy * CIRCLE_KAPPA - arch_lift * 0.65),
-        vb.pt(attach_x - dx * CIRCLE_KAPPA - arch_lift * 0.45, attach_y),
+        vb.pt(6.0, fork_y - dy * CIRCLE_KAPPA),
+        vb.pt(attach_x - dx * CIRCLE_KAPPA, attach_y),
     );
 
     add_circle_contour(&mut pb, vb, top_cx, top_cy, top_r);
     add_circle_contour(&mut pb, vb, 6.0, 18.0, 3.0);
     paint_builder(pb, color, window);
+
+    if t > 0.05 {
+        let dot_t = ((t - 0.05) / 0.95).clamp(0.0, 1.0);
+        let dot_r = 1.55 * motion::EASE_OUT_EXPO.eval(dot_t);
+        if dot_r > 0.15 {
+            let mut dot = vb.fill(FillRule::NonZero);
+            add_circle_contour(&mut dot, vb, top_cx, top_cy, dot_r);
+            paint_builder(dot, color, window);
+        }
+    }
 }
 
 fn paint_workflow(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
@@ -1228,26 +1247,62 @@ fn paint_square_terminal(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &m
     let Some(vb) = Vb::new(bounds, 24.0) else {
         return;
     };
-    let smooth = motion::EASE_IN_OUT.eval(t);
+    let expo = motion::EASE_OUT_EXPO.eval(t);
 
     // Exact paths from `square-terminal.svg`:
     // rect(x=3, y=3, w=18, h=18, rx=2), prompt `m7 11 2-2-2-2`, cursor `M11 13 h4`.
     //
-    // Calm, non-flashing motion: outer frame stays rock-steady while the `>`
-    // chevron and `_` cursor glide cleanly forward across the prompt line at
-    // steady full ink opacity.
+    // Calm, non-flashing motion tuned for 14px legibility: outer frame stays
+    // rock-steady while the `>` prompt and `_` cursor glide smoothly down onto
+    // the next line at steady full opacity, making room for a previous command
+    // line to draw cleanly across the upper row.
     let mut pb = vb.stroke(2.0);
     add_rotated_rounded_rect(&mut pb, vb, [12.0, 12.0], [18.0, 18.0], 2.0, 0.0);
 
-    let prompt_dx = 0.85 * smooth;
-    pb.move_to(vb.pt(7.0 + prompt_dx, 11.0));
-    pb.line_to(vb.pt(9.0 + prompt_dx, 9.0));
-    pb.line_to(vb.pt(7.0 + prompt_dx, 7.0));
+    let prompt_dx = 0.8 * expo;
+    let prompt_dy = 4.0 * expo;
+    pb.move_to(vb.pt(7.0 + prompt_dx, 11.0 + prompt_dy));
+    pb.line_to(vb.pt(9.0 + prompt_dx, 9.0 + prompt_dy));
+    pb.line_to(vb.pt(7.0 + prompt_dx, 7.0 + prompt_dy));
 
-    let cursor_x0 = 11.0 + 0.45 * smooth;
-    let cursor_x1 = 15.0 + 0.85 * smooth;
-    pb.move_to(vb.pt(cursor_x0, 13.0));
-    pb.line_to(vb.pt(cursor_x1, 13.0));
+    let cursor_dx = 1.2 * expo;
+    let cursor_dy = 3.5 * expo;
+    pb.move_to(vb.pt(11.0 + cursor_dx, 13.0 + cursor_dy));
+    pb.line_to(vb.pt(15.0 + cursor_dx, 13.0 + cursor_dy));
+    paint_builder(pb, color, window);
+
+    if t > 0.18 {
+        let line_t = ((t - 0.18) / 0.82).clamp(0.0, 1.0);
+        let typed = motion::EASE_OUT_EXPO.eval(line_t);
+        let alpha = (line_t * 2.5).clamp(0.0, 1.0);
+        let mut cmd = vb.stroke(1.85);
+        cmd.move_to(vb.pt(7.0, 7.2));
+        cmd.line_to(vb.pt(7.0 + 9.5 * typed, 7.2));
+        paint_builder(cmd, color.opacity(alpha), window);
+    }
+}
+
+fn paint_arrow_down(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let spring = motion::ease_out_back(t);
+    let wave = (t * PI).sin();
+    let shift = (2.0 * spring + 0.9 * wave).min(3.0);
+    let stretch = 1.15 * wave;
+
+    // Exact paths from `lucide-arrow-down` (`IconName::ArrowDown`):
+    // shaft (12, 5) -> (12, 19), chevron (5, 12) -> (12, 19) -> (19, 12).
+    let tip_y = 19.0 + shift;
+    let tail_y = (5.0 + shift - stretch).max(2.0);
+    let wing_y = tip_y - 7.0;
+
+    let mut pb = vb.stroke(2.0);
+    pb.move_to(vb.pt(12.0, tail_y));
+    pb.line_to(vb.pt(12.0, tip_y));
+    pb.move_to(vb.pt(5.0, wing_y));
+    pb.line_to(vb.pt(12.0, tip_y));
+    pb.line_to(vb.pt(19.0, wing_y));
     paint_builder(pb, color, window);
 }
 
@@ -1498,7 +1553,7 @@ fn paint_crosshair(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Win
 mod tests {
     use super::*;
 
-    const ALL_VECTOR_KINDS: [AnimatedIconKind; 27] = [
+    const ALL_VECTOR_KINDS: [AnimatedIconKind; 28] = [
         AnimatedIconKind::Plus,
         AnimatedIconKind::MessageSquare,
         AnimatedIconKind::BotCircleFill,
@@ -1518,6 +1573,7 @@ mod tests {
         AnimatedIconKind::SquareTerminal,
         AnimatedIconKind::ArrowLeft,
         AnimatedIconKind::ArrowRight,
+        AnimatedIconKind::ArrowDown,
         AnimatedIconKind::Bot,
         AnimatedIconKind::Monitor,
         AnimatedIconKind::Smartphone,

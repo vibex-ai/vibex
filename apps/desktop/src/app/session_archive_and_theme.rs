@@ -10346,6 +10346,15 @@ impl VibexWorkbench {
             } else {
                 gpui_component::button::ButtonVariant::Ghost
             };
+        const UPDATE_HOVER_KEY: &str = "titlebar-icon:update";
+        let update_arrow = |icon_size: f32| {
+            crate::animated_icon::AnimatedIcon::for_hover_key(
+                crate::animated_icon::AnimatedIconKind::ArrowDown,
+                UPDATE_HOVER_KEY,
+            )
+            .size(px(icon_size))
+            .text_color(entry_color)
+        };
         let mut trigger = Button::new("open-update")
             .small()
             .with_variant(button_variant)
@@ -10363,11 +10372,7 @@ impl VibexWorkbench {
                 h_flex()
                     .items_center()
                     .gap_1()
-                    .child(
-                        Icon::new(IconName::ArrowDown)
-                            .size(px(16.0))
-                            .text_color(entry_color),
-                    )
+                    .child(update_arrow(16.0))
                     .child(
                         div()
                             .text_xs()
@@ -10377,25 +10382,25 @@ impl VibexWorkbench {
                     ),
             );
         } else {
-            trigger = trigger.size(px(32.0)).px_0().child(
-                Icon::new(IconName::ArrowDown)
-                    .size(px(18.0))
-                    .text_color(entry_color),
-            );
+            trigger = trigger.size(px(32.0)).px_0().child(update_arrow(18.0));
         }
-        let trigger = trigger
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this
-                    .update_panel_dismissed_by_mouse_down_out_at
-                    .take()
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
-                {
-                    return;
-                }
-                let open = this.update_panel_open;
-                this.set_update_panel_open(!open, cx);
-            }))
-            .debug_selector(|| "title-bar-update-entry".to_string());
+        let trigger = crate::animated_icon::hover_icon_wrapper(
+            UPDATE_HOVER_KEY,
+            cx.entity_id(),
+            trigger
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this
+                        .update_panel_dismissed_by_mouse_down_out_at
+                        .take()
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+                    {
+                        return;
+                    }
+                    let open = this.update_panel_open;
+                    this.set_update_panel_open(!open, cx);
+                }))
+                .debug_selector(|| "title-bar-update-entry".to_string()),
+        );
         div()
             .relative()
             .flex_none()
