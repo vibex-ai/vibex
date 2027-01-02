@@ -78,7 +78,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 Client presentation, state reconciliation, and surface-specific contracts:
 
 ### Desktop Workbench (GPUI)
-- [Desktop Components](surfaces/desktop-components.md) — component library rules, gpui-kit integration, reusable controls
+- [Desktop Components](surfaces/desktop-components.md) — component library rules, gpui-kit integration, reusable controls, GPUI entity re-entrancy & deferred window lifecycle
 - [Desktop Composer & Sidebar](surfaces/desktop-composer-sidebar.md) — composer interactions, attachments, sidebar tree controls
 - [Composer Drafts](surfaces/composer-drafts.md) — desktop saved prompt drafts, atomic swap, hover preview, scoped/all popover, managed image blobs, and 6-second undo
 - [Desktop Styling & Themes](surfaces/desktop-styling-themes.md) — semantic token source, light/dark themes, density and spacing

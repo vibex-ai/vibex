@@ -238,46 +238,102 @@ direct hover override on its preview-tab add button.
 
 ### Entity Update Reentrancy
 
-An entity update callback must not synchronously update the same entity through
-another handle. GPUI panics when an `Entity::update` for `FoundationSettings`
-(or any other view) is re-entered, including when a sibling workbench callback
-publishes a result back to that view. Defer the cross-entity update until the
-current effect cycle completes:
+GPUI leases each `Entity<T>` exclusively for the duration of an `Entity::update`
+call. Any synchronous `update`, `read`, or `read_with` against an entity that is
+already leased on the current call stack panics at runtime (`double lease` /
+re-entrant borrow). This applies to **reads as well as writes**, and wrapping a
+call in `WeakEntity::read_with(..).ok()` or `WeakEntity::update(..).ok()` does
+**not** convert a lease panic into an `Err`.
 
-```rust
-let settings = self.settings_view.clone();
-cx.defer(move |cx| {
-    let _ = settings.update(cx, |settings, cx| {
-        settings.operation_note = note;
-        cx.notify();
-    });
-});
-```
+Treat these four patterns as mandatory re-entrancy boundaries in `apps/desktop`:
 
-Keep local state mutations inside the active callback; only the hand-off to a
-currently-updating entity needs to be deferred.
+1. **Cross-entity callbacks and hand-offs**: an update callback on entity `A`
+   must not synchronously update or read `A` through another handle (including
+   when a sibling workbench callback publishes a result back to `A`, or when a
+   view such as `FoundationSettings::activate_settings_section` runs inside
+   `VibexWorkbench::update` and needs to call back into `VibexWorkbench`). Keep
+   local state mutations inside the active callback and defer the cross-entity
+   hand-off to the end of the effect cycle with `cx.defer`:
 
-The direction matters less than the lease: a view handing work back to the
-workbench hits the same panic when the workbench is the entity already on the
-stack. `FoundationSettings::activate_settings_section` is reached from callbacks
-that run inside `VibexWorkbench::update` (the sidebar's More menu opens the
-archived page, the General page's Manage button does the same, and the command
-palette switches sections), so every section that touches the workbench defers
-that touch instead of performing it inline: the archived list loads through
-`request_archived_sessions_load`, the storage probe through
-`request_storage_usage_probe`, and the About update check through
-`request_about_update_check`. A reading call is not exempt — a leased entity
-panics on `read_with` too, and `WeakEntity::read_with(..).ok()` does not turn
-that panic into an `Err`.
+   ```rust
+   let settings = self.settings_view.clone();
+   cx.defer(move |cx| {
+       let _ = settings.update(cx, |settings, cx| {
+           settings.operation_note = note;
+           cx.notify();
+       });
+   });
+   ```
 
-Window activation and owned-window removal also cross this boundary. Activating
-or closing a separate window can synchronously deliver the main window's
-`observe_window_activation` callback; when that callback updates the entity
-already handling the request, GPUI panics. Defer the `WindowHandle::update` that
-activates or removes the window until the requesting entity's update has
-returned. Keep the existing activation, application foregrounding, refresh,
-closing-guard, and stale-window recovery behavior inside that deferred
-operation.
+   For example, `FoundationSettings::activate_settings_section` is reached from
+   callbacks that run inside `VibexWorkbench::update` (the sidebar's More menu,
+   the General page's Manage button, and the command palette), so every section
+   that touches the workbench defers that touch (`request_archived_sessions_load`,
+   `request_storage_usage_probe`, `request_about_update_check`).
+
+2. **Parent-to-child updates and delegates**: when a parent entity updates a
+   child entity or refreshes an entity-backed delegate (`TableDelegate`, list
+   delegates), never let the child or delegate upgrade and read the parent
+   inline. Snapshot the required parent data before entering the child update
+   and pass owned values across the boundary (see
+   [GPUI Parent / Child Entity Updates](./desktop-state.md#gpui-parent--child-entity-updates)).
+
+3. **Window activation (`activate_window`)**: activating a separate window from
+   inside an entity update (for example raising an existing detached preview,
+   session pop-out, Computer/Phone panel, Bot Live pill, or plugin floating
+   window, or raising the main window on dock-back) can synchronously deliver
+   the main window's `observe_window_activation` callback on native platforms.
+   Because that observer updates `VibexWorkbench`, inline activation panics.
+   Always defer activation through `crate::gpui_ext::defer_window_activation`
+   (or `cx.defer` when stale-handle recovery is needed, checking
+   `cx.windows().contains(&handle)` synchronously first and retaining a deferred
+   `.is_err()` fallback):
+
+   ```rust
+   // Wrong: synchronous OS activation can re-enter `observe_window_activation`.
+   let _ = handle.update(cx, |_, window, cx| {
+       window.activate_window();
+       cx.activate(true);
+       window.refresh();
+   });
+
+   // Correct: runs at the end of the effect cycle after entity leases end.
+   defer_window_activation(handle, cx, true, |window, _| window.refresh());
+   ```
+
+4. **Owned-window removal (`remove_window`)**: calling
+   `handle.update(cx, |_, window, _| window.remove_window())` synchronously
+   drops `Box<Window>` during `trail()`, which both invokes `on_window_closed`
+   observers and destroys the native window — returning OS focus to the main
+   window and potentially firing `observe_window_activation` inline. Always
+   `.take()` / remove the handle from entity state first (so close observers
+   never clear a replacement window or stop a handed-over stream), then defer
+   teardown through `crate::gpui_ext::defer_window_removal` (or `cx.defer` with
+   a closing-window guard cell such as `preview_window_closing` /
+   `closing_window_id` when the close observer performs a hand-back):
+
+   ```rust
+   // Wrong: destroys the native window while `VibexWorkbench` is still leased.
+   if let Some(handle) = self.computer_panel_window.take() {
+       let _ = handle.update(cx, |_, window, _| window.remove_window());
+   }
+
+   // Correct: state is detached synchronously; OS window teardown is deferred.
+   if let Some(handle) = self.computer_panel_window.take() {
+       defer_window_removal(handle, cx);
+   }
+   ```
+
+**Testing requirement:** GPUI's `TestPlatform` delivers
+`observe_window_activation` asynchronously on the foreground executor, so a test
+that only calls a method and waits for `run_until_parked()` will not catch an
+inline activation bug. Behavioral GPUI regression tests must assert directly
+inside the entity's `update` closure that `cx.active_window()` has not yet
+switched and `cx.windows().contains(&handle)` is still `true` before the update
+returns, then verify activation/removal completed once `cx.update` flushes
+effects. For removal paths, also register a synchronous `cx.on_window_closed`
+probe that updates the owning entity directly — any inline `remove_window()`
+regression will then fail immediately with a double-lease panic.
 
 ### Cached Views Take Their Size From the Cache Style
 

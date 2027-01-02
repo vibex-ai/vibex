@@ -123,6 +123,12 @@ update, then re-derive the component from that snapshot — for example
 points are the parent's own event handlers and async state transitions, not
 `render`.
 
+For cross-entity callbacks, window activation (`defer_window_activation`), and
+owned-window removal (`defer_window_removal`) that can synchronously re-enter a
+leased entity via `observe_window_activation` or `on_window_closed`, follow the
+full re-entrancy contract in
+[Desktop Components — Entity Update Reentrancy](./desktop-components.md#entity-update-reentrancy).
+
 ## Scenario: GPUI Desktop UI-State Persistence
 
 ### 1. Scope / Trigger

@@ -33,6 +33,13 @@ Detailed surface contracts live in:
 - Loading, empty, streaming, error, reconnecting, and permission-pending states
   are handled without layout jumps.
 - Components are keyboard accessible where interaction exists.
+- GPUI entity updates never synchronously re-enter a leased entity (`update`,
+  `read`, or `read_with`), including through reverse parent reads, component
+  delegates, or OS window activation/removal (`observe_window_activation` /
+  `on_window_closed`). Pass owned snapshots into child updates, break
+  cross-entity cycles with `cx.defer`, and route secondary window activation and
+  teardown through `defer_window_activation` / `defer_window_removal` (see
+  [Desktop Components — Entity Update Reentrancy](./desktop-components.md#entity-update-reentrancy)).
 - Rendering that pauses itself because the window is inactive (paused repeating
   animations, skipped repaints) is an opt-in appearance preference, never an
   unconditional default: it saves power, but it freezes the window the user
@@ -95,6 +102,9 @@ Add tests or headless UI coverage for:
 - Provider injection preview redaction.
 - Git diff and destructive action confirmation.
 - Mobile layout for session detail, Git changes, terminal, and Provider switch.
+- GPUI cross-entity hand-offs and multi-window activation/removal paths (verify
+  inside `entity.update` that target windows do not activate or close inline and
+  attach a synchronous `on_window_closed` probe where applicable).
 - Dark mode snapshots or visual checks for major screens.
 
 ### Desktop Static Guard, Fake Agent & UI Driver Workflow
