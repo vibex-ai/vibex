@@ -12491,11 +12491,18 @@ pub fn render_direct_chat_stage(
             for offer in memo.offers {
                 let offer_id = offer.offer_id.clone();
                 let offer_id_dismiss = offer.offer_id.clone();
-                let grant_project_id = offer
-                    .payload
-                    .get("projectId")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| ProjectId::parse(s).ok());
+                let offer_key = format!("direct-offer-{}", offer.offer_id);
+                let grant_project_id =
+                    matches!(offer.kind.as_str(), "grant_project" | "authorize_project")
+                        .then(|| {
+                            offer
+                                .payload
+                                .get("projectId")
+                                .or_else(|| offer.payload.get("project_id"))
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| ProjectId::parse(s).ok())
+                        })
+                        .flatten();
                 let b_accept = bridge.clone();
                 let b_dismiss = bridge.clone();
                 let bid_accept = memo.bot_id.clone();
@@ -12503,6 +12510,7 @@ pub fn render_direct_chat_stage(
 
                 col = col.child(
                     view()
+                        .key(offer_key)
                         .w_full()
                         .min_w(px(0.0))
                         .flex_row()
@@ -28159,6 +28167,227 @@ mod tests {
             dismissed_cmd,
             Some((bot_id, offer_id)),
             "clicking the offer card close button mid-stream must emit BotSpaceCommand::DismissOffer"
+        );
+    }
+
+    #[test]
+    fn offer_card_accept_emits_accept_offer_and_scopes_grant_project_id() {
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use std::cell::RefCell;
+        use std::sync::Arc;
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotOfferCard,
+            BotRecord, BotReplyStyle, BotStatusSnapshot, ProjectId, SessionToolSettings,
+            WorkspaceId,
+        };
+
+        #[derive(Default)]
+        struct FixedWidthTextEngine;
+        impl TextEngine for FixedWidthTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 8.0),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::new();
+        let home_sid = VibexSessionId::new();
+        let project_id = ProjectId::new();
+
+        let make_snap = |offer: BotOfferCard| {
+            let mut snap = BotSpaceSnapshot::default();
+            snap.statuses.push(BotStatusSnapshot {
+                bot: BotRecord {
+                    id: bot_id.clone(),
+                    slug: "nova".into(),
+                    name: "Nova".into(),
+                    description: String::new(),
+                    backing_kind: Default::default(),
+                    cloud_assistant_account_id: None,
+                    template_id: None,
+                    avatar: BotAvatar::default(),
+                    reply_style: BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: true,
+                    default_runtime: None,
+                    autonomy_preset: BotAutonomyPreset::default(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: SessionToolSettings::default(),
+                    execution_policy: BotExecutionPolicy::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    home_workspace_id: WorkspaceId::new(),
+                    home_session_id: Some(home_sid.clone()),
+                    accepted_offers: Vec::new(),
+                    memory_config: BotMemoryConfig::default(),
+                    look_around: BotLookAroundConfig::default(),
+                    peer_link_preset: Default::default(),
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                    archived_at_ms: None,
+                },
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            });
+            snap.direct_offers.push(offer);
+            snap
+        };
+
+        let click_offer_and_capture = |offer: BotOfferCard| {
+            let snap = make_snap(offer);
+            let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+            type Setup = (BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+            thread_local! {
+                static ACCEPT_SETUP: RefCell<Option<Setup>> = const { RefCell::new(None) };
+            }
+            ACCEPT_SETUP.with(|slot| {
+                *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge));
+            });
+
+            #[component]
+            fn AcceptOfferHarness() -> impl IntoElement {
+                let (bot_id, initial_snap, bridge) = ACCEPT_SETUP
+                    .with(|slot| slot.borrow_mut().take())
+                    .expect("accept offer setup populated");
+                let snapshot = signal(Arc::new(initial_snap));
+                let theme_memo = computed(move || snapshot.with(|s| SpaceTheme::from_snapshot(s)));
+                let composer_text = signal(String::new());
+                let reply_quote = signal(None);
+                let quick_menu_open = signal(false);
+                let runtime_menu_open = signal(false);
+                let runtime_picker = BotRuntimePickerSignals::new();
+                let inspector_open = signal(false);
+                let inspector_tab = signal(0usize);
+                let avatar_clock = use_avatar_clock();
+
+                view().size_full().flex_row().overflow_hidden().child(
+                    super::render_direct_chat_stage(
+                        bot_id,
+                        snapshot,
+                        theme_memo,
+                        bridge,
+                        composer_text,
+                        reply_quote,
+                        signal(None),
+                        quick_menu_open,
+                        runtime_menu_open,
+                        signal(false),
+                        signal(false),
+                        runtime_picker,
+                        inspector_open,
+                        inspector_tab,
+                        avatar_clock,
+                    ),
+                )
+            }
+
+            let mut core = Core::new(
+                FixedWidthTextEngine,
+                Size {
+                    width: Points(720.0),
+                    height: Points(680.0),
+                },
+            );
+            let root = Root::new::<AcceptOfferHarness>(|| ());
+            core.mount_root(&root);
+
+            let mut mounted_views: Vec<NodeId> = Vec::new();
+            for _ in 0..4 {
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        if let MountItem::Create {
+                            id,
+                            kind: ViewKind::View,
+                        } = item
+                        {
+                            mounted_views.push(id);
+                        }
+                    }
+                }
+            }
+            for id in mounted_views {
+                core.component_event(id, EventKind::Press, &EventPayload::None);
+                while let Ok(cmd) = rx.try_recv() {
+                    if let BotSpaceCommand::AcceptOffer {
+                        bot_id,
+                        offer_id,
+                        grant_project_id,
+                    } = cmd
+                    {
+                        return Some((bot_id, offer_id, grant_project_id));
+                    }
+                }
+            }
+            None
+        };
+
+        let custom_cmd = click_offer_and_capture(BotOfferCard {
+            offer_id: "start-ticket-6".into(),
+            kind: "custom".into(),
+            title: "下一棒就绪".into(),
+            description: "派发 Worker 执行优化".into(),
+            action_label: "启动工单 #6 优化".into(),
+            payload: serde_json::json!({ "projectId": project_id.as_str() }),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 2_000,
+            session_id: Some(home_sid.clone()),
+        });
+        assert_eq!(
+            custom_cmd,
+            Some((bot_id.clone(), "start-ticket-6".to_string(), None)),
+            "custom offer must emit AcceptOffer without implicitly granting projectId"
+        );
+
+        let grant_cmd = click_offer_and_capture(BotOfferCard {
+            offer_id: "grant-proj-1".into(),
+            kind: "grant_project".into(),
+            title: "Authorize repo".into(),
+            description: "Grant access to project".into(),
+            action_label: "Grant access".into(),
+            payload: serde_json::json!({ "projectId": project_id.as_str() }),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 2_000,
+            session_id: Some(home_sid.clone()),
+        });
+        assert_eq!(
+            grant_cmd,
+            Some((bot_id.clone(), "grant-proj-1".to_string(), Some(project_id))),
+            "grant_project offer must forward parsed grant_project_id"
         );
     }
 

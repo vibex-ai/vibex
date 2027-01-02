@@ -1041,6 +1041,7 @@ impl BotHandle {
                     UserMessageDelivery::Prompt,
                     None,
                     None,
+                    None,
                     Some(tx),
                 )
                 .await;
@@ -1094,6 +1095,7 @@ impl BotHandle {
                 request.delivery,
                 request.correlation_id,
                 Some(request.message_idempotency_key),
+                None,
                 None,
             )
             .await
@@ -1266,7 +1268,8 @@ impl BotHandle {
     }
 
     pub fn accept_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
-        self.service.accept_offer(bot_id, offer_id)
+        self.service
+            .accept_offer_with_project(bot_id, offer_id, None)
     }
 
     pub fn dismiss_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
@@ -1371,29 +1374,8 @@ impl BotHandle {
         offer_key: &str,
         grant_project_id: Option<ProjectId>,
     ) -> VibexResult<BotRecord> {
-        let mut bot = self.service.accept_offer(bot_id, offer_key)?;
-        if let Some(project_id) = grant_project_id
-            && !bot.allowed_project_ids.contains(&project_id)
-        {
-            let mut next = bot.allowed_project_ids.clone();
-            next.push(project_id);
-            bot = self.service.update_bot(UpdateBotRequest {
-                bot_id: bot.id.clone(),
-                name: None,
-                description: None,
-                avatar: None,
-                reply_style: None,
-                soul: None,
-                default_runtime: None,
-                autonomy_preset: None,
-                execution_policy: None,
-                allowed_project_ids: Some(next),
-                skill_project_ids: None,
-                memory_config: None,
-                look_around: None,
-            })?;
-        }
-        Ok(bot)
+        self.service
+            .accept_offer_with_project(bot_id, offer_key, grant_project_id)
     }
 
     pub fn is_project_allowed_for_session(
@@ -4784,6 +4766,106 @@ impl BotService {
     }
 }
 
+fn offer_is_host_only_ack(kind: &str) -> bool {
+    matches!(
+        kind,
+        "forge_ci_permission_escalation" | "forge_pre_review_triage" | "authorize_project"
+    )
+}
+
+fn resolve_offer_followup_session(
+    conn: &DbConnection,
+    bot: &BotRecord,
+    card_session_id: Option<&VibexSessionId>,
+) -> Option<VibexSessionId> {
+    let is_active_bot_chat_session = |sid: &VibexSessionId| -> bool {
+        let Some(session) = SessionRepository::get(conn, sid).ok().flatten() else {
+            return false;
+        };
+        if session.deleted_at_ms.is_some() || session.archived_at_ms.is_some() {
+            return false;
+        }
+        if bot.home_session_id.as_ref() == Some(sid) {
+            return true;
+        }
+        matches!(
+            BotSessionRepository::get_by_session(conn, sid).ok().flatten(),
+            Some(link) if link.bot_id == bot.id && link.kind != BotSessionKind::StandbyTopic
+        )
+    };
+    card_session_id
+        .filter(|sid| is_active_bot_chat_session(sid))
+        .cloned()
+        .or_else(|| {
+            bot.home_session_id
+                .as_ref()
+                .filter(|sid| is_active_bot_chat_session(sid))
+                .cloned()
+        })
+}
+
+fn format_accepted_offer_user_text(card: &BotOfferCard) -> String {
+    let action = card.action_label.trim();
+    let title = card.title.trim();
+    match (action.is_empty(), title.is_empty()) {
+        (false, false) if !action.eq_ignore_ascii_case(title) => format!("{action} — {title}"),
+        (false, _) => action.to_string(),
+        (true, false) => title.to_string(),
+        (true, true) => card.offer_id.clone(),
+    }
+}
+
+fn format_accepted_offer_prompt_context(
+    card: &BotOfferCard,
+    granted_project_id: Option<&ProjectId>,
+    suggestion_started: bool,
+) -> String {
+    let sanitize = |raw: &str| {
+        raw.trim().replace(
+            "</vibex_accepted_bot_offer>",
+            "&lt;/vibex_accepted_bot_offer&gt;",
+        )
+    };
+    let mut lines = vec![
+        "The owner clicked the action button on your inline offer card and authorized you to proceed under owner authority (authority=owner).".to_string(),
+        format!("offerId: {}", sanitize(&card.offer_id)),
+        format!("kind: {}", sanitize(&card.kind)),
+    ];
+    let action = sanitize(&card.action_label);
+    if !action.is_empty() {
+        lines.push(format!("actionLabel: {action}"));
+    }
+    let title = sanitize(&card.title);
+    if !title.is_empty() {
+        lines.push(format!("title: {title}"));
+    }
+    let description = sanitize(&card.description);
+    if !description.is_empty() {
+        lines.push(format!("description: {description}"));
+    }
+    if !card.payload.is_null()
+        && card.payload.as_object().is_none_or(|obj| !obj.is_empty())
+        && let Ok(payload_json) = serde_json::to_string(&card.payload)
+    {
+        let payload_clean = sanitize(&payload_json);
+        let truncated: String = payload_clean.chars().take(2048).collect();
+        lines.push(format!("payload: {truncated}"));
+    }
+    if let Some(project_id) = granted_project_id {
+        lines.push(format!(
+            "hostSideEffect: project access was already granted for projectId={}",
+            project_id.as_str()
+        ));
+    }
+    if suggestion_started {
+        lines.push("hostSideEffect: matching Up Next suggestion was marked as started".to_string());
+    }
+    format!(
+        "<vibex_accepted_bot_offer>\n{}\n</vibex_accepted_bot_offer>",
+        lines.join("\n")
+    )
+}
+
 pub(crate) fn parse_bot_watch_repo_ref(raw: &str) -> Option<vibex_core::ForgeRepoRef> {
     let trimmed = raw.trim().trim_end_matches(".git");
     let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
@@ -8078,6 +8160,7 @@ impl BotService {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -8096,6 +8179,7 @@ impl BotService {
         delivery: UserMessageDelivery,
         correlation_id: Option<vibex_core::CorrelationId>,
         idempotency_key: Option<String>,
+        extra_turn_context: Option<String>,
         on_dispatched: Option<tokio::sync::oneshot::Sender<Vec<TimelineItem>>>,
     ) -> VibexResult<Vec<TimelineItem>> {
         let bot = self.get_bot(bot_id)?;
@@ -8323,6 +8407,15 @@ impl BotService {
             }
         };
 
+        let assembled_with_turn_context = match extra_turn_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(extra) => format!("{assembled_with_seed}\n\n{extra}"),
+            None => assembled_with_seed,
+        };
+
         let raw_turn_text = text.clone();
         // Keep Owner chat transcript clean; carry provenance & Bot system prompt
         // in authority-composed `prompt_context`. Automated routine/worker wakes
@@ -8332,13 +8425,13 @@ impl BotService {
                 text,
                 Some(format!(
                     "{}\n\n<vibex_turn_provenance>\n[From {} · {} · authority=owner]\n</vibex_turn_provenance>",
-                    assembled_with_seed, sender_label, source_kind
+                    assembled_with_turn_context, sender_label, source_kind
                 )),
                 MessageProvenance::human_input(),
             ),
             BotInputAuthority::OwnerRoutine | BotInputAuthority::InfoOnly => (
                 envelope.format_for_prompt(),
-                Some(assembled_with_seed),
+                Some(assembled_with_turn_context),
                 MessageProvenance::SystemContinuation {
                     policy_id: format!("bot:{source_kind}"),
                     trigger_event_id: format!("bot-{}", BotWaitId::new().as_str()),
@@ -9987,42 +10080,39 @@ impl BotService {
         Ok(bot)
     }
 
-    fn accept_offer(self: &Arc<Self>, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
-        let conn = self.open()?;
-        let bot = BotRepository::record_accepted_offer(&conn, bot_id, offer_id)?;
-        let mut accepted_takeover_session: Option<VibexSessionId> = None;
-        let mut accepted_forge_action: Option<(String, serde_json::Value)> = None;
-        let mut accepted_peer_ask: Option<serde_json::Value> = None;
+    fn accept_offer_with_project(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        offer_id: &str,
+        grant_project_id: Option<ProjectId>,
+    ) -> VibexResult<BotRecord> {
+        let (mut bot, already_accepted) = {
+            let conn = self.open()?;
+            let existing = BotRepository::get(&conn, bot_id)?.ok_or_else(|| {
+                VibexError::validation(
+                    "bot_not_found",
+                    format!("Bot {} was not found", bot_id.as_str()),
+                )
+            })?;
+            let already_accepted = existing
+                .accepted_offers
+                .iter()
+                .any(|existing_id| existing_id == offer_id);
+            let bot = if already_accepted {
+                existing
+            } else {
+                BotRepository::record_accepted_offer(&conn, bot_id, offer_id)?
+            };
+            (bot, already_accepted)
+        };
+
+        let mut matched_card: Option<BotOfferCard> = None;
         if let Ok(mut offers) = self.load_offers_for_slug(&bot.slug) {
             let mut changed = false;
             for card in &mut offers {
                 if card.offer_id == offer_id {
-                    if card.kind == "take_over_session" {
-                        let raw_session = card
-                            .payload
-                            .get("sessionId")
-                            .or_else(|| card.payload.get("sessionRef"))
-                            .and_then(serde_json::Value::as_str);
-                        if let Some(raw) = raw_session {
-                            let parsed = vibex_core::VibexUseRef::parse(raw)
-                                .and_then(|r| r.session_id())
-                                .or_else(|| VibexSessionId::parse(raw.to_string()).ok());
-                            accepted_takeover_session = parsed;
-                        }
-                    } else if card.kind == "peer_autonomous_ask_confirm" {
-                        accepted_peer_ask = Some(card.payload.clone());
-                    } else if matches!(
-                        card.kind.as_str(),
-                        "forge_approve_issue_comment"
-                            | "forge_approve_pr_merge"
-                            | "forge_cleanup_worktree"
-                            | "forge_rerun_ci_flake"
-                            | "forge_cancel_ci_run"
-                            | "forge_dispatch_workflow"
-                            | "forge_default_branch_ci_fix"
-                            | "forge_write_approval"
-                    ) {
-                        accepted_forge_action = Some((card.kind.clone(), card.payload.clone()));
+                    if !already_accepted && !card.accepted && matched_card.is_none() {
+                        matched_card = Some(card.clone());
                     }
                     if !card.accepted {
                         card.accepted = true;
@@ -10034,322 +10124,497 @@ impl BotService {
                 let _ = self.write_offers_for_slug(&bot.slug, &offers);
             }
         }
-        if let Some((kind, payload)) = accepted_forge_action
-            && let Some(forge) = self.forge_handle()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
+
+        let effective_grant_project_id = grant_project_id.or_else(|| {
+            matched_card.as_ref().and_then(|card| {
+                if matches!(card.kind.as_str(), "grant_project" | "authorize_project") {
+                    card.payload
+                        .get("projectId")
+                        .or_else(|| card.payload.get("project_id"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|raw| ProjectId::parse(raw.to_string()).ok())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(ref project_id) = effective_grant_project_id
+            && !bot.allowed_project_ids.contains(project_id)
         {
-            let forge = forge.for_steward();
-            let idempotency_key = format!("bot-offer:{offer_id}");
-            let bot_service = Arc::clone(self);
-            let accepted_bot_id = bot.id.clone();
-            handle.spawn(async move {
-                match kind.as_str() {
-                    "forge_approve_issue_comment" => {
-                        let input =
-                            serde_json::from_value::<vibex_core::PostCommentInput>(payload.clone())
-                                .ok()
-                                .or_else(|| {
-                                    let repo = payload
-                                        .get("repo")
-                                        .and_then(serde_json::Value::as_str)
-                                        .and_then(parse_bot_watch_repo_ref)?;
-                                    let entity_number = payload
-                                        .get("issueNumber")
-                                        .and_then(serde_json::Value::as_u64)?;
-                                    let body = payload
-                                        .get("body")
-                                        .or_else(|| payload.get("preview"))
-                                        .and_then(serde_json::Value::as_str)?
-                                        .to_string();
-                                    Some(vibex_core::PostCommentInput {
-                                        repo,
-                                        entity_kind: vibex_core::ForgeEntityKind::Issue,
-                                        entity_number,
-                                        body,
-                                    })
-                                });
-                        if let Some(input) = input {
-                            let _ = forge.post_comment(&idempotency_key, input).await;
-                        }
+            let mut next = bot.allowed_project_ids.clone();
+            next.push(project_id.clone());
+            bot = self.update_bot(UpdateBotRequest {
+                bot_id: bot.id.clone(),
+                name: None,
+                description: None,
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Some(next),
+                skill_project_ids: None,
+                memory_config: None,
+                look_around: None,
+            })?;
+        }
+
+        if let Some(card) = matched_card {
+            let conn = self.open()?;
+            match card.kind.as_str() {
+                "take_over_session" => {
+                    let raw_session = card
+                        .payload
+                        .get("sessionId")
+                        .or_else(|| card.payload.get("sessionRef"))
+                        .and_then(serde_json::Value::as_str);
+                    let accepted_takeover_session = raw_session.and_then(|raw| {
+                        vibex_core::VibexUseRef::parse(raw)
+                            .and_then(|r| r.session_id())
+                            .or_else(|| VibexSessionId::parse(raw.to_string()).ok())
+                    });
+                    if let Some(session_id) = accepted_takeover_session
+                        && BotSessionRepository::get_by_session(&conn, &session_id)?.is_none()
+                        && let Some(session) = SessionRepository::get(&conn, &session_id)?
+                        && bot.allowed_project_ids.contains(&session.project_id)
+                    {
+                        let now = unix_timestamp_ms();
+                        BotManagedSessionRepository::release_other_bots_for_session(
+                            &conn,
+                            &session.id,
+                            &bot.id,
+                        )?;
+                        let record = BotManagedSessionRecord {
+                            bot_id: bot.id.clone(),
+                            session_id: session.id.clone(),
+                            project_id: session.project_id.clone(),
+                            workspace_id: session.workspace_id.clone(),
+                            origin: BotManagedSessionOrigin::HandedOver,
+                            state: BotManagedSessionState::Controlled,
+                            keep_open: true,
+                            item_id: None,
+                            note: Some(format!("Accepted takeover offer {offer_id}")),
+                            created_at_ms: now,
+                            updated_at_ms: now,
+                        };
+                        BotManagedSessionRepository::upsert(&conn, &record)?;
+                        let _ = SessionControllerRepository::return_to_bot(
+                            &conn,
+                            &session.id,
+                            bot.home_session_id.as_ref(),
+                        );
+                        self.emit(BotEvent::ManagedSessionUpdated { record });
                     }
-                    "forge_approve_pr_merge" => {
-                        let input = serde_json::from_value::<vibex_core::MergeChangeRequestInput>(
-                            payload.clone(),
-                        )
-                        .ok()
-                        .or_else(|| {
-                            let repo = payload
-                                .get("repo")
+                }
+                "peer_autonomous_ask_confirm" => {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let bot_service = Arc::clone(self);
+                        let accepted_offer_id = offer_id.to_string();
+                        let payload = card.payload;
+                        handle.spawn(async move {
+                            let parsed_req = payload.get("request").and_then(|v| {
+                                serde_json::from_value::<BotPeerCollaborationRequest>(v.clone())
+                                    .ok()
+                            });
+                            let callback_ref = payload
+                                .get("callbackSessionRef")
                                 .and_then(serde_json::Value::as_str)
-                                .and_then(parse_bot_watch_repo_ref)?;
-                            let pr_number = payload
-                                .get("prNumber")
-                                .and_then(serde_json::Value::as_u64)?;
-                            let expected_head_sha = payload
-                                .get("expectedHeadSha")
-                                .and_then(serde_json::Value::as_str)?
-                                .to_string();
-                            let method = payload
-                                .get("method")
-                                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                .unwrap_or(vibex_core::MergeMethod::Squash);
-                            let delete_branch = payload
-                                .get("deleteBranch")
-                                .and_then(serde_json::Value::as_bool)
-                                .unwrap_or(false);
-                            Some(vibex_core::MergeChangeRequestInput {
-                                repo,
-                                pr_number,
-                                method,
-                                expected_head_sha,
-                                delete_branch,
-                                commit_title: None,
-                                commit_message: None,
-                            })
+                                .map(ToString::to_string);
+                            if let Some(request) = parsed_req {
+                                bot_service.record_peer_link_audit(
+                                    vibex_core::RemoteAuditAction::PermissionAllowed,
+                                    vibex_core::RemoteAuditTargetKind::System,
+                                    request.to_instance_id.as_deref(),
+                                    None,
+                                    vibex_core::RemoteAuditOutcome::Allowed,
+                                    &format!(
+                                        "peer_link.autonomous_ask_confirmed offer={} target_bot={}",
+                                        accepted_offer_id,
+                                        request.to_bot_id.as_str()
+                                    ),
+                                );
+                                if let Err(err) = bot_service
+                                    .send_peer_collaboration_to_remote(
+                                        request,
+                                        BotInputAuthority::Owner,
+                                        callback_ref,
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        target: "vibex_bot",
+                                        offer_id = %accepted_offer_id,
+                                        error = %err,
+                                        "failed to dispatch owner-confirmed autonomous peer ask"
+                                    );
+                                }
+                            }
                         });
-                        if let Some(input) = input {
-                            let _ = crate::forge_workflow::approve_and_merge_workflow_pr(
-                                &forge,
-                                input.repo,
-                                input.pr_number,
-                                &input.expected_head_sha,
-                                input.method,
-                                input.delete_branch,
-                            )
-                            .await;
-                        }
                     }
-                    "forge_cleanup_worktree" => {
-                        let decision_input = serde_json::from_value::<
-                            vibex_core::MergeCleanupDecisionInput,
-                        >(payload.clone())
-                        .ok()
-                        .or_else(|| {
+                }
+                "forge_default_branch_ci_fix" => {
+                    let target_session_id =
+                        resolve_offer_followup_session(&conn, &bot, card.session_id.as_ref());
+                    if bot.archived_at_ms.is_none()
+                        && let Ok(handle) = tokio::runtime::Handle::try_current()
+                    {
+                        let bot_service = Arc::clone(self);
+                        let accepted_bot_id = bot.id.clone();
+                        let accepted_offer_id = card.offer_id.clone();
+                        let payload = card.payload;
+                        let idempotency_key =
+                            format!("bot-offer-accept:{}:{}", bot.id.as_str(), accepted_offer_id);
+                        handle.spawn(async move {
                             let repo_key = payload
                                 .get("repoKey")
                                 .and_then(serde_json::Value::as_str)
-                                .map(String::from)
-                                .or_else(|| {
-                                    payload
-                                        .get("repo")
-                                        .and_then(serde_json::Value::as_str)
-                                        .and_then(parse_bot_watch_repo_ref)
-                                        .map(|r| r.repo_key())
-                                })?;
-                            let pr_number = payload
-                                .get("prNumber")
-                                .and_then(serde_json::Value::as_u64)?;
-                            let worktree_path = payload
-                                .get("worktreePath")
-                                .and_then(serde_json::Value::as_str)?
-                                .to_string();
-                            Some(vibex_core::MergeCleanupDecisionInput {
-                                repo_key,
-                                pr_number,
-                                worktree_path,
-                                decision: vibex_core::MergeCleanupStatus::Cleaned,
-                                client_id: Some("bot-offer".to_string()),
-                            })
+                                .unwrap_or("repository");
+                            let branch = payload
+                                .get("branch")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("main");
+                            let run_id = payload
+                                .get("runId")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let summary = payload
+                                .get("summary")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("Default-branch CI failed.");
+                            let log_excerpt = payload
+                                .get("logExcerpt")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            let prompt = format!(
+                                "[Owner Approved Default-Branch CI Investigation · repo=`{repo_key}` · branch=`{branch}` · run=#{run_id}]\n\
+                                 Summary: {summary}\n\n\
+                                 {}\n\n\
+                                 Investigate the root cause in an isolated worktree (NEVER push directly to `{branch}`), add regression tests, and open a Draft PR targeting `{branch}`.",
+                                crate::forge_watcher::wrap_untrusted_github_data(log_excerpt)
+                            );
+                            if let Err(err) = bot_service
+                                .send_bot_message_internal(
+                                    &accepted_bot_id,
+                                    target_session_id,
+                                    prompt,
+                                    Vec::new(),
+                                    None,
+                                    "Owner:CI-Patrol",
+                                    "forge_default_branch_ci_fix",
+                                    BotInputAuthority::Owner,
+                                    UserMessageDelivery::Prompt,
+                                    None,
+                                    Some(idempotency_key),
+                                    None,
+                                    None,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    target: "vibex_bot",
+                                    bot_id = %accepted_bot_id.as_str(),
+                                    offer_id = %accepted_offer_id,
+                                    error_code = %err.code,
+                                    error = %err.message,
+                                    "failed to dispatch approved forge_default_branch_ci_fix offer"
+                                );
+                            }
                         });
-                        if let Some(input) = decision_input {
-                            let _ = forge.decide_cleanup_offer(input);
-                        }
                     }
-                    "forge_rerun_ci_flake" => {
-                        let input =
-                            serde_json::from_value::<vibex_core::RerunCiInput>(payload.clone())
-                                .ok()
-                                .or_else(|| {
-                                    let repo = payload
-                                        .get("repo")
-                                        .and_then(|v| {
+                }
+                "forge_approve_issue_comment"
+                | "forge_approve_pr_merge"
+                | "forge_cleanup_worktree"
+                | "forge_rerun_ci_flake"
+                | "forge_cancel_ci_run"
+                | "forge_dispatch_workflow"
+                | "forge_write_approval" => {
+                    if let Some(forge) = self.forge_handle()
+                        && let Ok(handle) = tokio::runtime::Handle::try_current()
+                    {
+                        let forge = forge.for_steward();
+                        let idempotency_key = format!("bot-offer:{offer_id}");
+                        let kind = card.kind;
+                        let payload = card.payload;
+                        handle.spawn(async move {
+                            match kind.as_str() {
+                                "forge_approve_issue_comment" => {
+                                    let input =
+                                        serde_json::from_value::<vibex_core::PostCommentInput>(
+                                            payload.clone(),
+                                        )
+                                        .ok()
+                                        .or_else(|| {
+                                            let repo = payload
+                                                .get("repo")
+                                                .and_then(serde_json::Value::as_str)
+                                                .and_then(parse_bot_watch_repo_ref)?;
+                                            let entity_number = payload
+                                                .get("issueNumber")
+                                                .and_then(serde_json::Value::as_u64)?;
+                                            let body = payload
+                                                .get("body")
+                                                .or_else(|| payload.get("preview"))
+                                                .and_then(serde_json::Value::as_str)?
+                                                .to_string();
+                                            Some(vibex_core::PostCommentInput {
+                                                repo,
+                                                entity_kind: vibex_core::ForgeEntityKind::Issue,
+                                                entity_number,
+                                                body,
+                                            })
+                                        });
+                                    if let Some(input) = input {
+                                        let _ = forge.post_comment(&idempotency_key, input).await;
+                                    }
+                                }
+                                "forge_approve_pr_merge" => {
+                                    let input = serde_json::from_value::<
+                                        vibex_core::MergeChangeRequestInput,
+                                    >(
+                                        payload.clone()
+                                    )
+                                    .ok()
+                                    .or_else(|| {
+                                        let repo = payload
+                                            .get("repo")
+                                            .and_then(serde_json::Value::as_str)
+                                            .and_then(parse_bot_watch_repo_ref)?;
+                                        let pr_number = payload
+                                            .get("prNumber")
+                                            .and_then(serde_json::Value::as_u64)?;
+                                        let expected_head_sha = payload
+                                            .get("expectedHeadSha")
+                                            .and_then(serde_json::Value::as_str)?
+                                            .to_string();
+                                        let method = payload
+                                            .get("method")
+                                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                            .unwrap_or(vibex_core::MergeMethod::Squash);
+                                        let delete_branch = payload
+                                            .get("deleteBranch")
+                                            .and_then(serde_json::Value::as_bool)
+                                            .unwrap_or(false);
+                                        Some(vibex_core::MergeChangeRequestInput {
+                                            repo,
+                                            pr_number,
+                                            method,
+                                            expected_head_sha,
+                                            delete_branch,
+                                            commit_title: None,
+                                            commit_message: None,
+                                        })
+                                    });
+                                    if let Some(input) = input {
+                                        let _ =
+                                            crate::forge_workflow::approve_and_merge_workflow_pr(
+                                                &forge,
+                                                input.repo,
+                                                input.pr_number,
+                                                &input.expected_head_sha,
+                                                input.method,
+                                                input.delete_branch,
+                                            )
+                                            .await;
+                                    }
+                                }
+                                "forge_cleanup_worktree" => {
+                                    let decision_input =
+                                        serde_json::from_value::<
+                                            vibex_core::MergeCleanupDecisionInput,
+                                        >(payload.clone())
+                                        .ok()
+                                        .or_else(|| {
+                                            let repo_key = payload
+                                                .get("repoKey")
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(String::from)
+                                                .or_else(|| {
+                                                    payload
+                                                        .get("repo")
+                                                        .and_then(serde_json::Value::as_str)
+                                                        .and_then(parse_bot_watch_repo_ref)
+                                                        .map(|r| r.repo_key())
+                                                })?;
+                                            let pr_number = payload
+                                                .get("prNumber")
+                                                .and_then(serde_json::Value::as_u64)?;
+                                            let worktree_path = payload
+                                                .get("worktreePath")
+                                                .and_then(serde_json::Value::as_str)?
+                                                .to_string();
+                                            Some(vibex_core::MergeCleanupDecisionInput {
+                                                repo_key,
+                                                pr_number,
+                                                worktree_path,
+                                                decision: vibex_core::MergeCleanupStatus::Cleaned,
+                                                client_id: Some("bot-offer".to_string()),
+                                            })
+                                        });
+                                    if let Some(input) = decision_input {
+                                        let _ = forge.decide_cleanup_offer(input);
+                                    }
+                                }
+                                "forge_rerun_ci_flake" => {
+                                    let input = serde_json::from_value::<vibex_core::RerunCiInput>(
+                                        payload.clone(),
+                                    )
+                                    .ok()
+                                    .or_else(|| {
+                                        let repo = payload.get("repo").and_then(|v| {
                                             serde_json::from_value::<vibex_core::ForgeRepoRef>(
                                                 v.clone(),
                                             )
                                             .ok()
-                                            .or_else(|| {
-                                                v.as_str().and_then(parse_bot_watch_repo_ref)
-                                            })
+                                            .or_else(
+                                                || v.as_str().and_then(parse_bot_watch_repo_ref),
+                                            )
                                         })?;
-                                    let run_id =
-                                        payload.get("runId").and_then(serde_json::Value::as_u64)?;
-                                    let failed_only = payload
-                                        .get("failedOnly")
-                                        .and_then(serde_json::Value::as_bool)
-                                        .unwrap_or(true);
-                                    Some(vibex_core::RerunCiInput {
-                                        repo,
-                                        run_id,
-                                        failed_only,
-                                    })
-                                });
-                        if let Some(input) = input {
-                            let _ = forge.rerun_ci(&idempotency_key, input).await;
-                        }
-                    }
-                    "forge_cancel_ci_run" => {
-                        let input =
-                            serde_json::from_value::<vibex_core::CancelCiRunInput>(payload.clone())
-                                .ok()
-                                .or_else(|| {
-                                    let repo = payload.get("repo").and_then(|v| {
-                                        serde_json::from_value::<vibex_core::ForgeRepoRef>(
-                                            v.clone(),
+                                        let run_id = payload
+                                            .get("runId")
+                                            .and_then(serde_json::Value::as_u64)?;
+                                        let failed_only = payload
+                                            .get("failedOnly")
+                                            .and_then(serde_json::Value::as_bool)
+                                            .unwrap_or(true);
+                                        Some(vibex_core::RerunCiInput {
+                                            repo,
+                                            run_id,
+                                            failed_only,
+                                        })
+                                    });
+                                    if let Some(input) = input {
+                                        let _ = forge.rerun_ci(&idempotency_key, input).await;
+                                    }
+                                }
+                                "forge_cancel_ci_run" => {
+                                    let input =
+                                        serde_json::from_value::<vibex_core::CancelCiRunInput>(
+                                            payload.clone(),
                                         )
                                         .ok()
-                                        .or_else(|| v.as_str().and_then(parse_bot_watch_repo_ref))
-                                    })?;
-                                    let run_id =
-                                        payload.get("runId").and_then(serde_json::Value::as_u64)?;
-                                    Some(vibex_core::CancelCiRunInput { repo, run_id })
-                                });
-                        if let Some(input) = input {
-                            let _ = forge.cancel_ci_run(&idempotency_key, input).await;
-                        }
-                    }
-                    "forge_dispatch_workflow" => {
-                        let input = serde_json::from_value::<vibex_core::DispatchWorkflowInput>(
-                            payload.clone(),
-                        )
-                        .ok()
-                        .map(|mut req| {
-                            req.human_confirmed = true;
-                            req
+                                        .or_else(|| {
+                                            let repo = payload.get("repo").and_then(|v| {
+                                                serde_json::from_value::<vibex_core::ForgeRepoRef>(
+                                                    v.clone(),
+                                                )
+                                                .ok()
+                                                .or_else(|| {
+                                                    v.as_str().and_then(parse_bot_watch_repo_ref)
+                                                })
+                                            })?;
+                                            let run_id = payload
+                                                .get("runId")
+                                                .and_then(serde_json::Value::as_u64)?;
+                                            Some(vibex_core::CancelCiRunInput { repo, run_id })
+                                        });
+                                    if let Some(input) = input {
+                                        let _ = forge.cancel_ci_run(&idempotency_key, input).await;
+                                    }
+                                }
+                                "forge_dispatch_workflow" => {
+                                    let input = serde_json::from_value::<
+                                        vibex_core::DispatchWorkflowInput,
+                                    >(
+                                        payload.clone()
+                                    )
+                                    .ok()
+                                    .map(|mut req| {
+                                        req.human_confirmed = true;
+                                        req
+                                    });
+                                    if let Some(input) = input {
+                                        let _ =
+                                            forge.dispatch_workflow(&idempotency_key, input).await;
+                                    }
+                                }
+                                "forge_write_approval" => {
+                                    if let Err(err) = execute_forge_write_approval(
+                                        &forge,
+                                        &idempotency_key,
+                                        &payload,
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(
+                                            offer_id = %idempotency_key,
+                                            error = %err,
+                                            "failed to execute approved forge_write_approval offer"
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
                         });
-                        if let Some(input) = input {
-                            let _ = forge.dispatch_workflow(&idempotency_key, input).await;
-                        }
                     }
-                    "forge_default_branch_ci_fix" => {
-                        let repo_key = payload
-                            .get("repoKey")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("repository");
-                        let branch = payload
-                            .get("branch")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("main");
-                        let run_id = payload
-                            .get("runId")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0);
-                        let summary = payload
-                            .get("summary")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("Default-branch CI failed.");
-                        let log_excerpt = payload
-                            .get("logExcerpt")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        let prompt = format!(
-                            "[Owner Approved Default-Branch CI Investigation · repo=`{repo_key}` · branch=`{branch}` · run=#{run_id}]\n\
-                             Summary: {summary}\n\n\
-                             {}\n\n\
-                             Investigate the root cause in an isolated worktree (NEVER push directly to `{branch}`), add regression tests, and open a Draft PR targeting `{branch}`.",
-                            crate::forge_watcher::wrap_untrusted_github_data(log_excerpt)
-                        );
-                        let _ = bot_service
-                            .send_bot_message(
-                                &accepted_bot_id,
-                                None,
-                                prompt,
-                                Vec::new(),
-                                "Owner:CI-Patrol",
-                                "forge_default_branch_ci_fix",
-                                BotInputAuthority::Owner,
-                            )
-                            .await;
-                    }
-                    "forge_write_approval" => {
-                        if let Err(err) =
-                            execute_forge_write_approval(&forge, &idempotency_key, &payload).await
-                        {
-                            tracing::warn!(
-                                offer_id = %idempotency_key,
-                                error = %err,
-                                "failed to execute approved forge_write_approval offer"
-                            );
-                        }
-                    }
-                    _ => {}
                 }
-            });
-        }
-        if let Some(payload) = accepted_peer_ask
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let bot_service = Arc::clone(self);
-            let accepted_offer_id = offer_id.to_string();
-            handle.spawn(async move {
-                let parsed_req = payload.get("request").and_then(|v| {
-                    serde_json::from_value::<BotPeerCollaborationRequest>(v.clone()).ok()
-                });
-                let callback_ref = payload
-                    .get("callbackSessionRef")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToString::to_string);
-                if let Some(request) = parsed_req {
-                    bot_service.record_peer_link_audit(
-                        vibex_core::RemoteAuditAction::PermissionAllowed,
-                        vibex_core::RemoteAuditTargetKind::System,
-                        request.to_instance_id.as_deref(),
-                        None,
-                        vibex_core::RemoteAuditOutcome::Allowed,
-                        &format!(
-                            "peer_link.autonomous_ask_confirmed offer={} target_bot={}",
-                            accepted_offer_id,
-                            request.to_bot_id.as_str()
-                        ),
-                    );
-                    if let Err(err) = bot_service
-                        .send_peer_collaboration_to_remote(
-                            request,
-                            BotInputAuthority::Owner,
-                            callback_ref,
+                kind if offer_is_host_only_ack(kind) => {}
+                _ => {
+                    let suggestion_started = if card.kind == "up_next_suggestion" {
+                        self.update_suggestion_status(
+                            &bot.id,
+                            &card.offer_id,
+                            BotSuggestionStatus::Started,
                         )
-                        .await
+                        .is_ok()
+                    } else {
+                        false
+                    };
+                    let target_session_id =
+                        resolve_offer_followup_session(&conn, &bot, card.session_id.as_ref());
+                    if let Some(target_session_id) = target_session_id
+                        && bot.archived_at_ms.is_none()
+                        && let Ok(handle) = tokio::runtime::Handle::try_current()
                     {
-                        tracing::warn!(
-                            target: "vibex_bot",
-                            offer_id = %accepted_offer_id,
-                            error = %err,
-                            "failed to dispatch owner-confirmed autonomous peer ask"
+                        let granted_for_context = (card.kind == "grant_project")
+                            .then_some(effective_grant_project_id.as_ref())
+                            .flatten();
+                        let user_text = format_accepted_offer_user_text(&card);
+                        let offer_context = format_accepted_offer_prompt_context(
+                            &card,
+                            granted_for_context,
+                            suggestion_started,
                         );
+                        let idempotency_key =
+                            format!("bot-offer-accept:{}:{}", bot.id.as_str(), card.offer_id);
+                        let bot_service = Arc::clone(self);
+                        let accepted_bot_id = bot.id.clone();
+                        let accepted_offer_id = card.offer_id.clone();
+                        let accepted_kind = card.kind.clone();
+                        handle.spawn(async move {
+                            if let Err(err) = bot_service
+                                .send_bot_message_internal(
+                                    &accepted_bot_id,
+                                    Some(target_session_id),
+                                    user_text,
+                                    Vec::new(),
+                                    None,
+                                    "Owner",
+                                    "bot_offer_accepted",
+                                    BotInputAuthority::Owner,
+                                    UserMessageDelivery::Prompt,
+                                    None,
+                                    Some(idempotency_key),
+                                    Some(offer_context),
+                                    None,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    target: "vibex_bot",
+                                    bot_id = %accepted_bot_id.as_str(),
+                                    offer_id = %accepted_offer_id,
+                                    offer_kind = %accepted_kind,
+                                    error_code = %err.code,
+                                    error = %err.message,
+                                    "failed to deliver accepted offer follow-up turn to bot"
+                                );
+                            }
+                        });
                     }
                 }
-            });
-        }
-        if let Some(session_id) = accepted_takeover_session
-            && BotSessionRepository::get_by_session(&conn, &session_id)?.is_none()
-            && let Some(session) = SessionRepository::get(&conn, &session_id)?
-            && bot.allowed_project_ids.contains(&session.project_id)
-        {
-            let now = unix_timestamp_ms();
-            BotManagedSessionRepository::release_other_bots_for_session(
-                &conn,
-                &session.id,
-                &bot.id,
-            )?;
-            let record = BotManagedSessionRecord {
-                bot_id: bot.id.clone(),
-                session_id: session.id.clone(),
-                project_id: session.project_id.clone(),
-                workspace_id: session.workspace_id.clone(),
-                origin: BotManagedSessionOrigin::HandedOver,
-                state: BotManagedSessionState::Controlled,
-                keep_open: true,
-                item_id: None,
-                note: Some(format!("Accepted takeover offer {offer_id}")),
-                created_at_ms: now,
-                updated_at_ms: now,
-            };
-            BotManagedSessionRepository::upsert(&conn, &record)?;
-            let _ = SessionControllerRepository::return_to_bot(
-                &conn,
-                &session.id,
-                bot.home_session_id.as_ref(),
-            );
-            self.emit(BotEvent::ManagedSessionUpdated { record });
+            }
         }
         self.emit(BotEvent::BotUpdated { bot: bot.clone() });
         Ok(bot)
@@ -31954,6 +32219,251 @@ mod tests {
         );
 
         let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accept_conversational_offer_wakes_bot_with_owner_authority_and_is_idempotent() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            delivered,
+            _message_submission,
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let topic = bots
+            .create_direct_topic(&bot.id, Some("Ticket #6 Topic".to_string()))
+            .await
+            .expect("create direct topic");
+
+        // 1. Custom offer recorded on a parallel direct topic wakes the Bot in that exact topic
+        //    under Owner authority with clean visible text + structured offer context.
+        let custom_offer = BotOfferCard {
+            offer_id: "start-ticket-6".to_string(),
+            kind: "custom".to_string(),
+            title: "下一棒就绪：Office XLSX 选区零重算".to_string(),
+            description: "派发 Worker 落地第 3 + 第 4 项优化。".to_string(),
+            action_label: "启动工单 #6 优化".to_string(),
+            payload: serde_json::json!({ "itemNumber": 6, "mode": "yolo" }),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
+        };
+        bots.record_offer_for_session(&bot.id, Some(topic.id.clone()), custom_offer)
+            .expect("record custom offer on topic");
+
+        bots.accept_offer(&bot.id, "start-ticket-6")
+            .expect("accept custom offer");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if !delivered.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for custom offer acceptance to reach Bot"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let (delivered_sid, delivered_prompt) = {
+            let guard = delivered.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            guard[0].clone()
+        };
+        assert_eq!(
+            delivered_sid, topic.id,
+            "topic-scoped offer acceptance must wake the Bot in its owning topic session"
+        );
+        assert!(
+            delivered_prompt.contains("authority=owner"),
+            "accepted offer turn must run with owner authority: {delivered_prompt}"
+        );
+        assert!(
+            delivered_prompt.contains("<vibex_accepted_bot_offer>"),
+            "prompt context must include structured offer metadata: {delivered_prompt}"
+        );
+        assert!(
+            delivered_prompt.contains("offerId: start-ticket-6"),
+            "prompt context must include offerId: {delivered_prompt}"
+        );
+        assert!(
+            delivered_prompt.contains("\"itemNumber\":6"),
+            "prompt context must include offer payload: {delivered_prompt}"
+        );
+
+        let topic_user_msgs: Vec<String> = {
+            let conn = bots.service.open().expect("open db");
+            TimelineRepository::fetch_before(&conn, &topic.id, None, 20)
+                .expect("fetch topic timeline")
+                .items
+                .into_iter()
+                .filter_map(|item| match item.payload {
+                    TimelinePayload::UserMessage(msg) => Some(msg.text),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            topic_user_msgs,
+            vec!["启动工单 #6 优化 — 下一棒就绪：Office XLSX 选区零重算".to_string()],
+            "visible timeline bubble should stay clean without raw XML tags"
+        );
+
+        // Re-accepting the same offer must be strictly idempotent (no duplicate Bot turn).
+        bots.accept_offer(&bot.id, "start-ticket-6")
+            .expect("idempotent re-accept");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            1,
+            "re-accepting an already-accepted offer must not deliver a duplicate turn"
+        );
+
+        // 2. Accepting an `up_next_suggestion` offer marks the matching suggestion Started
+        //    AND wakes the Bot on the home session.
+        let now_ms = unix_timestamp_ms();
+        bots.record_look_around_suggestions(
+            &bot.id,
+            vec![BotUpNextSuggestion {
+                id: "up-next-1".to_string(),
+                bot_id: bot.id.clone(),
+                title: "Refactor CSV arena".to_string(),
+                detail: "Eliminate per-cell heap fragmentation".to_string(),
+                project_id: None,
+                orphan_workspace_id: None,
+                status: BotSuggestionStatus::Listed,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            }],
+        )
+        .expect("record look-around suggestion");
+        bots.record_offer_for_session(
+            &bot.id,
+            Some(home_sid.clone()),
+            BotOfferCard {
+                offer_id: "up-next-1".to_string(),
+                kind: "up_next_suggestion".to_string(),
+                title: "Refactor CSV arena".to_string(),
+                description: "Eliminate per-cell heap fragmentation".to_string(),
+                action_label: "Start refactor".to_string(),
+                payload: serde_json::json!({}),
+                accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
+            },
+        )
+        .expect("record up_next_suggestion offer");
+
+        bots.accept_offer(&bot.id, "up-next-1")
+            .expect("accept up_next_suggestion offer");
+
+        let suggestions = bots.list_suggestions(&bot.id).expect("list suggestions");
+        let started_sugg = suggestions
+            .iter()
+            .find(|s| s.id == "up-next-1")
+            .expect("suggestion exists");
+        assert_eq!(started_sugg.status, BotSuggestionStatus::Started);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if delivered.lock().unwrap().len() >= 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for up_next_suggestion acceptance to reach Bot"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let (sugg_sid, sugg_prompt) = delivered.lock().unwrap()[1].clone();
+        assert_eq!(sugg_sid, home_sid);
+        assert!(sugg_prompt.contains("kind: up_next_suggestion"));
+        assert!(
+            sugg_prompt.contains("matching Up Next suggestion was marked as started"),
+            "prompt context should note suggestion transition: {sugg_prompt}"
+        );
+
+        // 3. Accepting a `grant_project` offer grants project access BEFORE waking the Bot.
+        let granted_project_id = ProjectId::new();
+        bots.record_offer_for_session(
+            &bot.id,
+            Some(home_sid.clone()),
+            BotOfferCard {
+                offer_id: "grant-proj-1".to_string(),
+                kind: "grant_project".to_string(),
+                title: "Authorize vibex repo".to_string(),
+                description: "Allow delegating workers inside vibex.".to_string(),
+                action_label: "Grant access".to_string(),
+                payload: serde_json::json!({ "projectId": granted_project_id.as_str() }),
+                accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
+            },
+        )
+        .expect("record grant_project offer");
+
+        let updated_bot = bots
+            .accept_offer_with_project(&bot.id, "grant-proj-1", None)
+            .expect("accept grant_project offer");
+        assert!(
+            updated_bot
+                .allowed_project_ids
+                .contains(&granted_project_id),
+            "grant_project offer must grant payload projectId even when caller passes None"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if delivered.lock().unwrap().len() >= 3 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for grant_project acceptance to reach Bot"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let (_, grant_prompt) = delivered.lock().unwrap()[2].clone();
+        assert!(
+            grant_prompt.contains(&format!(
+                "project access was already granted for projectId={}",
+                granted_project_id.as_str()
+            )),
+            "grant_project wake must inform Bot of granted projectId: {grant_prompt}"
+        );
+
+        // 4. Host-only alert ack offers (`forge_ci_permission_escalation`) must NOT wake the Bot.
+        bots.record_offer_for_session(
+            &bot.id,
+            Some(home_sid.clone()),
+            BotOfferCard {
+                offer_id: "forge-ci-perm-1".to_string(),
+                kind: "forge_ci_permission_escalation".to_string(),
+                title: "CI quota alert".to_string(),
+                description: "Billing quota exhausted".to_string(),
+                action_label: "Acknowledge Alert".to_string(),
+                payload: serde_json::json!({}),
+                accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
+            },
+        )
+        .expect("record host-only escalation offer");
+        bots.accept_offer(&bot.id, "forge-ci-perm-1")
+            .expect("acknowledge host-only offer");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            delivered.lock().unwrap().len(),
+            3,
+            "host-only alert acknowledgement must not burn an LLM turn"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
