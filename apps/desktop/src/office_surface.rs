@@ -2567,6 +2567,13 @@ impl OfficeSurface {
                 | OfficeEditOperation::PptxAddComment { slide_index, .. }
                 | OfficeEditOperation::PptxPatchShapeStyle { slide_index, .. }
                 | OfficeEditOperation::PptxAddPresetShape { slide_index, .. }
+                | OfficeEditOperation::PptxInsertImage { slide_index, .. }
+                | OfficeEditOperation::PptxInsertTable { slide_index, .. }
+                | OfficeEditOperation::PptxEditTableCell { slide_index, .. }
+                | OfficeEditOperation::PptxModifyTableStructure { slide_index, .. }
+                | OfficeEditOperation::PptxSetSlideLayout { slide_index, .. }
+                | OfficeEditOperation::PptxSetSlideHidden { slide_index, .. }
+                | OfficeEditOperation::PptxAlignShapes { slide_index, .. }
                 | OfficeEditOperation::PptxTransformShape { slide_index, .. }
                 | OfficeEditOperation::PptxDeleteShape { slide_index, .. }
                 | OfficeEditOperation::PptxDuplicateShape { slide_index, .. }
@@ -3365,6 +3372,8 @@ impl OfficeSurface {
             .unwrap_or("Export");
         let suggested = if format == OfficeExportFormat::MacroFreeOoxml {
             format!("{stem}-clean.{ext}")
+        } else if format == OfficeExportFormat::Png && doc.engine == OfficeEngineFamily::Pptx {
+            format!("{stem}-slide-{:02}.{ext}", self.active_page_or_slide + 1)
         } else {
             format!("{stem}.{ext}")
         };

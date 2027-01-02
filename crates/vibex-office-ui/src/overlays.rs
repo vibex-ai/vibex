@@ -1170,6 +1170,20 @@ pub fn render_more_menu_overlay(
             },
         ));
     } else {
+        if doc.engine == OfficeEngineFamily::Pptx {
+            let b_png = Arc::clone(&bridge);
+            list = list.child(menu_row(
+                icons::download(),
+                locale
+                    .tr("Export slide PNG", "导出当前页 PNG", "匯出目前頁 PNG")
+                    .to_owned(),
+                theme,
+                move || {
+                    more_open.set(false);
+                    b_png.send(OfficeUiCommand::ExportArtifact(OfficeExportFormat::Png));
+                },
+            ));
+        }
         let b_md = Arc::clone(&bridge);
         list = list.child(menu_row(
             icons::file_text(),

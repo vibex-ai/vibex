@@ -1196,6 +1196,11 @@ impl DocxEngineSession {
                 text_color: None,
                 fill_color: None,
                 rotation_deg: None,
+                table_dims: None,
+                table_cells: None,
+                has_bullets: false,
+                line_spacing_pct: None,
+                fill_opacity_pct: None,
             });
             cursor_y += band_h;
         }

@@ -2402,6 +2402,9 @@ fn batch1_suite_authoring_ops_xlsx_docx_pptx_round_trip() {
                     stroke_color: Some("#2563EB".to_owned()),
                     stroke_width_pt: Some(2),
                     rotation_deg: Some(90),
+                    fill_opacity_pct: None,
+                    bullet: None,
+                    line_spacing_pct: None,
                 },
                 OfficeEditOperation::PptxReorderShape {
                     slide_index: 0,
@@ -3015,4 +3018,376 @@ fn batch3_docx_images_tables_headers_footnotes_pagesetup_links_round_trip() {
         }
         _ => false,
     }));
+}
+
+#[test]
+fn batch4_pptx_visual_canvas_images_tables_layouts_hidden_align_opacity_and_png_export() {
+    use base64::Engine as _;
+
+    // Minimal valid 1x1 PNG (same verified fixture used in Batch 3 DOCX tests).
+    const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let tiny_png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(TINY_PNG_B64)
+        .expect("decode tiny png");
+
+    let mut deck =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Pptx, None, None).unwrap();
+    let snap0 = deck.snapshot().unwrap();
+    let OfficeFormatSummary::Pptx(p0) = &snap0.summary else {
+        panic!("expected pptx summary");
+    };
+    assert!(
+        p0.layouts.len() >= 4,
+        "blank pptx should provide switchable layouts, got {}",
+        p0.layouts.len()
+    );
+    let title_content_layout = p0
+        .layouts
+        .iter()
+        .find(|l| l.name.contains("Title and Content"))
+        .expect("Title and Content layout")
+        .part_path
+        .clone();
+
+    // 1. Insert picture, switch slide layout, add shapes for alignment/style tests, and insert connector line.
+    let o1 = deck
+        .apply_edits(&OfficeEditRequest {
+            expect_version: snap0.doc_version,
+            operations: vec![
+                OfficeEditOperation::PptxSetSlideLayout {
+                    slide_index: 0,
+                    layout_part_path: title_content_layout.clone(),
+                },
+                OfficeEditOperation::PptxInsertImage {
+                    slide_index: 0,
+                    image_path: None,
+                    data_base64: Some(TINY_PNG_B64.to_owned()),
+                    mime_type: Some("image/png".to_owned()),
+                    x_pt: Some(40),
+                    y_pt: Some(40),
+                    width_pt: Some(120),
+                    height_pt: Some(120),
+                    name: Some("BrandMark".to_owned()),
+                },
+                OfficeEditOperation::PptxAddPresetShape {
+                    slide_index: 0,
+                    geometry: "roundRect".to_owned(),
+                    text: Some("Card A\nPoint 2".to_owned()),
+                    fill_color: Some("#3B82F6".to_owned()),
+                },
+                OfficeEditOperation::PptxAddPresetShape {
+                    slide_index: 0,
+                    geometry: "rect".to_owned(),
+                    text: Some("Card B".to_owned()),
+                    fill_color: Some("#10B981".to_owned()),
+                },
+                OfficeEditOperation::PptxAddPresetShape {
+                    slide_index: 0,
+                    geometry: "line".to_owned(),
+                    text: None,
+                    fill_color: Some("#2563EB".to_owned()),
+                },
+            ],
+        })
+        .unwrap();
+    assert!(o1.applied, "batch4 o1 refusal: {:?}", o1.refusal);
+
+    let snap1 = deck.snapshot().unwrap();
+    let OfficeFormatSummary::Pptx(p1) = &snap1.summary else {
+        panic!("expected pptx summary");
+    };
+    assert_eq!(
+        p1.slides[0].layout_part_path.as_deref(),
+        Some(title_content_layout.as_str())
+    );
+
+    let r1 = deck
+        .render_target(&OfficeRenderTarget::PptxSlide { slide_index: 0 }, 1.0)
+        .unwrap();
+    let card_a_id = r1
+        .interactive_boxes
+        .iter()
+        .find(|b| {
+            b.text_excerpt
+                .as_deref()
+                .is_some_and(|t| t.contains("Card A"))
+        })
+        .expect("Card A hit box")
+        .anchor
+        .rsplit_once("/shape-")
+        .unwrap()
+        .1
+        .to_owned();
+    let card_b_id = r1
+        .interactive_boxes
+        .iter()
+        .find(|b| {
+            b.text_excerpt
+                .as_deref()
+                .is_some_and(|t| t.contains("Card B"))
+        })
+        .expect("Card B hit box")
+        .anchor
+        .rsplit_once("/shape-")
+        .unwrap()
+        .1
+        .to_owned();
+    let pic_id = r1
+        .interactive_boxes
+        .iter()
+        .find(|b| b.label.as_deref() == Some("BrandMark"))
+        .expect("BrandMark picture hit box")
+        .anchor
+        .rsplit_once("/shape-")
+        .unwrap()
+        .1
+        .to_owned();
+
+    // 2. Multi-shape align/distribute + bullets + line spacing + shape fill opacity.
+    let o2 = deck
+        .apply_edits(&OfficeEditRequest {
+            expect_version: snap1.doc_version,
+            operations: vec![
+                OfficeEditOperation::PptxTransformShape {
+                    slide_index: 0,
+                    shape_id: card_a_id.clone(),
+                    x_pt: 20,
+                    y_pt: 80,
+                    width_pt: 140,
+                    height_pt: 90,
+                },
+                OfficeEditOperation::PptxTransformShape {
+                    slide_index: 0,
+                    shape_id: card_b_id.clone(),
+                    x_pt: 380,
+                    y_pt: 120,
+                    width_pt: 140,
+                    height_pt: 90,
+                },
+                OfficeEditOperation::PptxAlignShapes {
+                    slide_index: 0,
+                    shape_ids: vec![pic_id.clone(), card_a_id.clone(), card_b_id.clone()],
+                    alignment: "top".to_owned(),
+                },
+                OfficeEditOperation::PptxAlignShapes {
+                    slide_index: 0,
+                    shape_ids: vec![pic_id.clone(), card_a_id.clone(), card_b_id.clone()],
+                    alignment: "distribute_h".to_owned(),
+                },
+                OfficeEditOperation::PptxPatchShapeStyle {
+                    slide_index: 0,
+                    shape_id: card_a_id.clone(),
+                    font_size_pt: Some(16),
+                    bold: Some(true),
+                    italic: None,
+                    underline: None,
+                    text_color: None,
+                    fill_color: None,
+                    alignment: None,
+                    stroke_color: None,
+                    stroke_width_pt: None,
+                    rotation_deg: None,
+                    fill_opacity_pct: Some(50),
+                    bullet: Some(true),
+                    line_spacing_pct: Some(150),
+                },
+            ],
+        })
+        .unwrap();
+    assert!(o2.applied, "batch4 o2 refusal: {:?}", o2.refusal);
+
+    let r2 = deck
+        .render_target(&OfficeRenderTarget::PptxSlide { slide_index: 0 }, 1.0)
+        .unwrap();
+    let card_a_box = r2
+        .interactive_boxes
+        .iter()
+        .find(|b| {
+            b.text_excerpt
+                .as_deref()
+                .is_some_and(|t| t.contains("Card A"))
+        })
+        .expect("Card A after style");
+    assert!(card_a_box.has_bullets, "Card A should carry bullets");
+    assert_eq!(card_a_box.fill_opacity_pct, Some(50));
+    assert_eq!(card_a_box.line_spacing_pct, Some(150));
+
+    // 3. Insert native OOXML table, edit cell, add/delete row & column, and hide slide (plus undo!).
+    let o3 = deck
+        .apply_edits(&OfficeEditRequest {
+            expect_version: o2.doc_version,
+            operations: vec![OfficeEditOperation::PptxInsertTable {
+                slide_index: 0,
+                rows: 2,
+                cols: 2,
+                headers: Some(vec!["Metric".to_owned(), "Value".to_owned()]),
+                x_pt: Some(80),
+                y_pt: Some(220),
+                width_pt: Some(420),
+                height_pt: Some(140),
+            }],
+        })
+        .unwrap();
+    assert!(
+        o3.applied,
+        "batch4 o3 insert table refusal: {:?}",
+        o3.refusal
+    );
+
+    let r3 = deck
+        .render_target(&OfficeRenderTarget::PptxSlide { slide_index: 0 }, 1.0)
+        .unwrap();
+    let table_box = r3
+        .interactive_boxes
+        .iter()
+        .find(|b| b.table_dims == Some((2, 2)))
+        .expect("native 2x2 table hit box");
+    let table_shape_id = table_box
+        .anchor
+        .rsplit_once("/shape-")
+        .unwrap()
+        .1
+        .to_owned();
+    assert_eq!(
+        table_box.table_cells.as_ref().unwrap()[0],
+        vec!["Metric".to_owned(), "Value".to_owned()]
+    );
+
+    let o4 = deck
+        .apply_edits(&OfficeEditRequest {
+            expect_version: o3.doc_version,
+            operations: vec![
+                OfficeEditOperation::PptxEditTableCell {
+                    slide_index: 0,
+                    shape_id: table_shape_id.clone(),
+                    row_index: 1,
+                    col_index: 1,
+                    text: "99.4%".to_owned(),
+                },
+                OfficeEditOperation::PptxModifyTableStructure {
+                    slide_index: 0,
+                    shape_id: table_shape_id.clone(),
+                    action: "add_row".to_owned(),
+                    index: None,
+                },
+                OfficeEditOperation::PptxModifyTableStructure {
+                    slide_index: 0,
+                    shape_id: table_shape_id.clone(),
+                    action: "add_col".to_owned(),
+                    index: None,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(o4.applied, "batch4 o4 table edit refusal: {:?}", o4.refusal);
+
+    let r4 = deck
+        .render_target(&OfficeRenderTarget::PptxSlide { slide_index: 0 }, 1.0)
+        .unwrap();
+    let grown_tbl = r4
+        .interactive_boxes
+        .iter()
+        .find(|b| b.table_dims == Some((3, 3)))
+        .expect("native 3x3 table after add_row + add_col");
+    assert_eq!(grown_tbl.table_cells.as_ref().unwrap()[1][1], "99.4%");
+
+    // 4. Hide slide, verify hidden flag, undo back to visible, redo back to hidden.
+    let o5 = deck
+        .apply_edits(&OfficeEditRequest {
+            expect_version: o4.doc_version,
+            operations: vec![OfficeEditOperation::PptxSetSlideHidden {
+                slide_index: 0,
+                hidden: true,
+            }],
+        })
+        .unwrap();
+    assert!(o5.applied, "batch4 o5 hide slide refusal: {:?}", o5.refusal);
+    let OfficeFormatSummary::Pptx(p5) = &deck.snapshot().unwrap().summary else {
+        panic!("expected pptx summary");
+    };
+    assert!(p5.slides[0].hidden, "slide 0 should be marked hidden");
+
+    let snap_undo = deck.step_history(false).unwrap();
+    let OfficeFormatSummary::Pptx(p_undo) = &snap_undo.summary else {
+        panic!("expected pptx summary");
+    };
+    assert!(
+        !p_undo.slides[0].hidden,
+        "slide 0 should be visible after undo"
+    );
+
+    let snap_redo = deck.step_history(true).unwrap();
+    let OfficeFormatSummary::Pptx(p_redo) = &snap_redo.summary else {
+        panic!("expected pptx summary");
+    };
+    assert!(
+        p_redo.slides[0].hidden,
+        "slide 0 should be hidden after redo"
+    );
+
+    let (saved_bytes, verify_report) = deck.save_in_place_bytes().unwrap();
+    assert!(verify_report.passed);
+
+    // 5. Verify workspace-confined `PptxInsertImage` path materialization & high-res single-slide PNG export.
+    let dir = tempfile::tempdir().unwrap();
+    let pptx_path = dir.path().join("deck.pptx");
+    let img_path = dir.path().join("hero.png");
+    let png_out = dir.path().join("slide-01.png");
+    fs::write(&pptx_path, &saved_bytes).unwrap();
+    fs::write(&img_path, &tiny_png_bytes).unwrap();
+    let root = dir.path().to_path_buf();
+    let svc = vibex_office::OfficeService::new(
+        vibex_office::OfficeFontConfig::default(),
+        Some(std::sync::Arc::new(move |_| Some(root.clone()))),
+    );
+    let ws_id = vibex_core::WorkspaceId::new();
+    let opened = svc
+        .open_session(vibex_core::OpenOfficeSessionRequest {
+            workspace_id: Some(ws_id),
+            path: pptx_path.to_string_lossy().into_owned(),
+            instantiate_from_template: false,
+        })
+        .unwrap();
+    let pic_res = svc
+        .apply_edits(vibex_core::ApplyOfficeEditsRequest {
+            session_id: opened.session_id.clone(),
+            edit: OfficeEditRequest {
+                expect_version: opened.doc_version,
+                operations: vec![OfficeEditOperation::PptxInsertImage {
+                    slide_index: 0,
+                    image_path: Some("hero.png".to_owned()),
+                    data_base64: None,
+                    mime_type: None,
+                    x_pt: None,
+                    y_pt: None,
+                    width_pt: Some(180),
+                    height_pt: None,
+                    name: None,
+                }],
+            },
+        })
+        .unwrap();
+    assert!(
+        pic_res.applied,
+        "workspace PptxInsertImage refusal: {:?}",
+        pic_res.refusal
+    );
+
+    let export_receipt = svc
+        .export_artifact(vibex_core::ExportOfficeArtifactRequest {
+            session_id: opened.session_id,
+            format: vibex_core::OfficeExportFormat::Png,
+            output_path: png_out.to_string_lossy().into_owned(),
+            render_target: Some(OfficeRenderTarget::PptxSlide { slide_index: 0 }),
+        })
+        .unwrap();
+    assert_eq!(export_receipt.format, vibex_core::OfficeExportFormat::Png);
+    let exported_png = fs::read(&png_out).unwrap();
+    assert!(exported_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let pw = u32::from_be_bytes(exported_png[16..20].try_into().unwrap());
+    let ph = u32::from_be_bytes(exported_png[20..24].try_into().unwrap());
+    assert!(
+        pw >= 1440 && ph >= 800,
+        "crisp 2.0x slide PNG expected, got {pw}x{ph}"
+    );
 }

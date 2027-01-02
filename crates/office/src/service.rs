@@ -820,6 +820,10 @@ impl ServiceActorState {
                     image_path: Some(_),
                     data_base64: None,
                     ..
+                } | OfficeEditOperation::PptxInsertImage {
+                    image_path: Some(_),
+                    data_base64: None,
+                    ..
                 }
             )
         });
@@ -833,31 +837,56 @@ impl ServiceActorState {
         let allowed_roots = self.effective_roots(session_ws.as_ref(), None)?;
         const MAX_IMAGE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
         for op in operations {
-            if let OfficeEditOperation::DocxInsertImage {
-                image_path: Some(raw_path),
-                data_base64,
-                mime_type,
-                alt_text,
-                ..
-            } = op
-                && data_base64.is_none()
-            {
-                let resolved = resolve_confined_office_path(&allowed_roots, raw_path, false)?;
-                let bytes = read_office_source_file(&resolved, MAX_IMAGE_SOURCE_BYTES)?;
-                let (detected_mime, _) =
-                    crate::docx::sniff_image_bytes(&bytes).ok_or_else(|| {
-                        VibexError::validation(
-                            office_codes::EDIT_REFUSED,
-                            "Selected file is not a supported PNG, JPEG, GIF, WebP, or BMP image",
-                        )
-                    })?;
-                *data_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
-                *mime_type = Some(detected_mime.to_owned());
-                if alt_text.is_none()
-                    && let Some(stem) = resolved.file_stem().and_then(|s| s.to_str())
-                {
-                    *alt_text = Some(stem.to_owned());
+            match op {
+                OfficeEditOperation::DocxInsertImage {
+                    image_path: Some(raw_path),
+                    data_base64,
+                    mime_type,
+                    alt_text,
+                    ..
+                } if data_base64.is_none() => {
+                    let resolved = resolve_confined_office_path(&allowed_roots, raw_path, false)?;
+                    let bytes = read_office_source_file(&resolved, MAX_IMAGE_SOURCE_BYTES)?;
+                    let (detected_mime, _) =
+                        crate::docx::sniff_image_bytes(&bytes).ok_or_else(|| {
+                            VibexError::validation(
+                                office_codes::EDIT_REFUSED,
+                                "Selected file is not a supported PNG, JPEG, GIF, WebP, or BMP image",
+                            )
+                        })?;
+                    *data_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
+                    *mime_type = Some(detected_mime.to_owned());
+                    if alt_text.is_none()
+                        && let Some(stem) = resolved.file_stem().and_then(|s| s.to_str())
+                    {
+                        *alt_text = Some(stem.to_owned());
+                    }
                 }
+                OfficeEditOperation::PptxInsertImage {
+                    image_path: Some(raw_path),
+                    data_base64,
+                    mime_type,
+                    name,
+                    ..
+                } if data_base64.is_none() => {
+                    let resolved = resolve_confined_office_path(&allowed_roots, raw_path, false)?;
+                    let bytes = read_office_source_file(&resolved, MAX_IMAGE_SOURCE_BYTES)?;
+                    let (detected_mime, _) =
+                        crate::docx::sniff_image_bytes(&bytes).ok_or_else(|| {
+                            VibexError::validation(
+                                office_codes::EDIT_REFUSED,
+                                "Selected file is not a supported PNG, JPEG, GIF, WebP, or BMP image",
+                            )
+                        })?;
+                    *data_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
+                    *mime_type = Some(detected_mime.to_owned());
+                    if name.is_none()
+                        && let Some(stem) = resolved.file_stem().and_then(|s| s.to_str())
+                    {
+                        *name = Some(stem.to_owned());
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -1040,7 +1069,14 @@ impl ServiceActorState {
                         "PNG export requires an explicit render_target",
                     )
                 })?;
-                let rendered = managed.session.render_target(&target, 1.0)?;
+                let rendered = match target {
+                    vibex_core::OfficeRenderTarget::PptxSlide { .. } => managed
+                        .session
+                        .render_target(&target, 2.0)
+                        .or_else(|_| managed.session.render_target(&target, 1.5))
+                        .or_else(|_| managed.session.render_target(&target, 1.0))?,
+                    _ => managed.session.render_target(&target, 1.0)?,
+                };
                 (rendered.png_bytes, Vec::new())
             }
             OfficeExportFormat::MacroFreeOoxml => {

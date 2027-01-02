@@ -232,12 +232,27 @@ pub struct OfficeXlsxSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OfficePptxLayoutOption {
+    pub part_path: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OfficePptxSlideSummary {
     pub index: usize,
     pub slide_id: String,
     pub title: Option<String>,
     pub shape_count: usize,
     pub has_notes: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_part_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,6 +263,8 @@ pub struct OfficePptxSummary {
     pub height_pt: f64,
     pub slides: Vec<OfficePptxSlideSummary>,
     pub comment_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layouts: Vec<OfficePptxLayoutOption>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,6 +608,16 @@ pub struct OfficeHitBox {
     pub fill_color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_deg: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_dims: Option<(u16, u16)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_cells: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pub has_bullets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_spacing_pct: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_opacity_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1163,6 +1190,12 @@ pub enum OfficeEditOperation {
         stroke_width_pt: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rotation_deg: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_opacity_pct: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bullet: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line_spacing_pct: Option<u16>,
     },
     PptxSetSlideBackground {
         slide_index: usize,
@@ -1176,6 +1209,67 @@ pub enum OfficeEditOperation {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fill_color: Option<String>,
+    },
+    PptxInsertImage {
+        slide_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x_pt: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y_pt: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    PptxInsertTable {
+        slide_index: usize,
+        rows: usize,
+        cols: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        headers: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x_pt: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y_pt: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height_pt: Option<u16>,
+    },
+    PptxEditTableCell {
+        slide_index: usize,
+        shape_id: String,
+        row_index: usize,
+        col_index: usize,
+        text: String,
+    },
+    PptxModifyTableStructure {
+        slide_index: usize,
+        shape_id: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    PptxSetSlideLayout {
+        slide_index: usize,
+        layout_part_path: String,
+    },
+    PptxSetSlideHidden {
+        slide_index: usize,
+        hidden: bool,
+    },
+    PptxAlignShapes {
+        slide_index: usize,
+        shape_ids: Vec<String>,
+        alignment: String,
     },
     PptxTransformShape {
         slide_index: usize,

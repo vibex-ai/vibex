@@ -89,6 +89,7 @@ pub fn render_navigator(
                     title,
                     rendered_thumb,
                     slide.has_notes,
+                    slide.hidden,
                     selected,
                     has_pending,
                     note_num,
@@ -372,6 +373,7 @@ fn render_slide_thumbnail_card(
     title: String,
     rendered_thumb: Option<&OfficeRenderedPageEntry>,
     has_notes: bool,
+    hidden: bool,
     selected: bool,
     has_pending: bool,
     note_num: Option<usize>,
@@ -429,6 +431,29 @@ fn render_slide_thumbnail_card(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(base.canvas_bg)
                         .truncate(),
+                ),
+        );
+    }
+
+    if hidden {
+        thumb_box = thumb_box.opacity(0.55).child(
+            view()
+                .absolute()
+                .top(px(4.0))
+                .left(px(4.0))
+                .h(px(16.0))
+                .px(px(4.0))
+                .rounded(px(4.0))
+                .bg(theme.island_bg)
+                .border_1()
+                .border_color(theme.island_rim)
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg(icons::eye_off())
+                        .size(px(10.0))
+                        .text_color(base.fg_muted),
                 ),
         );
     }

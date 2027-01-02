@@ -68,14 +68,15 @@ use crate::{
     },
     pptx_stage::{
         PRESENTATION_ZOOM_STEP_PCT, compute_presentation_slide_layout, extract_shape_id,
-        render_persistent_pptx_presentation_stage, render_persistent_pptx_single_stage,
-        render_persistent_pptx_wall_stage, step_presentation_scale,
+        next_visible_presentation_slide, render_persistent_pptx_presentation_stage,
+        render_persistent_pptx_single_stage, render_persistent_pptx_wall_stage,
+        step_presentation_scale,
     },
     review_drawer::render_review_drawer,
     status_bar::{
-        DocxAuthorToolPopoverState, XlsxDataToolPopoverState, XlsxFilterCheckedDraft,
-        XlsxFilterPopoverState, XlsxHyperlinkPopoverState, active_xlsx_range_a1,
-        render_bottom_floating_dock, render_dock_popover_overlay,
+        DocxAuthorToolPopoverState, PptxAuthorToolPopoverState, XlsxDataToolPopoverState,
+        XlsxFilterCheckedDraft, XlsxFilterPopoverState, XlsxHyperlinkPopoverState,
+        active_xlsx_range_a1, render_bottom_floating_dock, render_dock_popover_overlay,
     },
     toolbar::render_toolbar,
     xlsx_grid::{PendingXlsxCut, render_persistent_xlsx_stage},
@@ -260,6 +261,13 @@ fn mount_office_workbench_tree(
         table_style_target: signal(None::<(String, usize, usize)>),
         table_style_scope: signal(SharedString::from("cell")),
     };
+    let pptx_tool_state = PptxAuthorToolPopoverState {
+        image_path_draft: signal(String::new()),
+        image_width_pt: signal(360_u16),
+        table_rows: signal(3_usize),
+        table_cols: signal(3_usize),
+    };
+    let pptx_multi_select = signal(Vec::<String>::new());
     let format_painter_source = signal(None::<(usize, String)>);
     let present_elapsed_secs = signal(0_u64);
     let present_notes_open = signal(false);
@@ -305,13 +313,25 @@ fn mount_office_workbench_tree(
 
     {
         let last_doc_session = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let last_slide_idx = std::rc::Rc::new(std::cell::RefCell::new(0usize));
         effect(move || {
-            let sid = effective_snap.with(|s| s.document.as_ref().map(|d| d.session_id.clone()));
+            let (sid, active_slide) = effective_snap.with(|s| {
+                (
+                    s.document.as_ref().map(|d| d.session_id.clone()),
+                    s.active_page_or_slide,
+                )
+            });
             let mut prev = last_doc_session.borrow_mut();
+            let mut prev_slide = last_slide_idx.borrow_mut();
             if *prev != sid {
                 *prev = sid;
+                *prev_slide = active_slide;
                 pending_xlsx_cut.set(None);
                 format_painter_source.set(None);
+                pptx_multi_select.set(Vec::new());
+            } else if *prev_slide != active_slide {
+                *prev_slide = active_slide;
+                pptx_multi_select.set(Vec::new());
             }
         });
     }
@@ -352,6 +372,8 @@ fn mount_office_workbench_tree(
                     | OfficeDockPopover::DocxHyperlink
                     | OfficeDockPopover::DocxFootnote
                     | OfficeDockPopover::DocxPageSetup
+                    | OfficeDockPopover::PptxInsertImage
+                    | OfficeDockPopover::PptxInsertTable
             )
     };
 
@@ -873,6 +895,9 @@ fn mount_office_workbench_tree(
                                 stroke_color: None,
                                 stroke_width_pt: None,
                                 rotation_deg: None,
+                                fill_opacity_pct: None,
+                                bullet: None,
+                                line_spacing_pct: None,
                             })
                         }
                         _ => None,
@@ -1162,7 +1187,17 @@ fn mount_office_workbench_tree(
                     && doc.engine == OfficeEngineFamily::Pptx
                     && s.pptx_layout == OfficePptxViewLayout::Presentation
                 {
-                    if s.active_page_or_slide > 0 {
+                    if let OfficeFormatSummary::Pptx(p) = &doc.summary {
+                        let hidden_flags: Vec<bool> = p.slides.iter().map(|sl| sl.hidden).collect();
+                        let prev = next_visible_presentation_slide(
+                            &hidden_flags,
+                            s.active_page_or_slide,
+                            -1,
+                        );
+                        if prev != s.active_page_or_slide {
+                            b.send(OfficeUiCommand::SelectPageOrSlide(prev));
+                        }
+                    } else if s.active_page_or_slide > 0 {
                         b.send(OfficeUiCommand::SelectPageOrSlide(
                             s.active_page_or_slide - 1,
                         ));
@@ -1217,8 +1252,17 @@ fn mount_office_workbench_tree(
                     && let OfficeFormatSummary::Pptx(p) = &doc.summary
                     && p.slide_count > 0
                 {
-                    let cur = s.active_page_or_slide as i32;
-                    let next = (cur + delta).clamp(0, (p.slide_count - 1) as i32) as usize;
+                    let next = if s.pptx_layout == OfficePptxViewLayout::Presentation {
+                        let hidden_flags: Vec<bool> = p.slides.iter().map(|sl| sl.hidden).collect();
+                        next_visible_presentation_slide(
+                            &hidden_flags,
+                            s.active_page_or_slide,
+                            delta,
+                        )
+                    } else {
+                        let cur = s.active_page_or_slide as i32;
+                        (cur + delta).clamp(0, (p.slide_count - 1) as i32) as usize
+                    };
                     if next != s.active_page_or_slide {
                         b.send(OfficeUiCommand::SelectPageOrSlide(next));
                     }
@@ -1258,9 +1302,19 @@ fn mount_office_workbench_tree(
                         && p.slide_count > 0
                     {
                         let step = if dx < 0 || dy < 0 { -1i32 } else { 1i32 };
-                        let next = ((s.active_page_or_slide as i32) + step)
-                            .clamp(0, (p.slide_count - 1) as i32)
-                            as usize;
+                        let next = if s.pptx_layout == OfficePptxViewLayout::Presentation {
+                            let hidden_flags: Vec<bool> =
+                                p.slides.iter().map(|sl| sl.hidden).collect();
+                            next_visible_presentation_slide(
+                                &hidden_flags,
+                                s.active_page_or_slide,
+                                step,
+                            )
+                        } else {
+                            ((s.active_page_or_slide as i32) + step)
+                                .clamp(0, (p.slide_count - 1) as i32)
+                                as usize
+                        };
                         if next != s.active_page_or_slide {
                             b.send(OfficeUiCommand::SelectPageOrSlide(next));
                         }
@@ -1384,6 +1438,8 @@ fn mount_office_workbench_tree(
                 format_painter_source.set(None);
             } else if pending_xlsx_cut.get_untracked().is_some() {
                 pending_xlsx_cut.set(None);
+            } else if !pptx_multi_select.get_untracked().is_empty() {
+                pptx_multi_select.set(Vec::new());
             } else if snapshot.with_untracked(|s| s.selection.is_some()) {
                 b.send(OfficeUiCommand::ClearSelection);
             } else if snapshot.with_untracked(|s| s.review_drawer_open) {
@@ -1545,6 +1601,7 @@ fn mount_office_workbench_tree(
                         data_tool_state.comment_draft,
                         notes_editing,
                         notes_draft,
+                        pptx_multi_select,
                         present_scale_mode,
                         present_elapsed_secs,
                         present_notes_open,
@@ -1615,6 +1672,7 @@ fn mount_office_workbench_tree(
                             hyperlink_popover_state,
                             data_tool_state,
                             docx_tool_state,
+                            pptx_tool_state,
                             theme,
                             Arc::clone(&b_islands),
                         ));
@@ -1733,6 +1791,7 @@ fn render_persistent_stage_by_key(
     comment_draft: Signal<String>,
     notes_editing: Signal<bool>,
     notes_draft: Signal<String>,
+    pptx_multi_select: Signal<Vec<String>>,
     present_scale_mode: Signal<PresentationScaleMode>,
     present_elapsed_secs: Signal<u64>,
     present_notes_open: Signal<bool>,
@@ -1779,6 +1838,7 @@ fn render_persistent_stage_by_key(
             inline_edit_draft,
             notes_editing,
             notes_draft,
+            pptx_multi_select,
             ai_popover_open,
             note_popover_open,
             bridge,

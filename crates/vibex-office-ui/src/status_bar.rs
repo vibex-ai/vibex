@@ -11,8 +11,8 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     OfficeColumnFilterSummary, OfficeColumnFilterValue, OfficeDocumentSnapshot,
-    OfficeDocxFlowBlock, OfficeEditOperation, OfficeEngineFamily, OfficeFormatSummary,
-    OfficeSheetViewport, OfficeXlsxSortKey,
+    OfficeDocxFlowBlock, OfficeEditOperation, OfficeEngineFamily, OfficeExportFormat,
+    OfficeFormatSummary, OfficeSheetViewport, OfficeXlsxSortKey,
 };
 use vibex_nsh_ui::icons;
 
@@ -52,7 +52,20 @@ pub enum OfficeDockPopover {
     XlsxConditionalFormatting,
     XlsxSheetOps,
     PptxInsertShape,
+    PptxInsertImage,
+    PptxInsertTable,
+    PptxSlideLayout,
     PptxSlideBackground,
+}
+
+/// Ephemeral drafts for Batch 4 PPTX authoring popovers (workspace image
+/// insertion and custom native table dimensions).
+#[derive(Clone, Copy)]
+pub struct PptxAuthorToolPopoverState {
+    pub image_path_draft: Signal<String>,
+    pub image_width_pt: Signal<u16>,
+    pub table_rows: Signal<usize>,
+    pub table_cols: Signal<usize>,
 }
 
 /// Ephemeral drafts for Batch 3 DOCX authoring popovers (image insertion,
@@ -611,6 +624,7 @@ fn render_read_mode_pod(
 
             let b_notes = Arc::clone(&bridge);
             let b_wall = Arc::clone(&bridge);
+            let b_png = Arc::clone(&bridge);
             let in_wall = snap.pptx_layout == OfficePptxViewLayout::SlideWall;
             let view_well = sub_well(theme)
                 .child(pod_text_btn(
@@ -633,6 +647,16 @@ fn render_read_mode_pod(
                         } else {
                             OfficePptxViewLayout::SlideWall
                         }));
+                    },
+                ))
+                .child(pod_icon_btn_with_tip(
+                    icons::download(),
+                    locale.tr("Export slide PNG", "导出当前页 PNG", "匯出目前頁 PNG"),
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_png.send(OfficeUiCommand::ExportArtifact(OfficeExportFormat::Png));
                     },
                 ));
 
@@ -907,12 +931,17 @@ fn render_edit_mode_pod(
     match doc.engine {
         OfficeEngineFamily::Pptx => {
             let slide_idx = snap.active_page_or_slide;
-            let slide_total = match &doc.summary {
-                OfficeFormatSummary::Pptx(p) => p.slide_count,
-                _ => snap.rendered_pages.len(),
+            let (slide_total, slide_hidden, has_layouts) = match &doc.summary {
+                OfficeFormatSummary::Pptx(p) => (
+                    p.slide_count,
+                    p.slides.get(slide_idx).is_some_and(|s| s.hidden),
+                    !p.layouts.is_empty(),
+                ),
+                _ => (snap.rendered_pages.len(), false, false),
             };
             let b_add_slide = Arc::clone(&bridge);
             let b_tb = Arc::clone(&bridge);
+            let b_hide = Arc::clone(&bridge);
             let b_dup = Arc::clone(&bridge);
 
             let mut author_well = sub_well(theme)
@@ -946,7 +975,7 @@ fn render_edit_mode_pod(
                     },
                 ))
                 .child(pod_text_btn(
-                    locale.tr("Shapes", "插入形状", "插入圖案"),
+                    locale.tr("Shapes", "形状", "圖案"),
                     Some(icons::layers()),
                     dock_popover.get() == OfficeDockPopover::PptxInsertShape,
                     snap.busy,
@@ -960,6 +989,56 @@ fn render_edit_mode_pod(
                         )
                     },
                 ))
+                .child(pod_text_btn(
+                    locale.tr("Image", "插图", "插圖"),
+                    Some(icons::upload()),
+                    dock_popover.get() == OfficeDockPopover::PptxInsertImage,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::PptxInsertImage,
+                            ai_popover_open,
+                            note_popover_open,
+                        )
+                    },
+                ))
+                .child(pod_text_btn(
+                    locale.tr("Table", "表格", "表格"),
+                    Some(icons::calendar_grid()),
+                    dock_popover.get() == OfficeDockPopover::PptxInsertTable,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::PptxInsertTable,
+                            ai_popover_open,
+                            note_popover_open,
+                        )
+                    },
+                ));
+
+            if has_layouts {
+                author_well = author_well.child(pod_text_btn(
+                    locale.tr("Layout ▾", "版式 ▾", "版面 ▾"),
+                    Some(icons::layout_dashboard()),
+                    dock_popover.get() == OfficeDockPopover::PptxSlideLayout,
+                    snap.busy,
+                    theme,
+                    move || {
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::PptxSlideLayout,
+                            ai_popover_open,
+                            note_popover_open,
+                        )
+                    },
+                ));
+            }
+
+            author_well = author_well
                 .child(pod_text_btn(
                     locale.tr("Backdrop ▾", "背景 ▾", "背景 ▾"),
                     Some(icons::palette()),
@@ -975,8 +1054,32 @@ fn render_edit_mode_pod(
                         )
                     },
                 ))
-                .child(pod_icon_btn(
+                .child(pod_icon_btn_with_tip(
+                    if slide_hidden {
+                        icons::eye()
+                    } else {
+                        icons::eye_off()
+                    },
+                    if slide_hidden {
+                        locale.tr("Show slide", "取消隐藏此页", "取消隱藏此頁")
+                    } else {
+                        locale.tr("Hide slide", "隐藏此页", "隱藏此頁")
+                    },
+                    slide_hidden,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_hide.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxSetSlideHidden {
+                                slide_index: slide_idx,
+                                hidden: !slide_hidden,
+                            },
+                        ]));
+                    },
+                ))
+                .child(pod_icon_btn_with_tip(
                     icons::copy(),
+                    locale.tr("Duplicate slide", "复制当前页", "複製目前頁"),
                     false,
                     snap.busy,
                     theme,
@@ -1027,8 +1130,9 @@ fn render_edit_mode_pod(
                     ));
                 }
                 let b_del = Arc::clone(&bridge);
-                author_well = author_well.child(pod_icon_btn(
+                author_well = author_well.child(pod_icon_btn_with_tip(
                     icons::trash(),
+                    locale.tr("Delete slide", "删除当前页", "刪除目前頁"),
                     false,
                     snap.busy,
                     theme,
@@ -1044,17 +1148,20 @@ fn render_edit_mode_pod(
 
             let b_notes = Arc::clone(&bridge);
             let b_wall = Arc::clone(&bridge);
+            let b_png = Arc::clone(&bridge);
             let in_wall = snap.pptx_layout == OfficePptxViewLayout::SlideWall;
             let view_well = sub_well(theme)
-                .child(pod_icon_btn(
+                .child(pod_icon_btn_with_tip(
                     icons::message_square(),
+                    locale.tr("Speaker notes", "演讲者备注", "講者備忘稿"),
                     snap.speaker_notes_open,
                     false,
                     theme,
                     move || b_notes.send(OfficeUiCommand::ToggleSpeakerNotes),
                 ))
-                .child(pod_icon_btn(
+                .child(pod_icon_btn_with_tip(
                     icons::calendar_grid(),
+                    locale.tr("Slide wall", "分镜墙", "分鏡牆"),
                     in_wall,
                     false,
                     theme,
@@ -1064,6 +1171,16 @@ fn render_edit_mode_pod(
                         } else {
                             OfficePptxViewLayout::SlideWall
                         }));
+                    },
+                ))
+                .child(pod_icon_btn_with_tip(
+                    icons::download(),
+                    locale.tr("Export slide PNG", "导出当前页 PNG", "匯出目前頁 PNG"),
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        b_png.send(OfficeUiCommand::ExportArtifact(OfficeExportFormat::Png));
                     },
                 ));
 
@@ -2005,6 +2122,7 @@ pub fn render_dock_popover_overlay(
     hyperlink_state: XlsxHyperlinkPopoverState,
     data_tools: XlsxDataToolPopoverState,
     docx_tools: DocxAuthorToolPopoverState,
+    pptx_tools: PptxAuthorToolPopoverState,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -5709,45 +5827,510 @@ pub fn render_dock_popover_overlay(
         }
         OfficeDockPopover::PptxInsertShape => {
             let slide_idx = snap.active_page_or_slide;
-            let mut col = popover_card_shell(196.0, theme);
-            for (preset, text_seed, label) in [
+            let mut col = popover_card_shell(216.0, theme);
+            for (preset, text_seed, fill_opt, label) in [
                 (
                     "roundRect",
-                    "核心结论",
+                    Some("核心结论"),
+                    Some("#EEF2FF"),
                     locale.tr("Rounded card", "圆角卡片矩形", "圓角卡片矩形"),
                 ),
                 (
                     "rect",
-                    "模块标题",
+                    Some("模块标题"),
+                    Some("#EEF2FF"),
                     locale.tr("Rectangle", "标准矩形", "標準矩形"),
                 ),
                 (
                     "ellipse",
-                    "重点",
+                    Some("重点"),
+                    Some("#FEF3C7"),
                     locale.tr("Ellipse badge", "椭圆节点", "橢圓節點"),
                 ),
                 (
                     "rightArrow",
-                    "演进方向",
+                    Some("演进方向"),
+                    Some("#DCFCE7"),
                     locale.tr("Right arrow", "流向箭头", "流向箭頭"),
+                ),
+                (
+                    "line",
+                    None,
+                    None,
+                    locale.tr("Connector line", "直线连接线", "直線連接線"),
+                ),
+                (
+                    "diamond",
+                    Some("决策"),
+                    Some("#FFE4E6"),
+                    locale.tr("Diamond", "决策菱形", "決策菱形"),
+                ),
+                (
+                    "star5",
+                    Some("亮点"),
+                    Some("#FEF3C7"),
+                    locale.tr("Five-point star", "五角星标记", "五角星標記"),
+                ),
+                (
+                    "wedgeRoundRectCallout",
+                    Some("关键批注"),
+                    Some("#EEF2FF"),
+                    locale.tr("Callout bubble", "说明气泡", "說明氣泡"),
                 ),
             ] {
                 let b = Arc::clone(&bridge);
                 let p = preset.to_owned();
-                let seed = text_seed.to_owned();
+                let seed = text_seed.map(str::to_owned);
+                let fill = fill_opt.map(str::to_owned);
                 col = col.child(popover_item_btn(label, theme, move || {
                     dock_popover.set(OfficeDockPopover::None);
                     b.send(OfficeUiCommand::ApplyEdits(vec![
                         OfficeEditOperation::PptxAddPresetShape {
                             slide_index: slide_idx,
                             geometry: p.clone(),
-                            text: Some(seed.clone()),
-                            fill_color: Some("#EEF2FF".to_owned()),
+                            text: seed.clone(),
+                            fill_color: fill.clone(),
                         },
                     ]));
                 }));
             }
             col.into_element()
+        }
+        OfficeDockPopover::PptxInsertImage => {
+            let slide_idx = snap.active_page_or_slide;
+            let cur_w = pptx_tools.image_width_pt.get();
+            let mut width_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for w_pt in [240u16, 360, 480] {
+                width_row = width_row.child(pod_text_btn(
+                    format!("{w_pt}pt"),
+                    None,
+                    cur_w == w_pt,
+                    snap.busy,
+                    theme,
+                    move || pptx_tools.image_width_pt.set(w_pt),
+                ));
+            }
+            let b_submit = Arc::clone(&bridge);
+            let b_ins = bridge;
+            popover_card_shell(296.0, theme)
+                .child(
+                    text(locale.tr(
+                        "Insert picture from workspace",
+                        "从工作区插入幻灯片图片",
+                        "從工作區插入投影片圖片",
+                    ))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(base.fg),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || pptx_tools.image_path_draft.get())
+                                .placeholder(locale.tr(
+                                    "Workspace path (e.g. assets/hero.png)",
+                                    "工作区图片路径（如 assets/hero.png）",
+                                    "工作區圖片路徑（如 assets/hero.png）",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .auto_focus(true)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    pptx_tools.image_path_draft.set(v.to_owned())
+                                })
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        dock_popover.set(OfficeDockPopover::None);
+                                    }
+                                })
+                                .on_submit(move |v: &str| {
+                                    let path_val = v.trim().to_owned();
+                                    if path_val.is_empty() {
+                                        return;
+                                    }
+                                    let w_pt = pptx_tools.image_width_pt.get_untracked();
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_submit.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::PptxInsertImage {
+                                            slide_index: slide_idx,
+                                            image_path: Some(path_val),
+                                            data_base64: None,
+                                            mime_type: None,
+                                            x_pt: None,
+                                            y_pt: None,
+                                            width_pt: Some(w_pt),
+                                            height_pt: None,
+                                            name: None,
+                                        },
+                                    ]));
+                                }),
+                        ),
+                )
+                .child(
+                    text(locale.tr("Initial width", "初始宽度", "初始寬度"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(width_row)
+                .child(
+                    view()
+                        .w_full()
+                        .pt(px(4.0))
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(pod_text_btn(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            false,
+                            false,
+                            theme,
+                            move || dock_popover.set(OfficeDockPopover::None),
+                        ))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let path_val = pptx_tools
+                                        .image_path_draft
+                                        .get_untracked()
+                                        .trim()
+                                        .to_owned();
+                                    if path_val.is_empty() {
+                                        return;
+                                    }
+                                    let w_pt = pptx_tools.image_width_pt.get_untracked();
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_ins.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::PptxInsertImage {
+                                            slide_index: slide_idx,
+                                            image_path: Some(path_val),
+                                            data_base64: None,
+                                            mime_type: None,
+                                            x_pt: None,
+                                            y_pt: None,
+                                            width_pt: Some(w_pt),
+                                            height_pt: None,
+                                            name: None,
+                                        },
+                                    ]));
+                                })
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded(px(7.0))
+                                .bg(base.primary)
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(locale.tr("Insert image", "插入图片", "插入圖片"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(base.primary_fg),
+                                ),
+                        ),
+                )
+                .into_element()
+        }
+        OfficeDockPopover::PptxInsertTable => {
+            let slide_idx = snap.active_page_or_slide;
+            let cur_rows = pptx_tools.table_rows.get().clamp(1, 12);
+            let cur_cols = pptx_tools.table_cols.get().clamp(1, 10);
+
+            let mut presets = view().w_full().flex_row().items_center().gap(px(4.0));
+            for (r, c) in [(2usize, 2usize), (3, 3), (4, 3), (5, 4)] {
+                let b_pre = Arc::clone(&bridge);
+                presets = presets.child(pod_text_btn(
+                    format!("{r}×{c}"),
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_pre.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::PptxInsertTable {
+                                slide_index: slide_idx,
+                                rows: r,
+                                cols: c,
+                                headers: None,
+                                x_pt: None,
+                                y_pt: None,
+                                width_pt: None,
+                                height_pt: None,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            let stepper_row = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            text(locale.tr("Rows", "行数", "列數"))
+                                .text_size(px(11.0))
+                                .text_color(base.fg_secondary),
+                        )
+                        .child(pod_icon_btn(
+                            icons::minus(),
+                            false,
+                            cur_rows <= 1,
+                            theme,
+                            move || pptx_tools.table_rows.set(cur_rows.saturating_sub(1).max(1)),
+                        ))
+                        .child(
+                            text(format!("{cur_rows}"))
+                                .px(px(4.0))
+                                .text_size(px(11.5))
+                                .tabular_nums()
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(base.fg),
+                        )
+                        .child(pod_icon_btn(
+                            icons::plus(),
+                            false,
+                            cur_rows >= 12,
+                            theme,
+                            move || pptx_tools.table_rows.set((cur_rows + 1).min(12)),
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            text(locale.tr("Cols", "列数", "欄數"))
+                                .text_size(px(11.0))
+                                .text_color(base.fg_secondary),
+                        )
+                        .child(pod_icon_btn(
+                            icons::minus(),
+                            false,
+                            cur_cols <= 1,
+                            theme,
+                            move || pptx_tools.table_cols.set(cur_cols.saturating_sub(1).max(1)),
+                        ))
+                        .child(
+                            text(format!("{cur_cols}"))
+                                .px(px(4.0))
+                                .text_size(px(11.5))
+                                .tabular_nums()
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(base.fg),
+                        )
+                        .child(pod_icon_btn(
+                            icons::plus(),
+                            false,
+                            cur_cols >= 10,
+                            theme,
+                            move || pptx_tools.table_cols.set((cur_cols + 1).min(10)),
+                        )),
+                );
+
+            let b_ins = bridge;
+            popover_card_shell(278.0, theme)
+                .child(
+                    text(locale.tr(
+                        "Insert native PowerPoint table",
+                        "插入原生幻灯片表格",
+                        "插入原生投影片表格",
+                    ))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(base.fg),
+                )
+                .child(
+                    text(locale.tr("Quick presets", "常用尺寸", "常用尺寸"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(presets)
+                .child(
+                    view()
+                        .w_full()
+                        .pt(px(4.0))
+                        .border_t_1()
+                        .border_color(base.divider_border)
+                        .child(stepper_row),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .pt(px(4.0))
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(pod_text_btn(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            false,
+                            false,
+                            theme,
+                            move || dock_popover.set(OfficeDockPopover::None),
+                        ))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let rows = pptx_tools.table_rows.get_untracked().clamp(1, 12);
+                                    let cols = pptx_tools.table_cols.get_untracked().clamp(1, 10);
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_ins.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::PptxInsertTable {
+                                            slide_index: slide_idx,
+                                            rows,
+                                            cols,
+                                            headers: None,
+                                            x_pt: None,
+                                            y_pt: None,
+                                            width_pt: None,
+                                            height_pt: None,
+                                        },
+                                    ]));
+                                })
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded(px(7.0))
+                                .bg(base.primary)
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(locale.tr("Insert table", "插入表格", "插入表格"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(base.primary_fg),
+                                ),
+                        ),
+                )
+                .into_element()
+        }
+        OfficeDockPopover::PptxSlideLayout => {
+            let slide_idx = snap.active_page_or_slide;
+            let (layouts, current_layout_part) = snap
+                .document
+                .as_ref()
+                .and_then(|doc| match &doc.summary {
+                    OfficeFormatSummary::Pptx(p) => Some((
+                        p.layouts.clone(),
+                        p.slides
+                            .get(slide_idx)
+                            .and_then(|s| s.layout_part_path.clone()),
+                    )),
+                    _ => None,
+                })
+                .unwrap_or_default();
+
+            let mut list = view().w_full().flex_col().gap(px(2.0));
+            if layouts.is_empty() {
+                list = list.child(
+                    text(locale.tr(
+                        "No slide layouts in deck",
+                        "当前演示文稿未定义额外母版版式",
+                        "目前簡報未定義額外母片版面",
+                    ))
+                    .p(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(base.fg_muted),
+                );
+            } else {
+                for layout in layouts {
+                    let is_active = current_layout_part
+                        .as_deref()
+                        .is_some_and(|p| p == layout.part_path);
+                    let b_lay = Arc::clone(&bridge);
+                    let part_path = layout.part_path.clone();
+                    let type_badge = layout
+                        .layout_type
+                        .clone()
+                        .filter(|t| !t.eq_ignore_ascii_case(&layout.name));
+                    let mut row = button()
+                        .on_press(move || {
+                            dock_popover.set(OfficeDockPopover::None);
+                            b_lay.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::PptxSetSlideLayout {
+                                    slide_index: slide_idx,
+                                    layout_part_path: part_path.clone(),
+                                },
+                            ]));
+                        })
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(if is_active {
+                            theme.selection_wash
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .hover(move |s| s.bg(base.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(layout.name)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_active { base.primary } else { base.fg })
+                                .truncate(),
+                        );
+                    if let Some(tb) = type_badge {
+                        row = row.child(
+                            text(tb)
+                                .text_size(px(10.0))
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(base.fg_muted),
+                        );
+                    }
+                    if is_active {
+                        row = row.child(
+                            svg(icons::check())
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(base.primary),
+                        );
+                    }
+                    list = list.child(row);
+                }
+            }
+
+            popover_card_shell(246.0, theme)
+                .child(
+                    text(locale.tr("Slide layout", "切换幻灯片版式", "切換投影片版面"))
+                        .px(px(4.0))
+                        .pb(px(2.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(base.fg),
+                )
+                .child(scroll().w_full().max_h(px(220.0)).child(list))
+                .into_element()
         }
         OfficeDockPopover::PptxSlideBackground => {
             let slide_idx = snap.active_page_or_slide;
