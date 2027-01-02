@@ -983,6 +983,8 @@ impl VibexWorkbench {
         else {
             return Empty.into_any_element();
         };
+        let fullscreen_width = matches!(panel, RightPanelKind::Preview)
+            .then(|| self.preview_panel_fullscreen_width(visibility));
         let floating_sheets = self.is_floating_sheets_style();
         let top_inset = if floating_sheets {
             0.0
@@ -1062,12 +1064,19 @@ impl VibexWorkbench {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     window.prevent_default();
+                    let restore_width = match panel {
+                        RightPanelKind::Preview => this.ui_state.workbench.preview_width,
+                        RightPanelKind::RightRail => this.ui_state.workbench.right_rail_width,
+                    };
                     this.right_panel_resize_drag = Some(RightPanelResizeDragState {
                         panel,
                         start_window_x: f32::from(event.position.x),
                         start_width: width,
+                        restore_width,
                         min_width,
                         max_width,
+                        fullscreen_width,
+                        overdrag_width: None,
                     });
                     cx.stop_propagation();
                     cx.notify();
@@ -3504,7 +3513,13 @@ impl VibexWorkbench {
                         // right edge exactly.
                         .w(px(seam))
                         .pt(px(TITLE_BAR_HEIGHT))
-                        .child(page),
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(seam.max(WORKBENCH_PREVIEW_MIN_CENTER_WIDTH)))
+                                .child(page),
+                        ),
                 )
             })
             .child(seam_element)
@@ -3840,10 +3855,11 @@ impl VibexWorkbench {
                 })
             });
         }
+        let preview_overdrag_width = self.preview_panel_overdrag_width(visibility);
         let preview_dock_width = if preview_fullscreen && preview_docked {
             column_width + preview_width
         } else {
-            preview_width
+            preview_overdrag_width.unwrap_or(preview_width)
         };
         let preview_sweep = std::mem::take(&mut self.preview_fullscreen_sweep);
         let preview_hosted_elsewhere = placement.overlay || (preview_fullscreen && !preview_docked);
@@ -4295,6 +4311,30 @@ impl VibexWorkbench {
         } else {
             self.wrap_center_sheet_frame(center_content, false, cx)
         };
+        let center_overdrag_clipped = preview_overdrag_width.is_some() && !page_in_panel_slot;
+        let center_body = if center_overdrag_clipped {
+            div()
+                .h_full()
+                .w(px(
+                    (column_width - center_left_pad - center_right_pad).max(0.0)
+                ))
+                .flex_none()
+                .child(framed_center_content)
+                .into_any_element()
+        } else {
+            framed_center_content
+        };
+        let center_terminal_panel = center_terminal_panel.map(|panel| {
+            if center_overdrag_clipped {
+                div()
+                    .w(px(column_width))
+                    .flex_none()
+                    .child(panel)
+                    .into_any_element()
+            } else {
+                panel
+            }
+        });
         shell = shell.child(
             div()
                 .flex_1()
@@ -4321,7 +4361,7 @@ impl VibexWorkbench {
                         .pr(px(center_right_pad))
                         .pb(px(center_bottom_pad))
                         .overflow_hidden()
-                        .child(framed_center_content),
+                        .child(center_body),
                 )
                 .when_some(center_terminal_panel, |this, panel| this.child(panel)),
         );

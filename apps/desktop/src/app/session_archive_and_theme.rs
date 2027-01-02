@@ -2156,6 +2156,58 @@ impl VibexWorkbench {
         }
     }
 
+    /// Full width the docked preview panel spans when expanded across the
+    /// session column into full screen.
+    pub(in crate::app) fn preview_panel_fullscreen_width(
+        &self,
+        visibility: WorkbenchVisibility,
+    ) -> f32 {
+        let unified = self.is_unified_right_panel_style();
+        let extra_sheet_frame = if !unified && self.is_floating_sheets_style() {
+            FLOATING_SHEET_GAP + FLOATING_SHEET_OUTER_MARGIN
+        } else {
+            0.0
+        };
+        let right_rail_reserved =
+            if !unified && visibility.right_rail_docked && self.right_rail_panel_open() {
+                self.right_rail_panel_width(visibility)
+            } else if unified {
+                0.0
+            } else {
+                RIGHT_ACTIVITY_BAR_WIDTH
+            };
+        let plugin_wb_reserved = if !self.plugin_slots.open_workbench_tabs.is_empty() {
+            420.0
+        } else {
+            0.0
+        };
+        preview_panel_full_width(
+            visibility.layout.viewport_width as f32,
+            visibility.layout.preview_min_width,
+            self.preview_sidebar_reservation(visibility),
+            right_rail_reserved + extra_sheet_frame + plugin_wb_reserved,
+        )
+    }
+
+    /// Live preview width while the user drags the editor seam past its docked
+    /// maximum across the remaining session column toward full screen.
+    pub(in crate::app) fn preview_panel_overdrag_width(
+        &self,
+        visibility: WorkbenchVisibility,
+    ) -> Option<f32> {
+        if self.preview_fullscreen_active || !visibility.preview_docked {
+            return None;
+        }
+        let drag = self.right_panel_resize_drag?;
+        if drag.panel != RightPanelKind::Preview {
+            return None;
+        }
+        let overdrag_width = drag.overdrag_width?;
+        let full_width = self.preview_panel_fullscreen_width(visibility);
+        let clamped = overdrag_width.min(full_width);
+        (clamped > self.preview_panel_width(visibility)).then_some(clamped)
+    }
+
     pub(in crate::app) fn right_rail_panel_width(&self, visibility: WorkbenchVisibility) -> f32 {
         self.ui_state.workbench.right_rail_width.clamp(
             RIGHT_RAIL_PANEL_MIN_WIDTH,
@@ -2382,6 +2434,58 @@ impl VibexWorkbench {
         let Some(drag) = self.right_panel_resize_drag else {
             return;
         };
+        if drag.panel == RightPanelKind::Preview
+            && let Some(fullscreen_width) = drag.fullscreen_width
+        {
+            match resolve_preview_resize_drag(
+                drag.start_width,
+                drag.start_window_x,
+                window_x,
+                drag.min_width,
+                drag.max_width,
+                fullscreen_width,
+            ) {
+                PreviewResizeDragUpdate::Docked(width) => {
+                    let overdrag_changed = drag.overdrag_width.is_some();
+                    if let Some(active) = self.right_panel_resize_drag.as_mut() {
+                        active.overdrag_width = None;
+                    }
+                    let width_changed =
+                        (width - self.right_panel_width(drag.panel, self.last_visibility)).abs()
+                            >= f32::EPSILON;
+                    if !width_changed && !overdrag_changed {
+                        return;
+                    }
+                    self.set_right_panel_width(drag.panel, width);
+                    cx.notify();
+                }
+                PreviewResizeDragUpdate::Overdrag(overdrag_width) => {
+                    let docked_changed = (drag.max_width
+                        - self.right_panel_width(drag.panel, self.last_visibility))
+                    .abs()
+                        >= f32::EPSILON;
+                    let overdrag_changed = drag
+                        .overdrag_width
+                        .is_none_or(|prev| (prev - overdrag_width).abs() >= f32::EPSILON);
+                    if !docked_changed && !overdrag_changed {
+                        return;
+                    }
+                    self.set_right_panel_width(drag.panel, drag.max_width);
+                    if let Some(active) = self.right_panel_resize_drag.as_mut() {
+                        active.overdrag_width = Some(overdrag_width);
+                    }
+                    cx.notify();
+                }
+                PreviewResizeDragUpdate::EnterFullscreen => {
+                    self.right_panel_resize_drag = None;
+                    self.set_right_panel_width(drag.panel, drag.restore_width);
+                    self.code_workbench
+                        .update(cx, |workbench, cx| workbench.enter_fullscreen(cx));
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let width = resized_right_panel_width(
             drag.start_width,
             drag.start_window_x,
@@ -2400,6 +2504,12 @@ impl VibexWorkbench {
         let Some(drag) = self.right_panel_resize_drag.take() else {
             return;
         };
+        if drag.panel == RightPanelKind::Preview && drag.overdrag_width.is_some() {
+            // Releasing inside the overdrag zone before reaching the left edge
+            // glides the panel back to its docked ceiling so the session column
+            // keeps its minimum width.
+            self.preview_fullscreen_sweep = true;
+        }
         if (self.right_panel_width(drag.panel, self.last_visibility) - drag.start_width).abs()
             >= 1.0
         {

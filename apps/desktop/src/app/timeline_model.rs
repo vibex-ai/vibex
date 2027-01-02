@@ -2379,6 +2379,48 @@ pub(in crate::app) fn resized_right_panel_width(
         .clamp(min_width, max_width)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::app) enum PreviewResizeDragUpdate {
+    /// Normal docked resize within `[min_width, max_width]`.
+    Docked(f32),
+    /// Dragged past `max_width` across the remaining session column while
+    /// approaching the left edge.
+    Overdrag(f32),
+    /// Reached the left edge of the session column; enter editor full screen.
+    EnterFullscreen,
+}
+
+/// Resolves a pointer drag on the docked editor panel's left resize seam.
+///
+/// Within `[min_width, max_width]` the panel resizes normally beside the
+/// session column. Pulling further left lets the panel sweep across the
+/// remaining session column and enters editor full screen once the seam
+/// reaches the left edge.
+pub(in crate::app) fn resolve_preview_resize_drag(
+    start_width: f32,
+    start_window_x: f32,
+    window_x: f32,
+    min_width: f32,
+    max_width: f32,
+    fullscreen_width: f32,
+) -> PreviewResizeDragUpdate {
+    let raw_width = (start_width - (window_x - start_window_x)).round();
+    let trigger_width = if fullscreen_width > start_width {
+        let edge_margin =
+            PREVIEW_DRAG_FULLSCREEN_EDGE_THRESHOLD.min((fullscreen_width - start_width) * 0.5);
+        (fullscreen_width - edge_margin).round()
+    } else {
+        (start_width + PREVIEW_DRAG_FULLSCREEN_EDGE_THRESHOLD).round()
+    };
+    if raw_width >= trigger_width {
+        return PreviewResizeDragUpdate::EnterFullscreen;
+    }
+    if raw_width > max_width && fullscreen_width > max_width {
+        return PreviewResizeDragUpdate::Overdrag(raw_width.min(fullscreen_width));
+    }
+    PreviewResizeDragUpdate::Docked(raw_width.clamp(min_width, max_width))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) struct WorkbenchAutoCollapseState {
     pub(in crate::app) sidebar: bool,
@@ -3155,6 +3197,20 @@ pub(in crate::app) fn preview_panel_width_limits(
     (minimum, maximum)
 }
 
+/// The full width available to the docked preview panel when expanded across
+/// the entire session column.
+pub(in crate::app) fn preview_panel_full_width(
+    viewport_width: f32,
+    preview_min_width: f32,
+    sidebar_width: f32,
+    right_edge_width: f32,
+) -> f32 {
+    let minimum = preview_panel_min_width(preview_min_width);
+    (viewport_width - sidebar_width - right_edge_width)
+        .floor()
+        .max(minimum)
+}
+
 /// The width a docked preview panel renders at for a stored preference.
 pub(in crate::app) fn resolved_preview_panel_width(
     stored_width: f32,
@@ -3733,8 +3789,11 @@ pub(in crate::app) struct RightPanelResizeDragState {
     pub(in crate::app) panel: RightPanelKind,
     pub(in crate::app) start_window_x: f32,
     pub(in crate::app) start_width: f32,
+    pub(in crate::app) restore_width: f32,
     pub(in crate::app) min_width: f32,
     pub(in crate::app) max_width: f32,
+    pub(in crate::app) fullscreen_width: Option<f32>,
+    pub(in crate::app) overdrag_width: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

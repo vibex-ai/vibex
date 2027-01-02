@@ -714,6 +714,9 @@ pub(in crate::app) const SIDEBAR_FLOATING_MAX_WIDTH: f32 = 320.0;
 pub(in crate::app) const SIDEBAR_FLOATING_VIEWPORT_RATIO: f32 = 0.88;
 pub(in crate::app) const WORKBENCH_MIN_CENTER_WIDTH: f32 = 320.0;
 pub(in crate::app) const WORKBENCH_PREVIEW_MIN_CENTER_WIDTH: f32 = 240.0;
+/// Remaining session column width at which dragging the editor's left seam
+/// further left snaps into editor full screen.
+pub(in crate::app) const PREVIEW_DRAG_FULLSCREEN_EDGE_THRESHOLD: f32 = 32.0;
 pub(in crate::app) const SIDEBAR_PANEL_MIN_WIDTH: f32 = 256.0;
 pub(in crate::app) const PREVIEW_TERMINAL_TITLE: &str = "Vibex Shell";
 pub(in crate::app) const SIDEBAR_PANEL_MAX_WIDTH: f32 = 480.0;

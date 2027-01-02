@@ -1461,6 +1461,13 @@ impl VibexWorkbench {
             window,
             |this, _, event: &CodeWorkbenchEvent, window, cx| match event {
                 CodeWorkbenchEvent::LayoutChanged { fullscreen } => {
+                    if *fullscreen
+                        && this
+                            .right_panel_resize_drag
+                            .is_some_and(|drag| drag.panel == RightPanelKind::Preview)
+                    {
+                        this.right_panel_resize_drag = None;
+                    }
                     if this.preview_fullscreen_active != *fullscreen {
                         this.preview_fullscreen_active = *fullscreen;
                         // The panel is docked on both sides of the flip: full

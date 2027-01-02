@@ -15064,6 +15064,15 @@ impl CodeWorkbench {
         cx.notify();
     }
 
+    pub(crate) fn enter_fullscreen(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_panel_fullscreen || self.preview.fullscreen_tab_id.is_some() {
+            self.set_preview_panel_fullscreen(true, cx);
+            self.preview.set_fullscreen(None);
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn exit_fullscreen(&mut self, cx: &mut Context<Self>) {
         if self.preview_panel_fullscreen || self.preview.fullscreen_tab_id.is_some() {
             self.set_preview_panel_fullscreen(false, cx);

@@ -2145,6 +2145,234 @@ fn a_wide_preview_panel_keeps_the_width_the_old_ceiling_refused() {
 }
 
 #[test]
+fn preview_resize_drag_sweeps_across_session_column_into_fullscreen() {
+    let (minimum, maximum) = preview_panel_width_limits(1_440.0, 460.0, 260.0, 40.0);
+    let fullscreen = preview_panel_full_width(1_440.0, 460.0, 260.0, 40.0);
+    assert_eq!(minimum, 360.0);
+    assert_eq!(maximum, 900.0);
+    assert_eq!(fullscreen, 1_140.0);
+
+    // Normal resizing inside the docked range stays clamped to `[min, max]`.
+    assert_eq!(
+        resolve_preview_resize_drag(520.0, 880.0, 1_200.0, minimum, maximum, fullscreen),
+        PreviewResizeDragUpdate::Docked(minimum)
+    );
+    assert_eq!(
+        resolve_preview_resize_drag(520.0, 880.0, 500.0, minimum, maximum, fullscreen),
+        PreviewResizeDragUpdate::Docked(900.0)
+    );
+
+    // Pulling left past `maximum` sweeps across the remaining session column
+    // until the seam reaches the left edge threshold.
+    assert_eq!(
+        resolve_preview_resize_drag(520.0, 880.0, 380.0, minimum, maximum, fullscreen),
+        PreviewResizeDragUpdate::Overdrag(1_020.0)
+    );
+    assert_eq!(
+        resolve_preview_resize_drag(520.0, 880.0, 293.0, minimum, maximum, fullscreen),
+        PreviewResizeDragUpdate::Overdrag(1_107.0)
+    );
+    assert_eq!(
+        resolve_preview_resize_drag(520.0, 880.0, 292.0, minimum, maximum, fullscreen),
+        PreviewResizeDragUpdate::EnterFullscreen
+    );
+    assert_eq!(
+        resolve_preview_resize_drag(520.0, 880.0, 0.0, minimum, maximum, fullscreen),
+        PreviewResizeDragUpdate::EnterFullscreen
+    );
+
+    // Starting when already at `maximum` (240 px session column) still sweeps
+    // leftward into full screen and resizes cleanly back to the right.
+    assert_eq!(
+        resolve_preview_resize_drag(900.0, 500.0, 620.0, minimum, maximum, fullscreen),
+        PreviewResizeDragUpdate::Docked(780.0)
+    );
+    assert_eq!(
+        resolve_preview_resize_drag(900.0, 500.0, 380.0, minimum, maximum, fullscreen),
+        PreviewResizeDragUpdate::Overdrag(1_020.0)
+    );
+    assert_eq!(
+        resolve_preview_resize_drag(900.0, 500.0, 292.0, minimum, maximum, fullscreen),
+        PreviewResizeDragUpdate::EnterFullscreen
+    );
+
+    // In a tight viewport with less than 2 * threshold remaining, dragging
+    // right never triggers full screen, while dragging halfway across the
+    // remaining strip does.
+    assert_eq!(
+        resolve_preview_resize_drag(400.0, 300.0, 310.0, 360.0, 400.0, 420.0),
+        PreviewResizeDragUpdate::Docked(390.0)
+    );
+    assert_eq!(
+        resolve_preview_resize_drag(400.0, 300.0, 295.0, 360.0, 400.0, 420.0),
+        PreviewResizeDragUpdate::Overdrag(405.0)
+    );
+    assert_eq!(
+        resolve_preview_resize_drag(400.0, 300.0, 290.0, 360.0, 400.0, 420.0),
+        PreviewResizeDragUpdate::EnterFullscreen
+    );
+}
+
+#[gpui::test]
+fn dragging_preview_seam_to_left_edge_enters_fullscreen_and_exit_restores_session_page(
+    cx: &mut TestAppContext,
+) {
+    struct PreviewFullscreenDragProbe {
+        workbench: Entity<VibexWorkbench>,
+    }
+
+    impl Render for PreviewFullscreenDragProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.workbench.clone()
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let window = cx.open_window(gpui::size(px(1_440.0), px(900.0)), |window, cx| {
+        let mut ui_state = DesktopUiStateV1::default();
+        ui_state.appearance.locale = LocaleMode::En;
+        ui_state.workbench.sidebar_visible = true;
+        ui_state.workbench.right_rail_visible = false;
+        ui_state.workbench.preview_visible = true;
+        ui_state.workbench.preview_width = 520.0;
+        let workbench =
+            cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+        PreviewFullscreenDragProbe { workbench }
+    });
+    cx.run_until_parked();
+    let probe = window.root(cx).expect("probe root");
+    let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+
+    let (min_width, max_width, fullscreen_width) = window
+        .update(cx, |_, window, cx| {
+            let bounds = workbench.update(cx, |this, cx| {
+                this.runtime_status = RuntimeStatus::Ready;
+                this.startup_loading = false;
+                this.onboarding.open = false;
+                this.new_session_open = false;
+                this.ui_state.workbench.preview_visible = true;
+                this.last_visibility = WorkbenchVisibility::resolve(1_440, 900);
+                let (min_w, max_w) = this
+                    .right_panel_resize_limits(RightPanelKind::Preview, this.last_visibility, cx)
+                    .expect("docked preview panel should expose resize limits");
+                let full_w = this.preview_panel_fullscreen_width(this.last_visibility);
+                (min_w, max_w, full_w)
+            });
+            let _ = window.draw(cx);
+            bounds
+        })
+        .expect("initial workbench setup should succeed");
+    assert!(fullscreen_width > max_width);
+
+    // Dragging past `max_width` without reaching the left edge previews the
+    // overdrag and settles back to `max_width` on release without entering
+    // full screen.
+    let _ = window.update(cx, |_, window, cx| {
+        workbench.update(cx, |this, cx| {
+            let start_width = this.preview_panel_width(this.last_visibility);
+            let start_x = 900.0;
+            this.right_panel_resize_drag = Some(RightPanelResizeDragState {
+                panel: RightPanelKind::Preview,
+                start_window_x: start_x,
+                start_width,
+                restore_width: this.ui_state.workbench.preview_width,
+                min_width,
+                max_width,
+                fullscreen_width: Some(fullscreen_width),
+                overdrag_width: None,
+            });
+            let mid_overdrag_x = start_x - (max_width + 64.0 - start_width);
+            this.update_right_panel_resize(mid_overdrag_x, cx);
+            assert!(!this.preview_fullscreen_active);
+            assert_eq!(
+                this.preview_panel_overdrag_width(this.last_visibility),
+                Some((max_width + 64.0).round())
+            );
+            assert_eq!(this.ui_state.workbench.preview_width, max_width);
+            this.finish_right_panel_resize(cx);
+            assert!(this.right_panel_resize_drag.is_none());
+            assert_eq!(
+                this.preview_panel_overdrag_width(this.last_visibility),
+                None
+            );
+            assert!(!this.preview_fullscreen_active);
+            assert_eq!(this.preview_panel_width(this.last_visibility), max_width);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+
+    // Dragging all the way to the left edge triggers editor full screen and
+    // restores the pre-drag docked width so exiting full screen reveals the
+    // session main page cleanly.
+    let _ = window.update(cx, |_, window, cx| {
+        workbench.update(cx, |this, cx| {
+            this.ui_state.workbench.preview_width = 520.0;
+            let start_width = this.preview_panel_width(this.last_visibility);
+            let start_x = 900.0;
+            this.right_panel_resize_drag = Some(RightPanelResizeDragState {
+                panel: RightPanelKind::Preview,
+                start_window_x: start_x,
+                start_width,
+                restore_width: this.ui_state.workbench.preview_width,
+                min_width,
+                max_width,
+                fullscreen_width: Some(fullscreen_width),
+                overdrag_width: None,
+            });
+            let left_edge_x = start_x - (fullscreen_width - start_width);
+            this.update_right_panel_resize(left_edge_x, cx);
+            assert!(this.right_panel_resize_drag.is_none());
+            assert_eq!(this.ui_state.workbench.preview_width, 520.0);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+
+    let _ = window.update(cx, |_, window, cx| {
+        let code_wb = workbench.update(cx, |this, cx| {
+            assert!(
+                this.preview_fullscreen_active,
+                "dragging to the left edge should activate editor full screen"
+            );
+            assert!(
+                this.code_workbench.read(cx).fullscreen_active(),
+                "CodeWorkbench should enter full screen identically to the button"
+            );
+            assert!(
+                this.right_panel_resize_limits(RightPanelKind::Preview, this.last_visibility, cx)
+                    .is_none(),
+                "full screen hides the preview resize seam"
+            );
+            this.code_workbench.clone()
+        });
+        let _ = window.draw(cx);
+
+        // Clicking the exit full screen control toggles CodeWorkbench back out
+        // of full screen and restores the session main page beside the editor.
+        code_wb.update(cx, |wb, cx| wb.toggle_fullscreen(cx));
+    });
+    cx.run_until_parked();
+
+    let _ = window.update(cx, |_, window, cx| {
+        workbench.update(cx, |this, cx| {
+            assert!(
+                !this.preview_fullscreen_active,
+                "exiting full screen should return the session main page"
+            );
+            assert!(!this.code_workbench.read(cx).fullscreen_active());
+            assert_eq!(this.preview_panel_width(this.last_visibility), 520.0);
+            assert!(
+                this.right_panel_resize_limits(RightPanelKind::Preview, this.last_visibility, cx)
+                    .is_some(),
+                "exiting full screen restores the docked preview resize seam"
+            );
+        });
+        let _ = window.draw(cx);
+    });
+}
+
+#[test]
 fn new_session_uses_only_available_agents_and_preserves_valid_runtime_preference() {
     let mut agents = vibex_core::builtin_agent_definitions()
         .iter()
