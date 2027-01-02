@@ -54,7 +54,7 @@ pub fn active_snapshot_modal_key(snap: &SettingsSnapshot) -> Option<SnapshotModa
 pub fn render_active_modal_live(
     snapshot_key: Option<SnapshotModalKey>,
     local_modal: Option<ActiveSettingsModal>,
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     archived_preview_sig: Signal<Option<ArchivedSessionPreviewSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
@@ -82,7 +82,7 @@ pub fn render_active_modal_live(
 
     // 2. Local active_modal
     let modal = local_modal?;
-    let remote_host = snap_sig.get_untracked().remote_authority_label;
+    let remote_host = snap_sig.get_untracked().remote_authority_label.clone();
     Some(match modal {
         ActiveSettingsModal::ConfirmClearSessionsAndAttachments => {
             let body = match remote_host.as_deref() {
@@ -666,7 +666,7 @@ fn render_phone_rename_modal(
 }
 
 fn render_browser_import_modal(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -1133,7 +1133,7 @@ fn render_edit_shortcut_modal(
     action: &str,
     label: &str,
     default_binding: &str,
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -1341,7 +1341,7 @@ fn render_edit_shortcut_modal(
 }
 
 fn render_connections_add_ssh_modal(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -1624,7 +1624,7 @@ fn render_connections_add_ssh_modal(
 }
 
 fn render_connections_bootstrap_ssh_modal(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -1810,7 +1810,7 @@ fn render_connections_bootstrap_ssh_modal(
 }
 
 fn render_connections_add_wsl_modal(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -2039,7 +2039,7 @@ fn render_connections_add_wsl_modal(
 }
 
 fn render_connections_pair_link_modal(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -2334,7 +2334,7 @@ fn render_connections_uninstall_modal(
 }
 
 fn render_ssh_progress_modal(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
@@ -2631,7 +2631,7 @@ fn render_ssh_progress_modal(
 }
 
 fn render_wsl_progress_modal(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,

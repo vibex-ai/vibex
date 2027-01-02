@@ -186,7 +186,7 @@ pub fn filter_prompts<'a>(
 /// updates so typing, IME composition, and dirty transitions never lose focus.
 #[allow(clippy::too_many_arguments)]
 pub fn render_prompts_workbench_live(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: PromptsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     root_width: Signal<f32>,
@@ -214,7 +214,7 @@ pub fn render_prompts_workbench_live(
 
 /// Full-canvas Prompts overview grid matching Agents, Providers, MCP, and Skills.
 pub fn render_prompts_sidebar(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: PromptsLocalState,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
@@ -223,7 +223,7 @@ pub fn render_prompts_sidebar(
 }
 
 fn render_prompts_overview_with_width(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: PromptsLocalState,
     workbench_width: f32,
     theme: NshTheme,
@@ -544,7 +544,7 @@ fn render_prompts_overview_with_width(
 /// Full-height centered Markdown Prompt writing workbench with sticky
 /// breadcrumb top toolbar.
 pub fn render_prompts_detail(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: PromptsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     locale: NshLocale,

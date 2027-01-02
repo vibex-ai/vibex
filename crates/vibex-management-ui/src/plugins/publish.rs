@@ -574,7 +574,7 @@ fn render_published_row(
 
 /// 4-card `Create with AI` Starter Modal (`Native Panel`, `Theme`, `Connector`, `AI Workflow Bundle`).
 pub fn render_create_with_ai_modal(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
@@ -1048,7 +1048,7 @@ pub fn render_create_with_ai_modal(
 /// 1-Step OAuth 2.0 Device Flow authorization modal (shared by GitHub
 /// Publisher sign-in and connector plugin `device_code` OAuth flows).
 pub fn render_device_auth_modal(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
@@ -1375,7 +1375,7 @@ pub fn render_device_auth_modal(
 
 /// Native Publish Confirmation Card (`docs/specs/surfaces/plugins.md` §6.2).
 pub fn render_publish_confirmation_modal(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,

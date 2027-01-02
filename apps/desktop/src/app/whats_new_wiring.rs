@@ -66,7 +66,8 @@ impl VibexWorkbench {
             let Some(initial) = self.build_whats_new_nsh_snapshot(1, window, cx) else {
                 return;
             };
-            let (bridge, mut cmd_rx) = WhatsNewNshBridge::new(initial.clone());
+            let initial = Arc::new(initial);
+            let (bridge, mut cmd_rx) = WhatsNewNshBridge::new(Arc::clone(&initial));
             bridge.set_reduced_motion(reduced_motion);
             let (view, env) = mount_nsh_view::<WhatsNewNshRoot, _, _>(
                 "ai.vibex.whats_new",
@@ -113,10 +114,10 @@ impl VibexWorkbench {
         let env_changed = host.sync_env(reduced_motion, cx);
         if let Some(mut next) =
             self.build_whats_new_nsh_snapshot(host.last_snapshot.revision, window, cx)
-            && (env_changed || next != host.last_snapshot)
+            && (env_changed || next != *host.last_snapshot)
         {
             next.revision = host.env.next_revision();
-            host.push_if_changed(next, true);
+            host.push_if_changed(Arc::new(next), true);
         }
         self.whats_new.nsh_host = Some(host);
     }

@@ -162,7 +162,7 @@ fn proxy_url_validation_error(raw: &str, locale: SettingsLocale) -> Option<&'sta
 }
 
 pub fn render_general_page(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     stacked_sig: Memo<bool>,
     locale: SettingsLocale,
     signals: SettingsUiSignals,

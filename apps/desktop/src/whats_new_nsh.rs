@@ -74,7 +74,7 @@ pub enum WhatsNewNshCommand {
     OpenUrl(String),
 }
 
-pub type WhatsNewNshBridge = NshBridge<WhatsNewNshSnapshot, WhatsNewNshCommand>;
+pub type WhatsNewNshBridge = NshBridge<Arc<WhatsNewNshSnapshot>, WhatsNewNshCommand>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LightboxMedia {
@@ -87,7 +87,7 @@ struct LightboxMedia {
 /// Root Native Shell component for the centered desktop What's New dialog.
 #[component]
 pub fn WhatsNewNshRoot() -> impl IntoElement {
-    let (bridge, snapshot) = use_bridge_snapshot::<WhatsNewNshSnapshot, WhatsNewNshCommand>();
+    let (bridge, snapshot) = use_bridge_snapshot::<Arc<WhatsNewNshSnapshot>, WhatsNewNshCommand>();
 
     let expanded_all_releases = signal(false);
     let expanded_items: Signal<BTreeSet<String>> = signal(BTreeSet::new());

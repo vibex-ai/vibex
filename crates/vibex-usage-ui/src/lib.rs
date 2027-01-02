@@ -40,7 +40,7 @@ use crate::{
     theme::UsageTheme,
 };
 
-fn use_bridge_snapshot() -> (Arc<UsageBridge>, Signal<UsageSnapshot>) {
+fn use_bridge_snapshot() -> (Arc<UsageBridge>, Signal<Arc<UsageSnapshot>>) {
     vibex_nsh_ui::use_bridge_snapshot()
 }
 
@@ -156,7 +156,7 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
         weekday_width: signal(960.0_f32),
     };
 
-    let theme_memo = computed(move || snapshot.with(UsageTheme::from_snapshot));
+    let theme_memo = computed(move || snapshot.with(|s| UsageTheme::from_snapshot(s)));
     let show_toolbar = computed(move || {
         snapshot.with(|snap| {
             usage_content_state(
@@ -384,19 +384,24 @@ mod tests {
 
     #[test]
     fn bridge_pushes_snapshots_and_delivers_commands() {
-        let (bridge, mut rx) = UsageBridge::new(UsageSnapshot::default());
+        let initial = Arc::new(UsageSnapshot::default());
+        let (bridge, mut rx) = UsageBridge::new(Arc::clone(&initial));
         let mut sub = bridge.subscribe_snapshots();
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &initial));
 
-        let next = UsageSnapshot {
+        let next = Arc::new(UsageSnapshot {
             revision: 7,
             loading: true,
             ..Default::default()
-        };
-        bridge.push_snapshot(next);
+        });
+        bridge.push_snapshot(Arc::clone(&next));
 
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &next));
         assert_eq!(bridge.latest_snapshot().revision, 7);
         assert!(bridge.latest_snapshot().loading);
-        assert_eq!(sub.try_recv().ok().map(|s| s.revision), Some(7));
+        let received = sub.try_recv().expect("snapshot delivered");
+        assert!(Arc::ptr_eq(&received, &next));
+        assert_eq!(received.revision, 7);
 
         bridge.send(UsageCommand::ChooseRange(AgentUsageRange::Last30Days));
         assert_eq!(

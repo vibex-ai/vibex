@@ -32,7 +32,7 @@ use crate::{
 
 /// Render the Model Gateway detail page (4 tabs: Overview / Routing / Keys / Settings).
 pub fn render_gateway_detail(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     theme: NshTheme,

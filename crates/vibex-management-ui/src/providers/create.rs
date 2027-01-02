@@ -84,7 +84,7 @@ pub fn compact_preset_host(preset: &ProviderPresetView) -> String {
 }
 
 pub fn render_create_provider(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     theme: NshTheme,
@@ -94,7 +94,7 @@ pub fn render_create_provider(
 }
 
 pub fn render_create_provider_with_width(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     workbench_width: f32,
@@ -194,7 +194,7 @@ fn apply_preset_to_form(preset: &ProviderPresetView, local: ProvidersLocalState)
 }
 
 fn render_step_one(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     workbench_width: f32,
@@ -644,7 +644,7 @@ fn render_preset_tile(
 }
 
 fn render_step_two(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,

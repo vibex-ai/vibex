@@ -3168,8 +3168,9 @@ impl VibexWorkbench {
         }
 
         if self.global_search_nsh.is_none() {
-            let initial = self.build_global_search_snapshot(1, cx);
-            let (bridge, mut cmd_rx) = vibex_topbar_ui::GlobalSearchBridge::new(initial.clone());
+            let initial = Arc::new(self.build_global_search_snapshot(1, cx));
+            let (bridge, mut cmd_rx) =
+                vibex_topbar_ui::GlobalSearchBridge::new(Arc::clone(&initial));
             let (view, env) = crate::topbar_nsh::mount_topbar_nsh_view::<
                 vibex_topbar_ui::GlobalSearchRoot,
                 _,
@@ -3204,10 +3205,11 @@ impl VibexWorkbench {
         };
         let env_changed = host.env.sync(&host.view, reduced_motion, cx);
         let mut next = self.build_global_search_snapshot(host.last_snapshot.revision, cx);
-        if env_changed || next != host.last_snapshot {
+        if env_changed || next != *host.last_snapshot {
             next.revision = host.env.next_revision();
-            host.bridge.push_snapshot(next.clone());
-            host.last_snapshot = next;
+            let shared = Arc::new(next);
+            host.bridge.push_snapshot(Arc::clone(&shared));
+            host.last_snapshot = shared;
         }
         self.global_search_nsh = Some(host);
     }

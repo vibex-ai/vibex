@@ -562,7 +562,7 @@ pub enum OnboardingNshCommand {
     },
 }
 
-pub type OnboardingNshBridge = NshBridge<OnboardingNshSnapshot, OnboardingNshCommand>;
+pub type OnboardingNshBridge = NshBridge<Arc<OnboardingNshSnapshot>, OnboardingNshCommand>;
 
 /// Local ephemeral NSH signals owned by [`OnboardingNshRoot`] so transient UI
 /// states (popovers, searches, proxy draft, selected capability preview) never
@@ -695,7 +695,8 @@ fn showcase_transition_spec(forward: bool) -> MotionSpec {
 /// Root Native Shell component for the full-window Vibex Desktop onboarding.
 #[component]
 pub fn OnboardingNshRoot() -> impl IntoElement {
-    let (bridge, snapshot) = use_bridge_snapshot::<OnboardingNshSnapshot, OnboardingNshCommand>();
+    let (bridge, snapshot) =
+        use_bridge_snapshot::<Arc<OnboardingNshSnapshot>, OnboardingNshCommand>();
     let ui = OnboardingUiSignals::new();
     let avatar_clock = use_avatar_clock();
 

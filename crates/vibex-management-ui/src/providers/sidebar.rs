@@ -64,7 +64,7 @@ fn sort_label(sort: ProviderSortKind, locale: NshLocale) -> &'static str {
 
 /// Default-width entrypoint kept for callers without explicit viewport width.
 pub fn render_sidebar(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     theme: NshTheme,
@@ -83,7 +83,7 @@ pub fn render_sidebar(
 /// Full-canvas Providers, Route Groups & Gateway overview inside the centered
 /// `1120px` stage.
 pub fn render_sidebar_with_width(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     workbench_width: f32,

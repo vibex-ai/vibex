@@ -1144,7 +1144,7 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 pub fn render_operator_access_section(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -1613,7 +1613,7 @@ pub fn render_operator_access_section(
 
 fn render_operator_token_form(
     is_editing: bool,
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -2630,7 +2630,7 @@ fn validate_and_submit_listener(
 }
 
 fn render_operator_listener_card(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -3212,7 +3212,7 @@ fn render_operator_listener_card(
 // ===========================================================================
 
 pub fn render_channels_section(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -3628,7 +3628,7 @@ pub fn render_channels_section(
 }
 
 fn render_im_create_form(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     loc: SettingsLocale,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,

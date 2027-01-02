@@ -226,7 +226,7 @@ pub fn render_terminal_page(
 // ---------------------------------------------------------------------------
 
 pub fn render_browser_page(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     stacked_sig: Memo<bool>,
     locale: SettingsLocale,
     signals: SettingsUiSignals,

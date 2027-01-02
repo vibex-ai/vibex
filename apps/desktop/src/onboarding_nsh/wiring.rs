@@ -2,6 +2,7 @@
 //! lifecycle integration for [`super::OnboardingNshRoot`].
 
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui::{AnyElement, Context, Focusable as _, IntoElement, Window, div, prelude::*, px};
 use gpui_component::ActiveTheme as _;
@@ -406,8 +407,8 @@ impl VibexWorkbench {
         }
 
         if self.onboarding.nsh_host.is_none() {
-            let initial = self.build_onboarding_nsh_snapshot(1, window, cx);
-            let (bridge, mut cmd_rx) = OnboardingNshBridge::new(initial.clone());
+            let initial = Arc::new(self.build_onboarding_nsh_snapshot(1, window, cx));
+            let (bridge, mut cmd_rx) = OnboardingNshBridge::new(Arc::clone(&initial));
             bridge.set_reduced_motion(reduced_motion);
             let (view, env) = mount_nsh_view::<OnboardingNshRoot, _, _>(
                 "ai.vibex.onboarding",
@@ -453,9 +454,9 @@ impl VibexWorkbench {
         };
         let env_changed = host.sync_env(reduced_motion, cx);
         let mut next = self.build_onboarding_nsh_snapshot(host.last_snapshot.revision, window, cx);
-        if env_changed || next != host.last_snapshot {
+        if env_changed || next != *host.last_snapshot {
             next.revision = host.env.next_revision();
-            host.push_if_changed(next, true);
+            host.push_if_changed(Arc::new(next), true);
         }
         self.onboarding.nsh_host = Some(host);
     }

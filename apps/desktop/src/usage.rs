@@ -77,6 +77,7 @@ struct UsageNshHostState {
     nsh_view: Entity<nsh_platform_gpui::AppView>,
     bridge: Arc<UsageBridge>,
     env: NshHostEnv,
+    last_snapshot: Arc<UsageSnapshot>,
     _command_task: Task<()>,
 }
 
@@ -807,15 +808,20 @@ impl UsageView {
         let reduced_motion = crate::motion::reduced_motion(cx);
         let usage_locale = UsageLocale::from_shared(locale::shared_locale());
         let appearance = self.current_appearance(reduced_motion, cx);
-        let next_rev = self
+        let current_rev = self
             .nsh_host
-            .as_mut()
-            .map(|h| h.env.next_revision())
+            .as_ref()
+            .map(|h| h.last_snapshot.revision)
             .unwrap_or(1);
-        let next_snapshot = self.build_snapshot(next_rev, usage_locale, appearance, cx);
+        let mut next_snapshot = self.build_snapshot(current_rev, usage_locale, appearance, cx);
         if let Some(host) = self.nsh_host.as_mut() {
             host.bridge.set_reduced_motion(reduced_motion);
-            host.bridge.push_snapshot(next_snapshot);
+            if next_snapshot != *host.last_snapshot {
+                next_snapshot.revision = host.env.next_revision();
+                let shared = Arc::new(next_snapshot);
+                host.bridge.push_snapshot(Arc::clone(&shared));
+                host.last_snapshot = shared;
+            }
         }
         self.snapshot_dirty = false;
     }
@@ -1040,8 +1046,8 @@ impl UsageView {
         let appearance = self.current_appearance(reduced_motion, cx);
 
         if self.nsh_host.is_none() {
-            let initial = self.build_snapshot(1, usage_locale, appearance, cx);
-            let (bridge, mut command_rx) = UsageBridge::new(initial);
+            let initial = Arc::new(self.build_snapshot(1, usage_locale, appearance, cx));
+            let (bridge, mut command_rx) = UsageBridge::new(Arc::clone(&initial));
             bridge.set_reduced_motion(reduced_motion);
 
             let (nsh_view, env) = mount_nsh_view::<UsageDashboardRoot, _, _>(
@@ -1069,6 +1075,7 @@ impl UsageView {
                 nsh_view,
                 bridge,
                 env,
+                last_snapshot: initial,
                 _command_task: command_task,
             });
         } else {
@@ -1079,14 +1086,20 @@ impl UsageView {
             }
 
             if self.snapshot_dirty || env_changed {
-                let next_rev = self
+                let current_rev = self
                     .nsh_host
-                    .as_mut()
-                    .map(|h| h.env.next_revision())
+                    .as_ref()
+                    .map(|h| h.last_snapshot.revision)
                     .unwrap_or(1);
-                let next_snapshot = self.build_snapshot(next_rev, usage_locale, appearance, cx);
-                if let Some(host) = self.nsh_host.as_mut() {
-                    host.bridge.push_snapshot(next_snapshot);
+                let mut next_snapshot =
+                    self.build_snapshot(current_rev, usage_locale, appearance, cx);
+                if let Some(host) = self.nsh_host.as_mut()
+                    && (env_changed || next_snapshot != *host.last_snapshot)
+                {
+                    next_snapshot.revision = host.env.next_revision();
+                    let shared = Arc::new(next_snapshot);
+                    host.bridge.push_snapshot(Arc::clone(&shared));
+                    host.last_snapshot = shared;
                 }
                 self.snapshot_dirty = false;
             }

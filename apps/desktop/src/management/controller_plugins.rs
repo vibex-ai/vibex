@@ -1365,15 +1365,14 @@ impl ManagementCenter {
             let light = format!("{base}:light");
             let dark = format!("{base}:dark");
             self.plugins.icon_requested.remove(&base);
-            self.nsh.market_icon_data_uris.remove(&base);
-            self.nsh.market_icon_data_uris.remove(&light);
-            self.nsh.market_icon_data_uris.remove(&dark);
+            self.nsh.remove_market_icon(&base);
+            self.nsh.remove_market_icon(&light);
+            self.nsh.remove_market_icon(&dark);
         } else {
             self.plugins.icon_requested.clear();
             self.plugins.icon_versions.clear();
             self.nsh
-                .market_icon_data_uris
-                .retain(|k, _| !k.starts_with("plugin:"));
+                .retain_market_icons(|k, _| !k.starts_with("plugin:"));
         }
     }
 
@@ -1384,9 +1383,7 @@ impl ManagementCenter {
         let auth_gen = self.plugins.authority_generation;
         for plugin_id in plugin_ids {
             let key = format!("plugin:{}", plugin_id.as_str());
-            if self.nsh.market_icon_data_uris.contains_key(&key)
-                || !self.plugins.icon_requested.insert(key.clone())
-            {
+            if self.nsh.has_market_icon(&key) || !self.plugins.icon_requested.insert(key.clone()) {
                 continue;
             }
             let backend = backend.clone();
@@ -1411,17 +1408,13 @@ impl ManagementCenter {
                             return;
                         }
                         if let Some(uri) = default_uri {
-                            this.nsh.market_icon_data_uris.insert(key.clone(), uri);
+                            this.nsh.insert_market_icon_uri(key.clone(), uri);
                         }
                         if let Some(uri) = light_uri {
-                            this.nsh
-                                .market_icon_data_uris
-                                .insert(format!("{key}:light"), uri);
+                            this.nsh.insert_market_icon_uri(format!("{key}:light"), uri);
                         }
                         if let Some(uri) = dark_uri {
-                            this.nsh
-                                .market_icon_data_uris
-                                .insert(format!("{key}:dark"), uri);
+                            this.nsh.insert_market_icon_uri(format!("{key}:dark"), uri);
                         }
                         cx.notify();
                     });

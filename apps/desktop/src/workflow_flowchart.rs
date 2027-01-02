@@ -8,6 +8,7 @@
 //! polling, full runtime catalog selection, user-controlled safety/YOLO
 //! posture, and 6-second optimistic Undo toasts.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -165,7 +166,7 @@ pub struct WorkflowFlowchartView {
     refresh_task: Option<Task<()>>,
     poll_task: Option<Task<()>>,
 
-    nsh_host: Option<NshSurfaceHost<WorkflowNshSnapshot, WorkflowNshCommand>>,
+    nsh_host: Option<NshSurfaceHost<Arc<WorkflowNshSnapshot>, WorkflowNshCommand>>,
     snapshot_dirty: bool,
 }
 
@@ -885,8 +886,8 @@ impl WorkflowFlowchartView {
 
         let reduced_motion = crate::motion::reduced_motion(cx);
         if self.nsh_host.is_none() {
-            let initial = self.build_snapshot(1, cx);
-            let (bridge, mut command_rx) = WorkflowNshBridge::new(initial.clone());
+            let initial = Arc::new(self.build_snapshot(1, cx));
+            let (bridge, mut command_rx) = WorkflowNshBridge::new(Arc::clone(&initial));
             bridge.set_reduced_motion(reduced_motion);
             let (view, env) = mount_nsh_view::<WorkflowNshRoot, _, _>(
                 "ai.vibex.workflows",
@@ -936,7 +937,7 @@ impl WorkflowFlowchartView {
                 .as_mut()
                 .map(|host| host.env.next_revision())
                 .unwrap_or(1);
-            let next = self.build_snapshot(rev, cx);
+            let next = Arc::new(self.build_snapshot(rev, cx));
             if let Some(host) = self.nsh_host.as_mut() {
                 host.push_if_changed(next, env_changed);
             }

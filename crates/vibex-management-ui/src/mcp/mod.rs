@@ -299,7 +299,7 @@ pub fn filter_mcp_servers_with_transport<'a>(
 /// backspacing never lose keyboard focus.
 #[allow(clippy::too_many_arguments)]
 pub fn render_mcp_workbench_live(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: McpLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     root_width: Signal<f32>,
@@ -565,7 +565,7 @@ pub fn render_mcp_workbench_live(
 
 /// Top-level single-canvas MCP workbench router.
 pub fn render_mcp_workbench(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: McpLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     workbench_width: f32,

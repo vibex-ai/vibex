@@ -187,4 +187,4 @@ pub enum UsageCommand {
 }
 
 /// Thread-safe bridge connecting the GPUI `UsageView` host and NSH `UsageDashboardRoot`.
-pub type UsageBridge = vibex_nsh_ui::NshBridge<UsageSnapshot, UsageCommand>;
+pub type UsageBridge = vibex_nsh_ui::NshBridge<Arc<UsageSnapshot>, UsageCommand>;

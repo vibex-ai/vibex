@@ -236,15 +236,15 @@ pub enum GlobalSearchCommand {
 
 /// Typed bidirectional bridge between GPUI and `GlobalSearchRoot`.
 pub struct GlobalSearchBridge {
-    latest: Mutex<GlobalSearchSnapshot>,
-    subscribers: Mutex<Vec<UnboundedSender<GlobalSearchSnapshot>>>,
+    latest: Mutex<Arc<GlobalSearchSnapshot>>,
+    subscribers: Mutex<Vec<UnboundedSender<Arc<GlobalSearchSnapshot>>>>,
     command_tx: UnboundedSender<GlobalSearchCommand>,
     reduced_motion: AtomicBool,
 }
 
 impl GlobalSearchBridge {
     pub fn new(
-        initial: GlobalSearchSnapshot,
+        initial: Arc<GlobalSearchSnapshot>,
     ) -> (Arc<Self>, UnboundedReceiver<GlobalSearchCommand>) {
         let (command_tx, command_rx) = mpsc::unbounded();
         let reduced = initial.appearance.reduced_motion;
@@ -257,27 +257,27 @@ impl GlobalSearchBridge {
         (bridge, command_rx)
     }
 
-    pub fn latest_snapshot(&self) -> GlobalSearchSnapshot {
+    pub fn latest_snapshot(&self) -> Arc<GlobalSearchSnapshot> {
         self.latest
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
-    pub fn push_snapshot(&self, snapshot: GlobalSearchSnapshot) {
+    pub fn push_snapshot(&self, snapshot: Arc<GlobalSearchSnapshot>) {
         self.reduced_motion
             .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
         *self
             .latest
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::clone(&snapshot);
         self.subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
+            .retain(|tx| tx.unbounded_send(Arc::clone(&snapshot)).is_ok());
     }
 
-    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<GlobalSearchSnapshot> {
+    pub fn subscribe_snapshots(&self) -> UnboundedReceiver<Arc<GlobalSearchSnapshot>> {
         let (tx, rx) = mpsc::unbounded();
         let current = self.latest_snapshot();
         let _ = tx.unbounded_send(current);
@@ -297,10 +297,10 @@ impl GlobalSearchBridge {
     }
 }
 
-fn use_search_bridge() -> (Arc<GlobalSearchBridge>, Signal<GlobalSearchSnapshot>) {
+fn use_search_bridge() -> (Arc<GlobalSearchBridge>, Signal<Arc<GlobalSearchSnapshot>>) {
     let bridge: Arc<GlobalSearchBridge> = engine_context::<Arc<GlobalSearchBridge>>()
         .map(|ctx| (*ctx).clone())
-        .unwrap_or_else(|| GlobalSearchBridge::new(GlobalSearchSnapshot::default()).0);
+        .unwrap_or_else(|| GlobalSearchBridge::new(Arc::new(GlobalSearchSnapshot::default())).0);
 
     let snapshot = signal(bridge.latest_snapshot());
     let mut rx = bridge.subscribe_snapshots();
@@ -372,7 +372,7 @@ fn step_selection(
 pub fn GlobalSearchRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_search_bridge();
 
-    let query_signal = signal(snapshot.get_untracked().query);
+    let query_signal = signal(snapshot.get_untracked().query.clone());
     let active_scope = signal(GlobalSearchScope::All);
     let selected_coord = signal(None::<(usize, usize)>);
     let last_query_seen = signal(String::new());
@@ -1332,12 +1332,12 @@ mod tests {
 
     #[test]
     fn global_search_bridge_recovers_from_poisoned_mutexes() {
-        let initial = GlobalSearchSnapshot {
+        let initial = Arc::new(GlobalSearchSnapshot {
             revision: 1,
             query: "initial".to_string(),
             ..Default::default()
-        };
-        let (bridge, _cmd_rx) = GlobalSearchBridge::new(initial.clone());
+        });
+        let (bridge, _cmd_rx) = GlobalSearchBridge::new(Arc::clone(&initial));
 
         let poison_latest = Arc::clone(&bridge);
         let _ = std::thread::spawn(move || {
@@ -1355,18 +1355,52 @@ mod tests {
         .join();
         assert!(bridge.subscribers.lock().is_err());
 
-        assert_eq!(bridge.latest_snapshot(), initial);
+        let latest = bridge.latest_snapshot();
+        assert!(Arc::ptr_eq(&latest, &initial));
+        assert_eq!(latest, initial);
 
         let mut rx = bridge.subscribe_snapshots();
-        assert_eq!(rx.try_recv().unwrap(), initial);
+        let initial_recv = rx.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&initial_recv, &initial));
+        assert_eq!(initial_recv, initial);
 
-        let updated = GlobalSearchSnapshot {
+        let updated = Arc::new(GlobalSearchSnapshot {
             revision: 2,
             query: "updated".to_string(),
             ..Default::default()
-        };
-        bridge.push_snapshot(updated.clone());
-        assert_eq!(bridge.latest_snapshot(), updated);
-        assert_eq!(rx.try_recv().unwrap(), updated);
+        });
+        bridge.push_snapshot(Arc::clone(&updated));
+        let latest_updated = bridge.latest_snapshot();
+        let recv_updated = rx.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&latest_updated, &updated));
+        assert!(Arc::ptr_eq(&recv_updated, &updated));
+        assert_eq!(latest_updated, updated);
+        assert_eq!(recv_updated, updated);
+    }
+
+    #[test]
+    fn global_search_bridge_shares_arc_snapshots_across_multiple_subscribers() {
+        let initial = Arc::new(GlobalSearchSnapshot {
+            revision: 1,
+            query: "foo".to_string(),
+            ..Default::default()
+        });
+        let (bridge, _cmd_rx) = GlobalSearchBridge::new(Arc::clone(&initial));
+        let mut sub_a = bridge.subscribe_snapshots();
+        let mut sub_b = bridge.subscribe_snapshots();
+
+        assert!(Arc::ptr_eq(&sub_a.try_recv().unwrap(), &initial));
+        assert!(Arc::ptr_eq(&sub_b.try_recv().unwrap(), &initial));
+
+        let next = Arc::new(GlobalSearchSnapshot {
+            revision: 2,
+            query: "foobar".to_string(),
+            ..Default::default()
+        });
+        bridge.push_snapshot(Arc::clone(&next));
+
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &next));
+        assert!(Arc::ptr_eq(&sub_a.try_recv().unwrap(), &next));
+        assert!(Arc::ptr_eq(&sub_b.try_recv().unwrap(), &next));
     }
 }

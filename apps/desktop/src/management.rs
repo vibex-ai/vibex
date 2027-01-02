@@ -1634,7 +1634,8 @@ impl ManagementCenter {
         self.nsh.create_fetching_models = false;
         self.nsh.create_fetch_generation = self.nsh.create_fetch_generation.wrapping_add(1);
         self.nsh.create_fetched_models.clear();
-        self.nsh.market_icon_data_uris.clear();
+        self.nsh.clear_market_icons();
+        self.nsh.invalidate_section_slice_caches();
         self.nsh.bump_prompt_editor();
 
         // Agent authentication flows
@@ -1921,7 +1922,8 @@ impl ManagementCenter {
     pub fn clear_runtime(&mut self, cx: &mut Context<Self>) {
         self.clear_agent_auth_terminal(cx);
         self.nsh.stop(cx);
-        self.nsh.market_icon_data_uris.clear();
+        self.nsh.clear_market_icons();
+        self.nsh.invalidate_section_slice_caches();
         self.plugins.reset_for_instance_switch();
         self.runtime = None;
         self.backend = None;
@@ -6626,8 +6628,7 @@ impl ManagementCenter {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|id| {
-                !self.nsh.market_icon_data_uris.contains_key(id)
-                    && !self.mcp_market_icon_pending.contains(id)
+                !self.nsh.has_market_icon(id) && !self.mcp_market_icon_pending.contains(id)
             })
             .collect::<Vec<_>>();
         for entry_id in wanted_entry_ids {
@@ -6668,8 +6669,7 @@ impl ManagementCenter {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|url| {
-                !self.nsh.market_icon_data_uris.contains_key(url)
-                    && !self.skill_market_icon_pending.contains(url)
+                !self.nsh.has_market_icon(url) && !self.skill_market_icon_pending.contains(url)
             })
             .collect::<Vec<_>>();
         for url in wanted_urls {
@@ -6926,8 +6926,7 @@ impl ManagementCenter {
         let wanted = wanted
             .into_iter()
             .filter(|url| {
-                !self.nsh.market_icon_data_uris.contains_key(url)
-                    && !self.skill_market_icon_pending.contains(url)
+                !self.nsh.has_market_icon(url) && !self.skill_market_icon_pending.contains(url)
             })
             .collect::<BTreeSet<_>>();
         for url in wanted {
@@ -19779,7 +19778,7 @@ mod auto_include_tests {
             center.plugins.sub_view = vibex_management_ui::PluginsSubView::Installed;
             center.plugins.initialized = true;
             center.plugins.error = Some("old instance error".to_owned());
-            center.nsh.market_icon_data_uris.insert(
+            center.nsh.insert_market_icon_uri(
                 "plugin:old".to_owned(),
                 "data:image/svg+xml;base64,AA==".to_owned(),
             );
@@ -19808,7 +19807,7 @@ mod auto_include_tests {
             );
             assert!(!center.plugins.initialized);
             assert!(center.plugins.error.is_none());
-            assert!(center.nsh.market_icon_data_uris.is_empty());
+            assert!(center.nsh.market_icons_is_empty());
             assert!(center.plugins.authority_generation > prev_auth_gen);
             assert!(center.plugins.market_generation > prev_market_gen);
             assert!(center.mcp_market_generation > prev_mcp_gen);

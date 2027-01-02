@@ -1691,7 +1691,7 @@ fn render_archived_folder_tree(
 }
 
 pub fn render_archived_page(
-    snap_sig: Signal<SettingsSnapshot>,
+    snap_sig: Signal<Arc<SettingsSnapshot>>,
     stacked_sig: Memo<bool>,
     locale: SettingsLocale,
     signals: SettingsUiSignals,

@@ -674,7 +674,7 @@ impl ProvidersLocalState {
 /// Prompts, and drills cleanly into full-canvas detail / authoring views with
 /// a sticky breadcrumb bar.
 pub fn render_providers_workbench(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     workbench_width: f32,
@@ -711,7 +711,7 @@ pub fn render_providers_workbench(
 }
 
 fn render_providers_detail_with_bar(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     workbench_width: f32,
@@ -832,7 +832,7 @@ fn render_providers_detail_with_bar(
 
 /// Entrypoint for the Providers & Gateway overview surface.
 pub fn render_providers_sidebar(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     theme: NshTheme,
@@ -843,7 +843,7 @@ pub fn render_providers_sidebar(
 
 /// Entrypoint for the Providers & Gateway detail workbench pane.
 pub fn render_providers_detail(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     theme: NshTheme,
@@ -853,7 +853,7 @@ pub fn render_providers_detail(
 }
 
 fn render_providers_detail_with_width(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     workbench_width: f32,

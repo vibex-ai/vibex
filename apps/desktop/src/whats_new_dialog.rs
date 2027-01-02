@@ -8,6 +8,8 @@
 //! - Lifecycle, arbitration, and watermark persistence live in
 //!   `app::whats_new_wiring`.
 
+use std::sync::Arc;
+
 use gpui::{
     AnyElement, App, Context, Focusable as _, FontWeight, IntoElement, MouseButton, Window, div,
     prelude::*, px,
@@ -56,7 +58,7 @@ pub struct WhatsNewDesktopState {
     pub launch_evaluated: bool,
     pub modal: Option<WhatsNewModalSession>,
     pub subtle: Option<WhatsNewSubtleSession>,
-    pub nsh_host: Option<NshSurfaceHost<WhatsNewNshSnapshot, WhatsNewNshCommand>>,
+    pub nsh_host: Option<NshSurfaceHost<Arc<WhatsNewNshSnapshot>, WhatsNewNshCommand>>,
 }
 
 impl WhatsNewDesktopState {

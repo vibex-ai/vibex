@@ -230,7 +230,7 @@ pub fn filter_skills<'a>(skills: &'a [Skill], query: &str) -> Vec<&'a Skill> {
 /// stably mounted across catalog loading and summary streaming updates.
 #[allow(clippy::too_many_arguments)]
 pub fn render_skills_workbench_live(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: SkillsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     root_width: Signal<f32>,
@@ -533,7 +533,7 @@ pub fn render_skills_workbench_live(
 
 /// Top-level single-canvas Skills workbench router.
 pub fn render_skills_workbench(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: SkillsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     workbench_width: f32,

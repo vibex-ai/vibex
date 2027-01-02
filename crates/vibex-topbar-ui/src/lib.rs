@@ -140,8 +140,11 @@ mod tests {
             }]),
             ..GlobalSearchSnapshot::default()
         };
-        let (bridge, _rx) = GlobalSearchBridge::new(snap.clone());
-        assert_eq!(bridge.latest_snapshot(), snap);
+        let snap = std::sync::Arc::new(snap);
+        let (bridge, _rx) = GlobalSearchBridge::new(std::sync::Arc::clone(&snap));
+        let latest = bridge.latest_snapshot();
+        assert!(std::sync::Arc::ptr_eq(&latest, &snap));
+        assert_eq!(latest, snap);
     }
 
     #[test]

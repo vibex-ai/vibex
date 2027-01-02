@@ -31,7 +31,7 @@ pub(crate) struct GlobalSearchNshHost {
     pub(crate) view: Entity<nsh_platform_gpui::AppView>,
     pub(crate) bridge: Arc<GlobalSearchBridge>,
     pub(crate) env: TopbarNshEnv,
-    pub(crate) last_snapshot: GlobalSearchSnapshot,
+    pub(crate) last_snapshot: Arc<GlobalSearchSnapshot>,
     pub(crate) _command_task: Task<()>,
 }
 

@@ -290,7 +290,7 @@ pub struct OnboardingState {
     pub agent_install_tasks: BTreeMap<String, Task<()>>,
     pub nsh_host: Option<
         crate::nsh_host::NshSurfaceHost<
-            crate::onboarding_nsh::OnboardingNshSnapshot,
+            std::sync::Arc<crate::onboarding_nsh::OnboardingNshSnapshot>,
             crate::onboarding_nsh::OnboardingNshCommand,
         >,
     >,

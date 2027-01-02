@@ -262,7 +262,7 @@ enum PluginModalKey {
 /// Live-snapshot Plugins workbench mounted inside Config Center.
 #[allow(clippy::too_many_arguments)]
 pub fn render_plugins_workbench_live(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: PluginsLocalState,
     root_width: Signal<f32>,
     locale: NshLocale,
@@ -2535,7 +2535,7 @@ fn render_theme_preview_pill(
 }
 
 fn render_import_modal(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
@@ -2840,7 +2840,7 @@ fn render_import_modal(
 }
 
 fn render_install_permission_modal(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
@@ -3091,7 +3091,7 @@ fn render_install_permission_modal(
 }
 
 fn render_update_delta_modal(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
@@ -3311,7 +3311,7 @@ fn render_update_delta_modal(
 }
 
 fn render_idle_review_modal(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,

@@ -199,4 +199,51 @@ mod tests {
         assert_eq!(bridge.latest_snapshot_cloned().as_deref(), Some("v3"));
         assert_eq!(rx.try_recv().ok().as_deref(), Some("v3"));
     }
+
+    #[test]
+    fn arc_snapshot_bridge_shares_pointers_across_latest_and_subscribers() {
+        #[derive(Debug, Default, PartialEq, Eq)]
+        struct HeavySnapshot {
+            revision: u64,
+            payload: Vec<String>,
+        }
+
+        let initial = Arc::new(HeavySnapshot {
+            revision: 1,
+            payload: vec!["alpha".into(), "beta".into()],
+        });
+        let (bridge, _cmd_rx) = NshBridge::<Arc<HeavySnapshot>, ()>::new(Arc::clone(&initial));
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &initial));
+
+        let mut rx_a = bridge.subscribe_snapshots();
+        let mut rx_b = bridge.subscribe_snapshots();
+
+        let next = Arc::new(HeavySnapshot {
+            revision: 2,
+            payload: vec!["alpha".into(), "beta".into(), "gamma".into()],
+        });
+        bridge.push_snapshot(Arc::clone(&next));
+
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &next));
+        assert!(Arc::ptr_eq(&rx_a.try_recv().unwrap(), &next));
+        assert!(Arc::ptr_eq(&rx_b.try_recv().unwrap(), &next));
+
+        // Identical content pushed via push_snapshot_if_changed does not replace latest or emit.
+        let equal_duplicate = Arc::new(HeavySnapshot {
+            revision: 2,
+            payload: vec!["alpha".into(), "beta".into(), "gamma".into()],
+        });
+        assert!(!bridge.push_snapshot_if_changed(equal_duplicate));
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &next));
+        assert!(rx_a.try_recv().is_err());
+
+        let v3 = Arc::new(HeavySnapshot {
+            revision: 3,
+            payload: vec!["delta".into()],
+        });
+        assert!(bridge.push_snapshot_if_changed(Arc::clone(&v3)));
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &v3));
+        assert!(Arc::ptr_eq(&rx_a.try_recv().unwrap(), &v3));
+        assert!(Arc::ptr_eq(&rx_b.try_recv().unwrap(), &v3));
+    }
 }

@@ -379,7 +379,7 @@ pub enum WorkflowNshCommand {
     SubmitFollowup(String),
 }
 
-pub type WorkflowNshBridge = NshBridge<WorkflowNshSnapshot, WorkflowNshCommand>;
+pub type WorkflowNshBridge = NshBridge<Arc<WorkflowNshSnapshot>, WorkflowNshCommand>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RailQuickPanel {
@@ -392,7 +392,7 @@ enum RailQuickPanel {
 /// Root Native Shell component for the Visual Multi-Agent Workflows workbench.
 #[component]
 pub fn WorkflowNshRoot() -> impl IntoElement {
-    let (bridge, snapshot) = use_bridge_snapshot::<WorkflowNshSnapshot, WorkflowNshCommand>();
+    let (bridge, snapshot) = use_bridge_snapshot::<Arc<WorkflowNshSnapshot>, WorkflowNshCommand>();
 
     // Left rail creation / AI generator / import buffers.
     let rail_panel = signal(RailQuickPanel::None);

@@ -18,7 +18,7 @@ use crate::{
 /// Live-snapshot Skill editor that keeps all form inputs stably mounted across
 /// background snapshot updates so writing `SKILL.md` never loses focus or IME.
 pub fn render_skill_editor_live(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: SkillsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     locale: NshLocale,

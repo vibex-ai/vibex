@@ -28,7 +28,7 @@ pub const SKILL_BUNDLE_VISIBLE_ROWS: usize = 4;
 
 /// Typed bidirectional bridge between GPUI `ManagementCenter` and NSH
 /// `ManagementRoot`.
-pub type ManagementBridge = NshBridge<ManagementSnapshot, ManagementCommand>;
+pub type ManagementBridge = NshBridge<Arc<ManagementSnapshot>, ManagementCommand>;
 
 /// Summary counts and live status shown in the left Nav Rail.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -46,7 +46,7 @@ fn field_block(
 /// Live-snapshot MCP editor that keeps all form inputs stably mounted across
 /// background snapshot updates so typing and IME composition never lose focus.
 pub fn render_mcp_editor_live(
-    snap_sig: Signal<ManagementSnapshot>,
+    snap_sig: Signal<Arc<ManagementSnapshot>>,
     local: McpLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     locale: NshLocale,

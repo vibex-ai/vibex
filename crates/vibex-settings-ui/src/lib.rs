@@ -117,7 +117,7 @@ fn section_icon(section: SettingsSection) -> ImageSrc {
     }
 }
 
-fn use_bridge_snapshot() -> (Arc<SettingsBridge>, Signal<SettingsSnapshot>) {
+fn use_bridge_snapshot() -> (Arc<SettingsBridge>, Signal<Arc<SettingsSnapshot>>) {
     vibex_nsh_ui::use_bridge_snapshot()
 }
 
@@ -1967,17 +1967,21 @@ mod tests {
 
     #[test]
     fn bridge_pushes_snapshots_and_emits_commands() {
-        let initial = SettingsSnapshot::default();
-        let (bridge, mut cmd_rx) = SettingsBridge::new(initial);
+        let initial = Arc::new(SettingsSnapshot::default());
+        let (bridge, mut cmd_rx) = SettingsBridge::new(Arc::clone(&initial));
         let mut snap_rx = bridge.subscribe_snapshots();
         assert!(bridge.has_subscribers());
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &initial));
 
-        let mut next = bridge.latest_snapshot();
+        let mut next = (*bridge.latest_snapshot()).clone();
         next.revision = 42;
         next.active_section = SettingsSection::Appearance;
-        bridge.push_snapshot(next);
+        let next = Arc::new(next);
+        bridge.push_snapshot(Arc::clone(&next));
 
         let received = snap_rx.try_recv().expect("snapshot delivered");
+        assert!(Arc::ptr_eq(&received, &next));
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &next));
         assert_eq!(received.revision, 42);
         assert_eq!(received.active_section, SettingsSection::Appearance);
 
@@ -2488,7 +2492,7 @@ mod tests {
                 ssh_maintenance_busy: false,
                 uses_adopted_home: false,
             });
-        let (conn_bridge, _conn_rx) = SettingsBridge::new(conn_snap);
+        let (conn_bridge, _conn_rx) = SettingsBridge::new(Arc::new(conn_snap));
         let outer_renders = Arc::new(AtomicUsize::new(0));
         CONN_TEST_CTX.with(|slot| {
             *slot.borrow_mut() = Some((conn_bridge, outer_renders.clone()));
@@ -2589,7 +2593,7 @@ mod tests {
                 revealing: false,
             });
         }
-        let (op_bridge, _op_rx) = SettingsBridge::new(op_snap);
+        let (op_bridge, _op_rx) = SettingsBridge::new(Arc::new(op_snap));
         OP_TEST_CTX.with(|slot| {
             *slot.borrow_mut() = Some(op_bridge);
         });

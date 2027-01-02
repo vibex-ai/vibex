@@ -12009,6 +12009,6 @@ pub(in crate::app) struct SettingsNshHostState {
     pub(in crate::app) last_theme_font_family: SharedString,
     pub(in crate::app) last_theme_mono_font_family: SharedString,
     pub(in crate::app) text_system_font_count: usize,
-    pub(in crate::app) last_pushed_normalized: Option<SettingsSnapshot>,
+    pub(in crate::app) last_pushed_normalized: Option<Arc<SettingsSnapshot>>,
     pub(in crate::app) snapshot_revision: u64,
 }

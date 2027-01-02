@@ -5115,10 +5115,11 @@ impl FoundationSettings {
                 font_sans,
                 font_mono,
             );
-            let mut initial = normalized.clone();
+            let normalized = Arc::new(normalized);
+            let mut initial = (*normalized).clone();
             initial.revision = 1;
             initial.now_ms = unix_timestamp_ms();
-            let (bridge, mut command_rx) = SettingsBridge::new(initial);
+            let (bridge, mut command_rx) = SettingsBridge::new(Arc::new(initial));
             bridge.set_reduced_motion(reduced_motion);
 
             let nsh_appearance = if is_dark {
@@ -5262,13 +5263,13 @@ impl FoundationSettings {
                 });
             }
 
-            if host.last_pushed_normalized.as_ref() != Some(&normalized) {
+            if host.last_pushed_normalized.as_deref() != Some(&normalized) {
                 host.snapshot_revision = host.snapshot_revision.wrapping_add(1);
                 let mut outgoing = normalized.clone();
                 outgoing.revision = host.snapshot_revision;
                 outgoing.now_ms = unix_timestamp_ms();
-                host.last_pushed_normalized = Some(normalized);
-                host.bridge.push_snapshot(outgoing);
+                host.last_pushed_normalized = Some(Arc::new(normalized));
+                host.bridge.push_snapshot(Arc::new(outgoing));
             }
         }
     }

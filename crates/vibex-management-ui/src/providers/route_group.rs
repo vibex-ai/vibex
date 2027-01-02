@@ -36,7 +36,7 @@ const WEIGHT_CHOICES: [u32; 4] = [1, 2, 3, 5];
 
 /// Render the selected Route Group detail page (Overview / Members / Settings).
 pub fn render_route_group_detail(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     theme: NshTheme,
@@ -246,7 +246,7 @@ pub fn render_route_group_detail(
 
 /// Full-pane Create Route Group authoring view.
 pub fn render_create_route_group(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,

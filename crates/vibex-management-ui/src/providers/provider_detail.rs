@@ -38,7 +38,7 @@ use crate::{
 };
 
 pub fn render_provider_detail(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     theme: NshTheme,

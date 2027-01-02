@@ -380,7 +380,7 @@ fn filter_is_selected(request: &AgentUsageStatisticsRequest, kind: UsageFilterKi
 pub fn filter_trigger_btn(
     anchor_ref: &ElementRef,
     kind: UsageFilterKind,
-    snapshot: Signal<UsageSnapshot>,
+    snapshot: Signal<Arc<UsageSnapshot>>,
     open_filter: Signal<Option<UsageFilterKind>>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -492,7 +492,7 @@ pub fn filter_trigger_btn(
             })
             .size(px(12.0))
             .flex_shrink_0()
-            .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg_secondary),
+            .text_color(move || snapshot.with(|s| UsageTheme::from_snapshot(s)).fg_secondary),
         )
 }
 
@@ -506,7 +506,7 @@ pub fn filter_trigger_btn(
 pub fn filter_dropdown_popover(
     kind: UsageFilterKind,
     anchor: &ElementRef,
-    snapshot: Signal<UsageSnapshot>,
+    snapshot: Signal<Arc<UsageSnapshot>>,
     search_signal: Signal<String>,
     bridge: Arc<UsageBridge>,
     on_close: impl Fn() + 'static,
@@ -535,7 +535,11 @@ pub fn filter_dropdown_popover(
         .w(px(menu_width))
         .max_w(px(menu_width))
         .rounded(px(12.0))
-        .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_elevated)
+        .bg(move || {
+            snapshot
+                .with(|s| UsageTheme::from_snapshot(s))
+                .surface_elevated
+        })
         .shadow_lg()
         .p(px(6.0))
         .gap(px(4.0));
@@ -563,7 +567,7 @@ pub fn filter_dropdown_popover(
             if search_signal.get().is_empty() {
                 return view().w(px(0.0)).into_element();
             }
-            let theme = snapshot.with(UsageTheme::from_snapshot);
+            let theme = snapshot.with(|s| UsageTheme::from_snapshot(s));
             button()
                 .on_press(move || {
                     search_signal.set(String::new());
@@ -590,12 +594,14 @@ pub fn filter_dropdown_popover(
             .h(px(28.0))
             .px(px(8.0))
             .rounded(px(8.0))
-            .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_card)
+            .bg(move || snapshot.with(|s| UsageTheme::from_snapshot(s)).surface_card)
             .child(
                 svg(icons::search())
                     .size(px(14.0))
                     .flex_shrink_0()
-                    .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg_secondary),
+                    .text_color(move || {
+                        snapshot.with(|s| UsageTheme::from_snapshot(s)).fg_secondary
+                    }),
             )
             .child(
                 view().flex_1().min_w(px(0.0)).child(
@@ -607,7 +613,7 @@ pub fn filter_dropdown_popover(
                         .placeholder_color(initial_theme.fg_muted)
                         .caret_color(initial_theme.fg)
                         .text_size(px(11.5))
-                        .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg)
+                        .text_color(move || snapshot.with(|s| UsageTheme::from_snapshot(s)).fg)
                         .on_layout(move |_: &Bounds<Points>| {
                             if !focused_once.replace(true) {
                                 focus_on_open.focus();
@@ -865,7 +871,7 @@ pub fn filter_dropdown_popover(
 #[allow(clippy::too_many_arguments)]
 pub fn custom_range_popover(
     anchor: &ElementRef,
-    snapshot: Signal<UsageSnapshot>,
+    snapshot: Signal<Arc<UsageSnapshot>>,
     display_month: Signal<NaiveDate>,
     draft_start: Signal<Option<NaiveDate>>,
     draft_end: Signal<Option<NaiveDate>>,
@@ -896,7 +902,11 @@ pub fn custom_range_popover(
         .w(px(POPOVER_WIDTH))
         .max_w(px(POPOVER_WIDTH))
         .rounded(px(12.0))
-        .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_elevated)
+        .bg(move || {
+            snapshot
+                .with(|s| UsageTheme::from_snapshot(s))
+                .surface_elevated
+        })
         .shadow_lg()
         .p(px(10.0))
         .gap(px(8.0));
@@ -968,14 +978,16 @@ pub fn custom_range_popover(
             .rounded(px(6.0))
             .items_center()
             .justify_center()
-            .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_card)
+            .bg(move || snapshot.with(|s| UsageTheme::from_snapshot(s)).surface_card)
             .hover(move |s| s.bg(initial_theme.surface_hover))
             .active(|s| s.opacity(0.84))
             .child(
                 text(label)
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg_secondary),
+                    .text_color(move || {
+                        snapshot.with(|s| UsageTheme::from_snapshot(s)).fg_secondary
+                    }),
             );
         presets_row = presets_row.child(pill);
     }
@@ -988,7 +1000,7 @@ pub fn custom_range_popover(
         .h(px(28.0))
         .px(px(8.0))
         .rounded(px(8.0))
-        .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_card)
+        .bg(move || snapshot.with(|s| UsageTheme::from_snapshot(s)).surface_card)
         .items_center()
         .child(
             input()
@@ -998,7 +1010,7 @@ pub fn custom_range_popover(
                 .placeholder_color(initial_theme.fg_muted)
                 .caret_color(initial_theme.fg)
                 .text_size(px(11.5))
-                .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg)
+                .text_color(move || snapshot.with(|s| UsageTheme::from_snapshot(s)).fg)
                 .on_change(move |val: &str| {
                     start_text.set(val.to_string());
                     let today = snapshot.with_untracked(|s| resolve_today_date(s.now_ms));
@@ -1019,7 +1031,7 @@ pub fn custom_range_popover(
         .h(px(28.0))
         .px(px(8.0))
         .rounded(px(8.0))
-        .bg(move || snapshot.with(UsageTheme::from_snapshot).surface_card)
+        .bg(move || snapshot.with(|s| UsageTheme::from_snapshot(s)).surface_card)
         .items_center()
         .child(
             input()
@@ -1029,7 +1041,7 @@ pub fn custom_range_popover(
                 .placeholder_color(initial_theme.fg_muted)
                 .caret_color(initial_theme.fg)
                 .text_size(px(11.5))
-                .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg)
+                .text_color(move || snapshot.with(|s| UsageTheme::from_snapshot(s)).fg)
                 .on_change(move |val: &str| {
                     end_text.set(val.to_string());
                     let today = snapshot.with_untracked(|s| resolve_today_date(s.now_ms));
@@ -1053,7 +1065,7 @@ pub fn custom_range_popover(
         .child(
             text("–")
                 .text_size(px(11.5))
-                .text_color(move || snapshot.with(UsageTheme::from_snapshot).fg_muted),
+                .text_color(move || snapshot.with(|s| UsageTheme::from_snapshot(s)).fg_muted),
         )
         .child(end_input);
     popover = popover.child(inputs_row);

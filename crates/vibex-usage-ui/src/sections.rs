@@ -79,7 +79,7 @@ pub struct UsageUiSignals {
 // ---------------------------------------------------------------------------
 
 pub fn render_toolbar(
-    snapshot: Signal<UsageSnapshot>,
+    snapshot: Signal<Arc<UsageSnapshot>>,
     signals: UsageUiSignals,
     bridge: Arc<UsageBridge>,
 ) -> View {
@@ -327,7 +327,7 @@ pub fn render_toolbar(
                 .rounded(px(8.0))
                 .bg(move || {
                     snapshot
-                        .with(UsageTheme::from_snapshot)
+                        .with(|s| UsageTheme::from_snapshot(s))
                         .segmented_track(false)
                 })
                 .child(preset_segments)

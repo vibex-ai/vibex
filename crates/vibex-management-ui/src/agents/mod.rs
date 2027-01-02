@@ -651,7 +651,7 @@ fn agent_card_footer_meta(item: &AgentSidebarItem, locale: NshLocale) -> String 
 
 /// Top-level single-canvas router for the Agents section.
 pub fn render_agents_workbench(
-    snap: ManagementSnapshot,
+    snap: Arc<ManagementSnapshot>,
     local: AgentsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     workbench_width: f32,

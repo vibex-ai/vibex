@@ -22,6 +22,8 @@ pub mod providers;
 pub mod shared;
 pub mod skills;
 
+use std::sync::Arc;
+
 use nsh_core::prelude::*;
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{
@@ -95,7 +97,8 @@ impl Component for ManagementRoot {
     type Event = NoEvent;
 
     fn view(_props: (), _scope: Scope<NoEvent>) -> impl IntoElement {
-        let (bridge, snap_sig) = use_bridge_snapshot::<ManagementSnapshot, ManagementCommand>();
+        let (bridge, snap_sig) =
+            use_bridge_snapshot::<Arc<ManagementSnapshot>, ManagementCommand>();
         let initial_snap = snap_sig.get_untracked();
         let start_parked = !initial_snap.page_visible || initial_snap.enter_seq > 0;
         let nav_motion = motion();
@@ -166,7 +169,7 @@ impl Component for ManagementRoot {
         )> = signal((
             initial_snap.locale,
             initial_snap.theme,
-            initial_snap.appearance,
+            initial_snap.appearance.clone(),
         ));
 
         let b_main = bridge.clone();
@@ -235,7 +238,7 @@ impl Component for ManagementRoot {
             if shell_key.get_untracked() != next_key {
                 shell_key.set(next_key);
             }
-            let next_modal_chrome = (snap.locale, snap.theme, snap.appearance);
+            let next_modal_chrome = (snap.locale, snap.theme, snap.appearance.clone());
             if modal_chrome_key.get_untracked() != next_modal_chrome {
                 modal_chrome_key.set(next_modal_chrome);
             }
@@ -2183,5 +2186,51 @@ mod tests {
         assert!(plugins_detail.contains("save_settings"));
         assert!(plugins_detail.contains("save_secret"));
         assert!(plugins_detail.contains("webhook_test"));
+    }
+
+    #[test]
+    fn management_bridge_shares_arc_snapshots_zero_copy() {
+        let initial = Arc::new(ManagementSnapshot {
+            revision: 1,
+            active_section: ManagementSection::Agents,
+            ..Default::default()
+        });
+        let (bridge, mut cmd_rx) = ManagementBridge::new(Arc::clone(&initial));
+        let mut rx_a = bridge.subscribe_snapshots();
+        let mut rx_b = bridge.subscribe_snapshots();
+
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &initial));
+
+        let next = Arc::new(ManagementSnapshot {
+            revision: 2,
+            active_section: ManagementSection::Providers,
+            ..Default::default()
+        });
+        bridge.push_snapshot(Arc::clone(&next));
+
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &next));
+        assert!(Arc::ptr_eq(&rx_a.try_recv().expect("rx_a"), &next));
+        assert!(Arc::ptr_eq(&rx_b.try_recv().expect("rx_b"), &next));
+
+        let duplicate = Arc::new(ManagementSnapshot {
+            revision: 2,
+            active_section: ManagementSection::Providers,
+            ..Default::default()
+        });
+        assert!(!bridge.push_snapshot_if_changed(duplicate));
+        assert!(Arc::ptr_eq(&bridge.latest_snapshot(), &next));
+        assert!(rx_a.try_recv().is_err());
+
+        bridge.send(ManagementCommand::SelectSection {
+            section: ManagementSection::Mcp,
+            discard_dirty: false,
+        });
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(ManagementCommand::SelectSection {
+                section: ManagementSection::Mcp,
+                discard_dirty: false,
+            })
+        ));
     }
 }

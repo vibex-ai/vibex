@@ -1780,7 +1780,7 @@ pub enum SettingsCommand {
 // ---------------------------------------------------------------------------
 
 /// Typed snapshot + command bridge for the desktop Settings surface.
-pub type SettingsBridge = vibex_nsh_ui::NshBridge<SettingsSnapshot, SettingsCommand>;
+pub type SettingsBridge = vibex_nsh_ui::NshBridge<Arc<SettingsSnapshot>, SettingsCommand>;
 
 /// Optional map helper for operator scope lookup / formatting.
 pub type OperatorScopeMap = BTreeMap<String, Vec<String>>;

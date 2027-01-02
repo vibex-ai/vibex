@@ -119,7 +119,7 @@ impl Default for AgentProviderModalHostState {
 /// Per-`ManagementCenter` state backing the embedded NSH Config Center surface.
 #[derive(Default)]
 pub(super) struct ManagementNshState {
-    pub host: Option<NshSurfaceHost<ManagementSnapshot, ManagementCommand>>,
+    pub host: Option<NshSurfaceHost<Arc<ManagementSnapshot>, ManagementCommand>>,
     pub enter_seq: u64,
     /// `true` while Config Center is off-screen so the retained NSH surface
     /// parks its reveal slots and avoids a 1-frame flash when re-opened.
@@ -159,7 +159,10 @@ pub(super) struct ManagementNshState {
     pub model_import_catalog: BTreeMap<String, vibex_core::ModelProviderCatalogEntry>,
     pub native_import_modal_open: bool,
     pub agent_provider_modal: AgentProviderModalHostState,
-    pub market_icon_data_uris: BTreeMap<String, String>,
+    market_icon_data_uris: BTreeMap<String, String>,
+    market_icons_revision: u64,
+    cached_icons_revision: Option<u64>,
+    last_projected_locale: Option<NshLocale>,
     /// Inline feedback persisted after `present_feedback` drains one-shot toasts,
     /// so error/notice banners inside NSH views remain visible until cleared.
     pub inline_error: Option<String>,
@@ -260,8 +263,72 @@ impl ManagementNshState {
     /// it in the NSH icon cache under `key`.
     pub fn store_market_icon(&mut self, key: String, mime: Option<&str>, bytes: &[u8]) {
         if let Some(uri) = encode_market_icon_data_uri(bytes, mime) {
-            self.market_icon_data_uris.insert(key, uri);
+            self.insert_market_icon_uri(key, uri);
         }
+    }
+
+    pub fn insert_market_icon_uri(&mut self, key: String, uri: String) {
+        if self.market_icon_data_uris.get(&key).map(String::as_str) == Some(uri.as_str()) {
+            return;
+        }
+        self.market_icon_data_uris.insert(key, uri);
+        self.market_icons_revision = self.market_icons_revision.wrapping_add(1);
+    }
+
+    pub fn remove_market_icon(&mut self, key: &str) {
+        if self.market_icon_data_uris.remove(key).is_some() {
+            self.market_icons_revision = self.market_icons_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn retain_market_icons(&mut self, f: impl FnMut(&String, &mut String) -> bool) {
+        let prev_len = self.market_icon_data_uris.len();
+        self.market_icon_data_uris.retain(f);
+        if self.market_icon_data_uris.len() != prev_len {
+            self.market_icons_revision = self.market_icons_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn clear_market_icons(&mut self) {
+        if !self.market_icon_data_uris.is_empty() {
+            self.market_icon_data_uris.clear();
+            self.market_icons_revision = self.market_icons_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn has_market_icon(&self, key: &str) -> bool {
+        self.market_icon_data_uris.contains_key(key)
+    }
+
+    #[cfg(test)]
+    pub fn market_icons_is_empty(&self) -> bool {
+        self.market_icon_data_uris.is_empty()
+    }
+
+    /// Drop cached section slices (e.g. on locale switch or runtime instance
+    /// change) so every section re-projects cleanly from fresh state.
+    pub fn invalidate_section_slice_caches(&mut self) {
+        self.cached_agents_section = None;
+        self.cached_providers_section = None;
+        self.cached_gateway_live = None;
+        self.cached_mcp = None;
+        self.cached_skills = None;
+        self.cached_prompts = None;
+        self.cached_plugins = None;
+    }
+
+    /// Return the cached `Arc` map of Base64 market icons in O(1) whenever
+    /// [`Self::market_icons_revision`] has not changed since the last build.
+    pub(super) fn project_market_icons_arc(&mut self) -> Arc<BTreeMap<String, String>> {
+        if self.cached_icons_revision == Some(self.market_icons_revision)
+            && let Some(existing) = self.cached_icons.as_ref()
+        {
+            return Arc::clone(existing);
+        }
+        let arc = Arc::new(self.market_icon_data_uris.clone());
+        self.cached_icons = Some(Arc::clone(&arc));
+        self.cached_icons_revision = Some(self.market_icons_revision);
+        arc
     }
 
     pub fn stop<T>(&mut self, cx: &Context<T>) {
@@ -319,34 +386,30 @@ impl ManagementCenter {
         if !cfg!(test)
             && let Some(host) = self.nsh.host.as_mut()
         {
-            let mut next = host.last_snapshot.clone();
+            let mut next = (*host.last_snapshot).clone();
             next.page_visible = visible;
             next.revision = host.env.next_revision();
-            host.push_if_changed(next, true);
+            host.push_if_changed(Arc::new(next), true);
         }
     }
 
     /// Advances the entrance animation sequence so Config Center replays its
     /// staggered page reveal whenever the user navigates into it from the
-    /// sidebar, pushing immediately to the mounted NSH bridge so the wave
-    /// starts without waiting for a deferred render frame.
+    /// sidebar, pushing an O(1) shallow copy immediately to the mounted NSH
+    /// bridge so the wave starts without waiting for a deferred render frame
+    /// and without duplicating the full snapshot build that
+    /// [`Self::ensure_nsh_host_for_window`] runs on draw.
     pub fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
         self.nsh.page_hidden = false;
         self.nsh.enter_seq = self.nsh.enter_seq.saturating_add(1);
-        if !cfg!(test) && self.nsh.host.is_some() {
-            let reduced_motion = crate::motion::reduced_motion(cx);
-            let current_revision = self
-                .nsh
-                .host
-                .as_ref()
-                .map(|host| host.last_snapshot.revision)
-                .unwrap_or(1);
-            let mut next_snapshot =
-                self.build_management_nsh_snapshot(current_revision, reduced_motion, cx);
-            if let Some(host) = self.nsh.host.as_mut() {
-                next_snapshot.revision = host.env.next_revision();
-                host.push_if_changed(next_snapshot, true);
-            }
+        if !cfg!(test)
+            && let Some(host) = self.nsh.host.as_mut()
+        {
+            let mut next = (*host.last_snapshot).clone();
+            next.page_visible = true;
+            next.enter_seq = self.nsh.enter_seq;
+            next.revision = host.env.next_revision();
+            host.push_if_changed(Arc::new(next), true);
         }
         cx.notify();
     }
@@ -386,8 +449,8 @@ impl ManagementCenter {
         }
 
         if self.nsh.host.is_none() {
-            let initial = self.build_management_nsh_snapshot(1, reduced_motion, cx);
-            let (bridge, mut command_rx) = ManagementBridge::new(initial.clone());
+            let initial = Arc::new(self.build_management_nsh_snapshot(1, reduced_motion, cx));
+            let (bridge, mut command_rx) = ManagementBridge::new(Arc::clone(&initial));
             bridge.set_reduced_motion(reduced_motion);
 
             let (view, env) = mount_nsh_view::<ManagementRoot, ManagementBridge, Self>(
@@ -443,10 +506,10 @@ impl ManagementCenter {
                 self.build_management_nsh_snapshot(current_revision, reduced_motion, cx);
 
             if let Some(host) = self.nsh.host.as_mut() {
-                let snapshot_changed = env_changed || next_snapshot != host.last_snapshot;
+                let snapshot_changed = env_changed || next_snapshot != *host.last_snapshot;
                 if snapshot_changed {
                     next_snapshot.revision = host.env.next_revision();
-                    host.push_if_changed(next_snapshot, true);
+                    host.push_if_changed(Arc::new(next_snapshot), true);
                 }
             }
         }
@@ -545,6 +608,11 @@ impl ManagementCenter {
         let theme = build_nsh_theme_palette(cx);
         let dark_mode = cx.theme().is_dark();
 
+        if self.nsh.last_projected_locale != Some(locale) {
+            self.nsh.invalidate_section_slice_caches();
+            self.nsh.last_projected_locale = Some(locale);
+        }
+
         // Ordered agent targets for logos & enablement matrices.
         let visible_agents: Vec<_> = self
             .snapshot
@@ -606,25 +674,117 @@ impl ManagementCenter {
             remote_label,
         };
 
-        let agents_section_slice = self.build_agents_slice(&ordered_ids, locale);
-        let providers_section_slice = self.build_providers_slice(locale);
-        let gateway_live_slice = self.build_gateway_live_slice(locale);
+        let nav = ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_nav, nav_slice);
+        let agents_arc =
+            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_agents, agents);
+        let market_icons = self.nsh.project_market_icons_arc();
 
+        let agents_section = if active_section != ManagementSection::Agents
+            && let Some(cached) = self.nsh.cached_agents_section.as_ref()
+        {
+            Arc::clone(cached)
+        } else {
+            let agents_section_slice = self.build_agents_slice(&ordered_ids, locale);
+            ManagementNshState::reuse_or_update_arc(
+                &mut self.nsh.cached_agents_section,
+                agents_section_slice,
+            )
+        };
+
+        let (providers_section, gateway_live) = if active_section != ManagementSection::Providers
+            && let Some(cached_providers) = self.nsh.cached_providers_section.as_ref()
+            && let Some(cached_live) = self.nsh.cached_gateway_live.as_ref()
+        {
+            (Arc::clone(cached_providers), Arc::clone(cached_live))
+        } else {
+            let providers_section_slice = self.build_providers_slice(locale);
+            let gateway_live_slice = self.build_gateway_live_slice(locale);
+            (
+                ManagementNshState::reuse_or_update_arc(
+                    &mut self.nsh.cached_providers_section,
+                    providers_section_slice,
+                ),
+                ManagementNshState::reuse_or_update_arc(
+                    &mut self.nsh.cached_gateway_live,
+                    gateway_live_slice,
+                ),
+            )
+        };
+
+        let mcp = if active_section != ManagementSection::Mcp
+            && let Some(cached) = self.nsh.cached_mcp.as_ref()
+            && cached.dirty == self.navigation.is_dirty(ManagementSection::Mcp)
+        {
+            Arc::clone(cached)
+        } else {
+            let mcp_slice = self.build_mcp_slice(cx);
+            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_mcp, mcp_slice)
+        };
+
+        let skills = if active_section != ManagementSection::Skills
+            && let Some(cached) = self.nsh.cached_skills.as_ref()
+            && cached.dirty == self.navigation.is_dirty(ManagementSection::Skills)
+        {
+            Arc::clone(cached)
+        } else {
+            let skills_slice = self.build_skills_slice(cx);
+            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_skills, skills_slice)
+        };
+
+        let prompts = if active_section != ManagementSection::PromptsHooks
+            && let Some(cached) = self.nsh.cached_prompts.as_ref()
+            && cached.dirty == self.navigation.is_dirty(ManagementSection::PromptsHooks)
+        {
+            Arc::clone(cached)
+        } else {
+            let prompts_slice = self.build_prompts_slice();
+            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_prompts, prompts_slice)
+        };
+
+        let plugins = if active_section != ManagementSection::Plugins
+            && let Some(cached) = self.nsh.cached_plugins.as_ref()
+        {
+            Arc::clone(cached)
+        } else {
+            let plugins_slice = self.build_plugins_slice();
+            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_plugins, plugins_slice)
+        };
+
+        let native_import_modal = self.build_native_import_modal_view();
+        let agent_provider_modal = self.build_agent_provider_modal_view(locale);
+
+        ManagementSnapshot {
+            revision,
+            enter_seq: self.nsh.enter_seq,
+            page_visible: !self.nsh.page_hidden,
+            theme,
+            appearance,
+            locale,
+            dark_mode,
+            active_section,
+            refreshing: self.loading,
+            nav,
+            agents: agents_arc,
+            agents_section,
+            providers_section,
+            gateway_live,
+            market_icons,
+            mcp,
+            skills,
+            prompts,
+            plugins,
+            native_import_modal,
+            agent_provider_modal,
+        }
+    }
+
+    fn build_mcp_slice(&self, cx: &Context<Self>) -> McpSlice {
         let mcp_busy = match &self.mutation {
             Some(ManagementMutation::McpAction(action)) => Some(action.clone()),
             _ => None,
         };
-        let skill_busy = match &self.mutation {
-            Some(ManagementMutation::SkillAction(action)) => Some(action.clone()),
-            _ => None,
-        };
-        let prompt_busy = match &self.mutation {
-            Some(ManagementMutation::PromptAction(action)) => Some(action.clone()),
-            _ => None,
-        };
-
         let mcp_editor_init = self.build_mcp_editor_draft_init(cx);
-        let mcp_slice = McpSlice {
+        McpSlice {
             loading: self.loading,
             busy_action: mcp_busy,
             servers: self.snapshot.mcp_servers.clone(),
@@ -655,10 +815,16 @@ impl ManagementCenter {
             market_install_target: self.mcp_market_install_target.clone(),
             market_install_nonce: self.nsh.mcp_install_nonce,
             market_install_agents: self.mcp_market_install_agents.clone(),
-        };
+        }
+    }
 
+    fn build_skills_slice(&self, cx: &Context<Self>) -> SkillsSlice {
+        let skill_busy = match &self.mutation {
+            Some(ManagementMutation::SkillAction(action)) => Some(action.clone()),
+            _ => None,
+        };
         let skill_editor_init = self.build_skill_editor_draft_init(cx);
-        let skills_slice = SkillsSlice {
+        SkillsSlice {
             loading: self.loading,
             busy_action: skill_busy,
             skills: self.snapshot.skills.clone(),
@@ -690,10 +856,16 @@ impl ManagementCenter {
             market_document: self.skill_market_document.clone(),
             market_preview_loading: self.skill_market_preview_loading,
             market_install_armed: self.skill_market_install_armed,
-        };
+        }
+    }
 
+    fn build_prompts_slice(&self) -> PromptsSlice {
+        let prompt_busy = match &self.mutation {
+            Some(ManagementMutation::PromptAction(action)) => Some(action.clone()),
+            _ => None,
+        };
         let prompt_editor_init = self.build_prompt_editor_draft_init();
-        let prompts_slice = PromptsSlice {
+        PromptsSlice {
             loading: self.loading,
             busy_action: prompt_busy,
             prompts: self.snapshot.prompts.clone(),
@@ -703,61 +875,6 @@ impl ManagementCenter {
             dirty: self.navigation.is_dirty(ManagementSection::PromptsHooks),
             pending_discard_nonce: self.nsh.pending_discard_nonce,
             pending_discard_section: self.nsh.pending_discard_section,
-        };
-
-        let nav = ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_nav, nav_slice);
-        let agents_arc =
-            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_agents, agents);
-        let agents_section = ManagementNshState::reuse_or_update_arc(
-            &mut self.nsh.cached_agents_section,
-            agents_section_slice,
-        );
-        let providers_section = ManagementNshState::reuse_or_update_arc(
-            &mut self.nsh.cached_providers_section,
-            providers_section_slice,
-        );
-        let gateway_live = ManagementNshState::reuse_or_update_arc(
-            &mut self.nsh.cached_gateway_live,
-            gateway_live_slice,
-        );
-        let market_icons = ManagementNshState::reuse_or_update_arc(
-            &mut self.nsh.cached_icons,
-            self.nsh.market_icon_data_uris.clone(),
-        );
-        let mcp = ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_mcp, mcp_slice);
-        let skills =
-            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_skills, skills_slice);
-        let prompts =
-            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_prompts, prompts_slice);
-        let plugins_slice = self.build_plugins_slice();
-        let plugins =
-            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_plugins, plugins_slice);
-
-        let native_import_modal = self.build_native_import_modal_view();
-        let agent_provider_modal = self.build_agent_provider_modal_view(locale);
-
-        ManagementSnapshot {
-            revision,
-            enter_seq: self.nsh.enter_seq,
-            page_visible: !self.nsh.page_hidden,
-            theme,
-            appearance,
-            locale,
-            dark_mode,
-            active_section,
-            refreshing: self.loading,
-            nav,
-            agents: agents_arc,
-            agents_section,
-            providers_section,
-            gateway_live,
-            market_icons,
-            mcp,
-            skills,
-            prompts,
-            plugins,
-            native_import_modal,
-            agent_provider_modal,
         }
     }
 
@@ -2201,8 +2318,19 @@ mod tests {
     #[test]
     fn nsh_state_caches_icons_and_reuses_unchanged_arc_slices() {
         let mut state = ManagementNshState::default();
+        let empty_a = state.project_market_icons_arc();
+        let empty_b = state.project_market_icons_arc();
+        assert!(
+            Arc::ptr_eq(&empty_a, &empty_b),
+            "empty market icon cache should reuse Arc in O(1)"
+        );
+
         state.store_market_icon("empty".into(), Some("image/png"), &[]);
         assert!(state.market_icon_data_uris.is_empty());
+        assert!(
+            Arc::ptr_eq(&empty_b, &state.project_market_icons_arc()),
+            "rejected empty icon must not bump market_icons_revision"
+        );
 
         state.store_market_icon("mcp/demo".into(), Some("image/webp"), b"abc");
         assert_eq!(
@@ -2213,28 +2341,132 @@ mod tests {
             Some("data:image/webp;base64,YWJj")
         );
 
-        let first = ManagementNshState::reuse_or_update_arc(
-            &mut state.cached_icons,
-            state.market_icon_data_uris.clone(),
-        );
-        let second = ManagementNshState::reuse_or_update_arc(
-            &mut state.cached_icons,
-            state.market_icon_data_uris.clone(),
-        );
+        let first = state.project_market_icons_arc();
+        let second = state.project_market_icons_arc();
         assert!(
             Arc::ptr_eq(&first, &second),
-            "unchanged snapshot slices should reuse the same Arc pointer"
+            "unchanged market_icons_revision must reuse the exact same Arc pointer without cloning"
+        );
+
+        // Inserting the identical URI again is a no-op and preserves Arc identity.
+        state.store_market_icon("mcp/demo".into(), Some("image/webp"), b"abc");
+        assert!(
+            Arc::ptr_eq(&second, &state.project_market_icons_arc()),
+            "duplicate icon insert must not bump market_icons_revision"
         );
 
         state.store_market_icon("mcp/other".into(), Some("image/png"), b"xyz");
-        let third = ManagementNshState::reuse_or_update_arc(
-            &mut state.cached_icons,
-            state.market_icon_data_uris.clone(),
-        );
+        let third = state.project_market_icons_arc();
         assert!(
             !Arc::ptr_eq(&second, &third),
-            "mutated snapshot slices should allocate a new Arc pointer"
+            "mutated market icons must allocate a new Arc pointer"
         );
+
+        state.remove_market_icon("mcp/missing");
+        assert!(Arc::ptr_eq(&third, &state.project_market_icons_arc()));
+
+        state.remove_market_icon("mcp/other");
+        let fourth = state.project_market_icons_arc();
+        assert!(!Arc::ptr_eq(&third, &fourth));
+        assert_eq!(fourth.len(), 1);
+
+        state.clear_market_icons();
+        let cleared = state.project_market_icons_arc();
+        assert!(!Arc::ptr_eq(&fourth, &cleared));
+        assert!(cleared.is_empty());
+
+        // Clearing an already-empty map keeps the cached Arc pointer intact.
+        state.clear_market_icons();
+        assert!(Arc::ptr_eq(&cleared, &state.project_market_icons_arc()));
+    }
+
+    #[gpui::test]
+    fn lazy_active_section_projection_preserves_inactive_slice_arcs(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        cx.update(|_, cx| {
+            center.update(cx, |center, cx| {
+                assert_eq!(center.active_section(), ManagementSection::Agents);
+                let first = center.build_management_nsh_snapshot(1, false, cx);
+
+                // Mutate off-screen section state while staying on Agents: inactive
+                // slices must reuse their cached Arc pointers in O(1), while the
+                // active Agents slice and icon revision cache behave accurately.
+                center.mcp_market_loading = true;
+                center.skill_market_loading = true;
+                center.nsh.prompt_editor_nonce = center.nsh.prompt_editor_nonce.wrapping_add(1);
+                center.nsh.gateway_event_seq = center.nsh.gateway_event_seq.wrapping_add(1);
+                center.plugins.loading = true;
+                center.nsh.custom_agent_editor_nonce =
+                    center.nsh.custom_agent_editor_nonce.wrapping_add(1);
+
+                let second = center.build_management_nsh_snapshot(2, false, cx);
+                assert!(
+                    !Arc::ptr_eq(&first.agents_section, &second.agents_section),
+                    "active Agents section must re-project on mutation"
+                );
+                assert!(
+                    Arc::ptr_eq(&first.providers_section, &second.providers_section),
+                    "inactive Providers slice must reuse cached Arc"
+                );
+                assert!(
+                    Arc::ptr_eq(&first.gateway_live, &second.gateway_live),
+                    "inactive GatewayLive slice must reuse cached Arc"
+                );
+                assert!(
+                    Arc::ptr_eq(&first.mcp, &second.mcp),
+                    "inactive MCP slice must reuse cached Arc"
+                );
+                assert!(
+                    Arc::ptr_eq(&first.skills, &second.skills),
+                    "inactive Skills slice must reuse cached Arc"
+                );
+                assert!(
+                    Arc::ptr_eq(&first.prompts, &second.prompts),
+                    "inactive Prompts slice must reuse cached Arc"
+                );
+                assert!(
+                    Arc::ptr_eq(&first.plugins, &second.plugins),
+                    "inactive Plugins slice must reuse cached Arc"
+                );
+                assert!(
+                    Arc::ptr_eq(&first.market_icons, &second.market_icons),
+                    "unchanged market_icons must reuse cached Arc"
+                );
+
+                // Switching active section to MCP immediately projects fresh MCP state
+                // while keeping previously active Agents cached.
+                assert!(center.select_section(ManagementSection::Mcp, true, cx));
+                let third = center.build_management_nsh_snapshot(3, false, cx);
+                assert!(
+                    !Arc::ptr_eq(&second.mcp, &third.mcp),
+                    "newly activated MCP section must project fresh state"
+                );
+                assert!(third.mcp.market_loading);
+                assert!(
+                    Arc::ptr_eq(&second.agents_section, &third.agents_section),
+                    "now-inactive Agents slice must reuse cached Arc"
+                );
+
+                // Locale invalidation clears all cached section slices so every slice
+                // re-projects for the new locale on the next snapshot build.
+                center.nsh.last_projected_locale = Some(if third.locale == NshLocale::En {
+                    NshLocale::ZhCn
+                } else {
+                    NshLocale::En
+                });
+                let fourth = center.build_management_nsh_snapshot(4, false, cx);
+                assert!(
+                    !Arc::ptr_eq(&third.agents_section, &fourth.agents_section),
+                    "locale change must invalidate cached inactive Agents slice"
+                );
+                assert!(
+                    !Arc::ptr_eq(&third.plugins, &fourth.plugins),
+                    "locale change must invalidate cached inactive Plugins slice"
+                );
+            });
+        });
     }
 
     #[test]
