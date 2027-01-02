@@ -14,14 +14,18 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import {
+  DEFAULT_MAX_RELEASE_BODY_CHARS,
+  GITHUB_RELEASE_BODY_LIMIT,
   buildReleaseBody,
   parseContributorMap,
   parseGeneratedNotes,
   parseNotesSections,
   renderClosing,
   renderDownloads,
+  trimMarkdownSection,
   writeOutputAtomically
 } from "./release-body.mjs";
+import { renderNightlyNotes } from "./nightly-notes.mjs";
 
 const NOTES = [
   "# Vibex v0.2.0 Release Notes",
@@ -279,6 +283,242 @@ assert.ok(
 assert.ok(
   nightlyBody.includes("https://github.com/vibex-ai/vibex/compare/aaaaaaaaaaaa...bbbbbbbbbbbb"),
   "nightly comparison link must point to the source repository"
+);
+
+// Oversized bilingual notes (300k+ chars raw) must be trimmed strictly under
+// the hard safety cap while preserving ## English, ## 简体中文, ## Downloads,
+// Contributors, New Contributors, Full Changelog, and headroom for workflow
+// trailers like <!-- vibex-source-sha: ... -->.
+const fullAssetSet = [
+  "vibex-0.2.4-nightly.1.20270102-windows-x86_64-nsis.exe",
+  "vibex-0.2.4-nightly.1.20270102-windows-aarch64-nsis.exe",
+  "vibex-0.2.4-nightly.1.20270102-macos-aarch64-app.dmg",
+  "vibex-0.2.4-nightly.1.20270102-macos-x86_64-app.dmg",
+  "vibex-0.2.4-nightly.1.20270102-linux-x86_64-appimage.AppImage",
+  "vibex-0.2.4-nightly.1.20270102-linux-x86_64-deb.deb",
+  "vibex-0.2.4-nightly.1.20270102-linux-x86_64-rpm.rpm",
+  "vibex-0.2.4-nightly.1.20270102-linux-aarch64-appimage.AppImage",
+  "vibex-0.2.4-nightly.1.20270102-linux-aarch64-deb.deb",
+  "vibex-0.2.4-nightly.1.20270102-linux-aarch64-rpm.rpm",
+  "vibex-server-0.2.4-nightly.1.20270102-linux-x86_64.tar.gz",
+  "vibex-server-0.2.4-nightly.1.20270102-linux-aarch64.tar.gz",
+  "vibex-server-0.2.4-nightly.1.20270102-macos-aarch64.tar.gz",
+  "vibex-server-0.2.4-nightly.1.20270102-macos-x86_64.tar.gz",
+  "vibex-0.2.4-nightly.1.20270102-android-arm64.apk",
+  "vibex-0.2.4-nightly.1.20270102-android-arm64.aab",
+  "vibex-0.2.4-nightly.1.20270102-ios-unsigned.ipa",
+  "vibex-0.2.4-nightly.1.20270102-ios-simulator.app.zip",
+  "vibex-0.2.4-nightly.1.20270102-ios-staticlib.zip",
+  "SHA256SUMS"
+];
+const hugeEnLines = Array.from(
+  { length: 1_200 },
+  (_, index) => `- **desktop**: oversized english entry #${index} ${"detail ".repeat(14).trim()}`
+);
+const hugeZhLines = Array.from(
+  { length: 1_200 },
+  (_, index) => `- **desktop**: 超长中文条目 #${index} ${"详细说明 ".repeat(14).trim()}`
+);
+const hugeNotesDoc = [
+  "## English",
+  "",
+  "### Features",
+  "",
+  ...hugeEnLines,
+  "",
+  "## 简体中文",
+  "",
+  "### 新功能",
+  "",
+  ...hugeZhLines,
+  ""
+].join("\n");
+assert.ok(hugeNotesDoc.length > 250_000, "fixture notes must exceed GitHub's 125k limit");
+
+const targetSha = "0123456789abcdef0123456789abcdef01234567";
+const previousSha = "fedcba9876543210fedcba9876543210fedcba98";
+const oversizedReleaseBody = buildReleaseBody({
+  version: "0.2.4-nightly.1.20270102",
+  repository: "vibex-ai/vibex-nightly",
+  sourceRepository: "vibex-ai/vibex",
+  tag: "v0.2.4-nightly.1.20270102",
+  toRef: targetSha,
+  from: previousSha,
+  notesDocument: hugeNotesDoc,
+  assetNames: fullAssetSet,
+  changelog: [
+    "## What's Changed",
+    "* feat(desktop): a change by @ada in https://github.com/vibex-ai/vibex/pull/101",
+    "* fix(runtime): a fix by @grace in https://github.com/vibex-ai/vibex/pull/102",
+    "",
+    "## New Contributors",
+    "* @ada made their first contribution in https://github.com/vibex-ai/vibex/pull/101",
+    ""
+  ].join("\n")
+});
+const workflowTrailer = `\n<!-- vibex-source-sha: ${targetSha} -->\n`;
+const withTrailer = `${oversizedReleaseBody}${workflowTrailer}`;
+assert.ok(
+  oversizedReleaseBody.length <= DEFAULT_MAX_RELEASE_BODY_CHARS,
+  `composed body exceeded cap: ${oversizedReleaseBody.length} > ${DEFAULT_MAX_RELEASE_BODY_CHARS}`
+);
+assert.ok(
+  withTrailer.length < 120_000 && withTrailer.length < GITHUB_RELEASE_BODY_LIMIT,
+  `body with workflow trailer must stay under 120,000 chars: got ${withTrailer.length}`
+);
+const oversizedLines = withTrailer.split("\n");
+assert.ok(oversizedLines.includes("## English"), "trimmed body lost exact ## English heading");
+assert.ok(oversizedLines.includes("## 简体中文"), "trimmed body lost exact ## 简体中文 heading");
+assert.ok(oversizedLines.includes("## Downloads"), "trimmed body lost exact ## Downloads heading");
+assert.ok(oversizedLines.includes("## Contributors"), "trimmed body lost exact ## Contributors heading");
+assert.ok(
+  oversizedLines.includes("## New Contributors"),
+  "trimmed body lost exact ## New Contributors heading"
+);
+assert.ok(
+  oversizedReleaseBody.includes("**macOS first launch:**") &&
+    oversizedReleaseBody.includes("[SHA256SUMS]"),
+  "Downloads table was truncated or corrupted"
+);
+assert.ok(
+  oversizedReleaseBody.includes("* @ada") && oversizedReleaseBody.includes("* @grace"),
+  "Contributors list was dropped"
+);
+assert.ok(
+  oversizedReleaseBody.includes(
+    `**Full Changelog**: https://github.com/vibex-ai/vibex/compare/${previousSha}...${targetSha}`
+  ),
+  "Full Changelog link was dropped"
+);
+assert.ok(
+  oversizedReleaseBody.includes("Release notes truncated") &&
+    oversizedReleaseBody.includes("本节内容已截断"),
+  "bilingual truncation notices were not emitted"
+);
+assert.ok(
+  oversizedReleaseBody.indexOf("## English") < oversizedReleaseBody.indexOf("## 简体中文") &&
+    oversizedReleaseBody.indexOf("## 简体中文") < oversizedReleaseBody.indexOf("## Downloads") &&
+    oversizedReleaseBody.indexOf("## Downloads") < oversizedReleaseBody.indexOf("## Contributors") &&
+    oversizedReleaseBody.indexOf("## Contributors") <
+      oversizedReleaseBody.indexOf("**Full Changelog**:"),
+  "trimmed body broke section ordering"
+);
+assert.ok(withTrailer.includes(`<!-- vibex-source-sha: ${targetSha} -->`), "trailer check");
+
+// End-to-end pipeline: 1,500+ long commits through nightly-notes -> release-body -> trailer.
+const pipelineCommits = Array.from({ length: 1_600 }, (_, index) => ({
+  sha: index.toString(16).padStart(40, "1"),
+  subject: `fix(desktop): nightly pipeline item #${index} ${"payload ".repeat(22).trim()}`
+}));
+const generatedNightlyNotes = renderNightlyNotes({
+  version: "0.2.4-nightly.1.20270102",
+  toSha: targetSha,
+  fromRef: previousSha,
+  repository: "vibex-ai/vibex",
+  commits: pipelineCommits
+});
+const pipelineBody = buildReleaseBody({
+  version: "0.2.4-nightly.1.20270102",
+  repository: "vibex-ai/vibex-nightly",
+  sourceRepository: "vibex-ai/vibex",
+  tag: "v0.2.4-nightly.1.20270102",
+  toRef: targetSha,
+  from: previousSha,
+  notesDocument: generatedNightlyNotes,
+  assetNames: fullAssetSet,
+  changelog: generated
+});
+const pipelineWithTrailer = `${pipelineBody}${workflowTrailer}`;
+assert.ok(
+  pipelineWithTrailer.length < 120_000,
+  `end-to-end nightly body with trailer exceeded 120,000 chars: ${pipelineWithTrailer.length}`
+);
+for (const heading of ["## English", "## 简体中文", "## Downloads", "## Contributors"]) {
+  assert.ok(
+    pipelineWithTrailer.split("\n").includes(heading),
+    `end-to-end nightly body missing ${heading}`
+  );
+}
+assert.ok(
+  pipelineWithTrailer.includes(`https://github.com/vibex-ai/vibex/compare/${previousSha}...${targetSha}`),
+  "end-to-end nightly body missing source comparison URL"
+);
+
+// Asymmetric notes: short English + oversized Chinese keeps English untouched.
+const asymmetricBody = buildReleaseBody({
+  version: "0.2.4-nightly.1.20270102",
+  repository: "vibex-ai/vibex-nightly",
+  sourceRepository: "vibex-ai/vibex",
+  tag: "v0.2.4-nightly.1.20270102",
+  toRef: targetSha,
+  from: previousSha,
+  notesDocument: `## English\n\n- Concise summary.\n\n## 简体中文\n\n${hugeZhLines.join("\n")}\n`,
+  assetNames: ["vibex-0.2.4-nightly.1.20270102-linux-x86_64-deb.deb"]
+});
+assert.ok(
+  asymmetricBody.length <= DEFAULT_MAX_RELEASE_BODY_CHARS,
+  "asymmetric oversized body exceeded cap"
+);
+assert.ok(
+  asymmetricBody.includes("## English\n\n- Concise summary.\n\n---\n\n## 简体中文"),
+  "short English section must not be truncated when only Chinese is oversized"
+);
+assert.ok(
+  asymmetricBody.includes("本节内容已截断"),
+  "oversized Chinese section must carry truncation notice"
+);
+
+// Trimming must never leave an unclosed code fence or dangling subheading.
+const fencedBody = [
+  "### Highlights",
+  "",
+  "- Safe line one.",
+  "",
+  "### Migration",
+  "",
+  "```diff",
+  "## 简体中文",
+  ...Array.from({ length: 20 }, (_, i) => `+line ${i} ${"x".repeat(40)}`),
+  "```"
+].join("\n");
+const trimmedFenced = trimMarkdownSection(
+  fencedBody,
+  350,
+  "> *Truncated.*"
+);
+assert.ok(trimmedFenced.length <= 350, "trimmed fenced section exceeded budget");
+assert.ok(!trimmedFenced.includes("```diff"), "unclosed fence was not rolled back");
+assert.ok(!trimmedFenced.includes("### Migration"), "dangling subheading was not dropped");
+assert.ok(trimmedFenced.includes("- Safe line one."), "valid prefix line was lost");
+assert.ok(trimmedFenced.endsWith("> *Truncated.*"), "truncation notice was dropped");
+
+// Pathological contributor list + oversized notes still stay within maxLength.
+const manyAuthors = Array.from(
+  { length: 2_000 },
+  (_, index) => `* feat: pr #${index} by @contributor-${index} in https://github.com/vibex-ai/vibex/pull/${index + 1}`
+);
+const tightBody = buildReleaseBody({
+  version: "0.2.4-nightly.1.20270102",
+  repository: "vibex-ai/vibex-nightly",
+  sourceRepository: "vibex-ai/vibex",
+  tag: "v0.2.4-nightly.1.20270102",
+  toRef: targetSha,
+  from: previousSha,
+  notesDocument: hugeNotesDoc,
+  assetNames: ["vibex-0.2.4-nightly.1.20270102-linux-x86_64-deb.deb"],
+  changelog: ["## What's Changed", ...manyAuthors, ""].join("\n"),
+  maxLength: 5_000
+});
+assert.ok(tightBody.length <= 5_000, `tight budget body exceeded 5,000 chars: ${tightBody.length}`);
+for (const heading of ["## English", "## 简体中文", "## Downloads", "## Contributors"]) {
+  assert.ok(
+    tightBody.split("\n").includes(heading),
+    `tight budget body missing ${heading}`
+  );
+}
+assert.ok(
+  tightBody.includes("**Full Changelog**:"),
+  "tight budget body lost Full Changelog link"
 );
 
 // Atomic output staging creates/overwrites target files cleanly and removes its

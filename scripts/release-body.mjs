@@ -59,6 +59,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_REPOSITORY = "vibex-ai/vibex";
+export const GITHUB_RELEASE_BODY_LIMIT = 125_000;
+// Keep generous headroom under GitHub's 125,000-character Release body limit
+// for workflow-appended trailers such as `<!-- vibex-source-sha: ... -->`.
+export const DEFAULT_MAX_RELEASE_BODY_CHARS = 115_000;
+const SECTION_SEPARATOR = "\n\n---\n\n";
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 // GitHub logins are alphanumeric with single hyphens and no leading or trailing
@@ -91,6 +96,7 @@ const USAGE = `usage: node scripts/release-body.mjs --version <version> --notes 
   --contributors <file>           Email-to-login map for the release range (email<TAB>login)
   --previous-tag <tag>            Tag or commit the page compares against (default: git describe of the tag)
   --to-ref <ref>                  Target git ref for log & compare links when tag lives in another repo
+  --max-length <chars>            Hard character cap for the composed body (default: ${DEFAULT_MAX_RELEASE_BODY_CHARS})
   --output <file>                 Write the body here instead of printing it
 `;
 
@@ -157,6 +163,7 @@ function parseArguments(argv) {
       "--contributors": "contributors",
       "--previous-tag": "previousTag",
       "--to-ref": "toRef",
+      "--max-length": "maxLength",
       "--output": "output"
     }[flag];
     if (!key) fail(`unknown argument ${flag}`);
@@ -480,6 +487,223 @@ function revisionFor(tag) {
   }
 }
 
+function sliceSafe(text, maxChars) {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function formatTruncationNotice({ language, compareUrl, isComparisonRange }) {
+  if (language === "zh") {
+    const link = isComparisonRange
+      ? `[完整提交对比](${compareUrl})`
+      : `[完整变更记录](${compareUrl})`;
+    return `> *为满足 GitHub Release 正文长度上限，本节内容已截断。完整变更请查看${link}。*`;
+  }
+  const link = isComparisonRange
+    ? `[full comparison](${compareUrl})`
+    : `[full changelog](${compareUrl})`;
+  return `> *Release notes truncated to stay within GitHub's release body limit. See the ${link} for all changes.*`;
+}
+
+export function trimMarkdownSection(body, maxChars, notice) {
+  if (body.length <= maxChars) return body;
+  if (maxChars <= 0) return "";
+  if (notice.length >= maxChars) {
+    return sliceSafe(notice, maxChars);
+  }
+  const contentBudget = maxChars - notice.length - 2;
+  if (contentBudget <= 0) {
+    return notice;
+  }
+
+  const lines = body.replace(/\r\n?/gu, "\n").split("\n");
+  const kept = [];
+  let keptLen = 0;
+  let openFenceChar = null;
+  let openFenceLen = 0;
+  let openFenceStartIndex = -1;
+
+  for (const line of lines) {
+    const addition = kept.length === 0 ? line.length : 1 + line.length;
+    if (keptLen + addition > contentBudget) {
+      break;
+    }
+    const fenceMatch = /^\s*(`{3,}|~{3,})/u.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (openFenceChar === null) {
+        openFenceChar = marker[0];
+        openFenceLen = marker.length;
+        openFenceStartIndex = kept.length;
+      } else if (
+        marker[0] === openFenceChar &&
+        marker.length >= openFenceLen &&
+        /^\s*(?:`{3,}|~{3,})\s*$/u.test(line)
+      ) {
+        openFenceChar = null;
+        openFenceLen = 0;
+        openFenceStartIndex = -1;
+      }
+    }
+    kept.push(line);
+    keptLen += addition;
+  }
+
+  if (openFenceChar !== null) {
+    if (openFenceStartIndex > 0) {
+      kept.length = openFenceStartIndex;
+    } else {
+      const closingFence = openFenceChar.repeat(openFenceLen);
+      while (
+        kept.length > 0 &&
+        kept.join("\n").length + 1 + closingFence.length > contentBudget
+      ) {
+        kept.pop();
+      }
+      if (kept.length > 0) {
+        kept.push(closingFence);
+      }
+    }
+  }
+
+  while (kept.length > 0) {
+    const last = kept[kept.length - 1].trim();
+    if (
+      last === "" ||
+      /^(?:---|\*\*\*|___)$/u.test(last) ||
+      /^#{2,6}[ \t]+/u.test(last)
+    ) {
+      kept.pop();
+      continue;
+    }
+    break;
+  }
+
+  if (kept.length === 0) {
+    const firstLine = lines[0] ?? "";
+    const startsFence = /^\s*(`{3,}|~{3,})/u.test(firstLine);
+    if (!startsFence && firstLine.trim() !== "" && contentBudget >= 2) {
+      const snippet = sliceSafe(firstLine, contentBudget - 1).trimEnd();
+      if (snippet.length > 0) {
+        return `${snippet}…\n\n${notice}`;
+      }
+    }
+    return notice;
+  }
+
+  return `${kept.join("\n").trimEnd()}\n\n${notice}`;
+}
+
+function trimCreditList(lines, maxChars, omittedLabel) {
+  if (lines.length === 0) return [];
+  const full = lines.join("\n");
+  if (full.length <= maxChars) return lines;
+  const kept = [];
+  let keptLen = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const remaining = lines.length - (index + 1);
+    const suffix = remaining > 0 ? `\n* …and ${remaining} more ${omittedLabel}` : "";
+    const nextLen = (kept.length === 0 ? line.length : keptLen + 1 + line.length) + suffix.length;
+    if (nextLen > maxChars) break;
+    keptLen = kept.length === 0 ? line.length : keptLen + 1 + line.length;
+    kept.push(line);
+  }
+  const omitted = lines.length - kept.length;
+  if (omitted > 0) {
+    const summaryLine = `* …and ${omitted} more ${omittedLabel}`;
+    if (kept.length === 0 && summaryLine.length > maxChars) {
+      return [];
+    }
+    kept.push(summaryLine);
+  }
+  return kept;
+}
+
+function fitClosingToBudget({
+  repository,
+  compareRepository,
+  from,
+  to,
+  compareTo,
+  contributors,
+  newContributors,
+  fullChangelog,
+  maxClosingChars
+}) {
+  const full = renderClosing({
+    repository,
+    compareRepository,
+    from,
+    to,
+    compareTo,
+    contributors,
+    newContributors,
+    fullChangelog
+  });
+  if (full.length <= maxClosingChars) return full;
+
+  const comparisonOnly = renderClosing({
+    repository,
+    compareRepository,
+    from,
+    to,
+    compareTo,
+    contributors: [],
+    newContributors: [],
+    fullChangelog
+  });
+  if (comparisonOnly.length >= maxClosingChars) {
+    return comparisonOnly;
+  }
+
+  let budgetLeft = maxClosingChars - comparisonOnly.length;
+  let trimmedContributors = [];
+  if (contributors.length > 0) {
+    // Overhead for "## Contributors\n\n" + "\n\n" before the next block.
+    const headingOverhead = "## Contributors\n\n".length + 2;
+    if (budgetLeft > headingOverhead) {
+      trimmedContributors = trimCreditList(
+        contributors,
+        budgetLeft - headingOverhead,
+        "contributors"
+      );
+      if (trimmedContributors.length > 0) {
+        budgetLeft -= headingOverhead + trimmedContributors.join("\n").length;
+      }
+    }
+  }
+
+  let trimmedNewContributors = [];
+  if (newContributors.length > 0) {
+    const headingOverhead = "## New Contributors\n\n".length + 2;
+    if (budgetLeft > headingOverhead) {
+      trimmedNewContributors = trimCreditList(
+        newContributors,
+        budgetLeft - headingOverhead,
+        "new contributors"
+      );
+    }
+  }
+
+  return renderClosing({
+    repository,
+    compareRepository,
+    from,
+    to,
+    compareTo,
+    contributors: trimmedContributors,
+    newContributors: trimmedNewContributors,
+    fullChangelog
+  });
+}
+
 export function buildReleaseBody({
   version,
   repository,
@@ -490,16 +714,18 @@ export function buildReleaseBody({
   assetNames = [],
   changelog = "",
   contributorMap = "",
-  from = ""
+  from = "",
+  maxLength = DEFAULT_MAX_RELEASE_BODY_CHARS
 }) {
+  if (!Number.isFinite(maxLength) || maxLength < 1) {
+    fail(`--max-length must be a positive integer: ${maxLength}`);
+  }
+  const lengthLimit = Math.floor(maxLength);
   const notes = pickNotesSections(notesDocument);
   if (!notes.english) {
     fail("release notes carry no English section; add a level-two `## English` heading");
   }
-  const parts = [`## English\n\n${notes.english.body}`];
-  if (notes.chinese) parts.push(`## ${notes.chinese.heading}\n\n${notes.chinese.body}`);
   const downloads = renderDownloads({ version, repository, tag, assetNames });
-  if (downloads !== "") parts.push(downloads);
 
   const generated = parseGeneratedNotes(changelog);
   const loginByEmail = parseContributorMap(contributorMap);
@@ -550,7 +776,7 @@ export function buildReleaseBody({
     }
   }
 
-  const closing = renderClosing({
+  const closingOptions = {
     repository,
     compareRepository: sourceRepository,
     from,
@@ -559,9 +785,107 @@ export function buildReleaseBody({
     contributors: contributorLines,
     newContributors: newContributorLines,
     fullChangelog: generated.fullChangelog
+  };
+  let closing = renderClosing(closingOptions);
+
+  const assemble = (englishBody, chineseBody, closingText) => {
+    const parts = [`## English\n\n${englishBody}`];
+    if (notes.chinese) parts.push(`## ${notes.chinese.heading}\n\n${chineseBody}`);
+    if (downloads !== "") parts.push(downloads);
+    if (closingText !== "") parts.push(closingText);
+    return `${parts.join(SECTION_SEPARATOR)}\n`;
+  };
+
+  const untrimmed = assemble(notes.english.body, notes.chinese?.body ?? "", closing);
+  if (untrimmed.length <= lengthLimit) {
+    return untrimmed;
+  }
+
+  const fallbackCompareUrl = from
+    ? `https://github.com/${sourceRepository}/compare/${from}...${gitTo}`
+    : `https://github.com/${repository}/releases/tag/${tag}`;
+  const compareUrl =
+    /https:\/\/[^\s)<>]+/u.exec(generated.fullChangelog)?.[0] ?? fallbackCompareUrl;
+  const isComparisonRange = compareUrl.includes("/compare/");
+  const enNotice = formatTruncationNotice({
+    language: "en",
+    compareUrl,
+    isComparisonRange
   });
-  if (closing !== "") parts.push(closing);
-  return `${parts.join("\n\n---\n\n")}\n`;
+  const zhNotice = notes.chinese
+    ? formatTruncationNotice({
+        language: "zh",
+        compareUrl,
+        isComparisonRange
+      })
+    : "";
+
+  const computeNotesBudget = (closingText) => {
+    const fixedParts = [downloads, closingText].filter((part) => part !== "");
+    const sectionCount = (notes.chinese ? 2 : 1) + fixedParts.length;
+    const separatorsLen = (sectionCount - 1) * SECTION_SEPARATOR.length;
+    const fixedLen = fixedParts.reduce((sum, part) => sum + part.length, 0);
+    const headingsLen =
+      "## English\n\n".length +
+      (notes.chinese ? `## ${notes.chinese.heading}\n\n`.length : 0);
+    return lengthLimit - separatorsLen - fixedLen - headingsLen - 1;
+  };
+
+  const minNotesBudget = enNotice.length + zhNotice.length;
+  let availableNotesChars = computeNotesBudget(closing);
+  if (
+    availableNotesChars < minNotesBudget &&
+    (contributorLines.length > 0 || newContributorLines.length > 0)
+  ) {
+    const maxClosingChars = Math.max(0, closing.length - (minNotesBudget - availableNotesChars));
+    closing = fitClosingToBudget({
+      ...closingOptions,
+      maxClosingChars
+    });
+    availableNotesChars = computeNotesBudget(closing);
+  }
+
+  if (availableNotesChars < minNotesBudget) {
+    fail(
+      `release body budget (${lengthLimit} chars) is too small to preserve required sections`
+    );
+  }
+
+  let englishBody = notes.english.body;
+  let chineseBody = notes.chinese?.body ?? "";
+  if (!notes.chinese) {
+    englishBody = trimMarkdownSection(englishBody, availableNotesChars, enNotice);
+  } else {
+    const half = Math.floor(availableNotesChars / 2);
+    const maxEnBudget = availableNotesChars - zhNotice.length;
+    const maxZhBudget = availableNotesChars - enNotice.length;
+    let enBudget;
+    if (englishBody.length <= half && englishBody.length <= maxEnBudget) {
+      enBudget = englishBody.length;
+    } else if (chineseBody.length <= half && chineseBody.length <= maxZhBudget) {
+      enBudget = availableNotesChars - chineseBody.length;
+    } else {
+      enBudget = Math.max(
+        enNotice.length,
+        Math.min(maxEnBudget, Math.ceil(availableNotesChars / 2))
+      );
+    }
+    if (englishBody.length > enBudget) {
+      englishBody = trimMarkdownSection(englishBody, enBudget, enNotice);
+    }
+    const zhBudget = availableNotesChars - englishBody.length;
+    if (chineseBody.length > zhBudget) {
+      chineseBody = trimMarkdownSection(chineseBody, zhBudget, zhNotice);
+    }
+  }
+
+  const finalBody = assemble(englishBody, chineseBody, closing);
+  if (finalBody.length > lengthLimit) {
+    fail(
+      `release body (${finalBody.length} chars) still exceeds max length (${lengthLimit} chars) after trimming`
+    );
+  }
+  return finalBody;
 }
 
 function readAssetNames(directory) {
@@ -599,6 +923,13 @@ function compose(options) {
   const toRef = options.toRef ?? "";
   const to = toRef || revisionFor(tag);
   const from = options.previousTag ?? previousTagFor(to);
+  let maxLength = DEFAULT_MAX_RELEASE_BODY_CHARS;
+  if (options.maxLength !== undefined) {
+    if (!/^\d+$/u.test(options.maxLength)) {
+      fail(`--max-length must be a positive integer: ${options.maxLength}`);
+    }
+    maxLength = Number.parseInt(options.maxLength, 10);
+  }
 
   return buildReleaseBody({
     version,
@@ -610,7 +941,8 @@ function compose(options) {
     assetNames,
     changelog,
     contributorMap,
-    from
+    from,
+    maxLength
   });
 }
 
