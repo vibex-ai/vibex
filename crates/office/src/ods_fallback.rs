@@ -92,6 +92,7 @@ impl OdsReadOnlyWorkbook {
             next_cursor,
             total_items: total,
             docx_blocks: Vec::new(),
+            docx_notes: Vec::new(),
         }
     }
 

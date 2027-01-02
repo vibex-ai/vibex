@@ -31,6 +31,12 @@ pub enum OfficeDockPopover {
     None,
     DocxParagraphStyle,
     DocxTextFormat,
+    DocxInsertHub,
+    DocxInsertImage,
+    DocxHyperlink,
+    DocxFootnote,
+    DocxPageSetup,
+    DocxTableStyle,
     XlsxFillColor,
     XlsxNumberFormat,
     XlsxColumnFilter,
@@ -47,6 +53,24 @@ pub enum OfficeDockPopover {
     XlsxSheetOps,
     PptxInsertShape,
     PptxSlideBackground,
+}
+
+/// Ephemeral drafts for Batch 3 DOCX authoring popovers (image insertion,
+/// hyperlinks, footnotes/endnotes, page setup, header/footer, and table styles).
+#[derive(Clone, Copy)]
+pub struct DocxAuthorToolPopoverState {
+    pub image_path_draft: Signal<String>,
+    pub image_alt_draft: Signal<String>,
+    pub image_width_pt: Signal<u16>,
+    pub hyperlink_url_draft: Signal<String>,
+    pub hyperlink_label_draft: Signal<String>,
+    pub footnote_is_endnote: Signal<bool>,
+    pub footnote_text_draft: Signal<String>,
+    pub header_text_draft: Signal<String>,
+    pub footer_text_draft: Signal<String>,
+    pub footer_page_numbers: Signal<bool>,
+    pub table_style_target: Signal<Option<(String, usize, usize)>>,
+    pub table_style_scope: Signal<SharedString>,
 }
 
 /// Ephemeral drafts for the XLSX cell hyperlink editor popover.
@@ -99,6 +123,7 @@ pub fn render_bottom_floating_dock(
     theme: OfficeTheme,
     dock_popover: Signal<OfficeDockPopover>,
     filter_state: XlsxFilterPopoverState,
+    docx_tools: DocxAuthorToolPopoverState,
     format_painter_source: Signal<Option<(usize, String)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
@@ -132,6 +157,7 @@ pub fn render_bottom_floating_dock(
         theme,
         dock_popover,
         filter_state,
+        docx_tools,
         format_painter_source,
         ai_popover_open,
         note_popover_open,
@@ -461,6 +487,7 @@ fn render_center_tool_pod(
     theme: OfficeTheme,
     dock_popover: Signal<OfficeDockPopover>,
     filter_state: XlsxFilterPopoverState,
+    docx_tools: DocxAuthorToolPopoverState,
     format_painter_source: Signal<Option<(usize, String)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
@@ -522,6 +549,7 @@ fn render_center_tool_pod(
             theme,
             dock_popover,
             filter_state,
+            docx_tools,
             format_painter_source,
             ai_popover_open,
             note_popover_open,
@@ -838,6 +866,7 @@ fn render_edit_mode_pod(
     theme: OfficeTheme,
     dock_popover: Signal<OfficeDockPopover>,
     filter_state: XlsxFilterPopoverState,
+    docx_tools: DocxAuthorToolPopoverState,
     format_painter_source: Signal<Option<(usize, String)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
@@ -1215,16 +1244,27 @@ fn render_edit_mode_pod(
                     },
                 ));
 
-            let b_ins = Arc::clone(&bridge);
-            let a_ins = para_anchor.clone();
             let b_bull = Arc::clone(&bridge);
             let a_bull = para_anchor.clone();
             let b_num = Arc::clone(&bridge);
             let a_num = para_anchor.clone();
-            let b_tbl = Arc::clone(&bridge);
-            let a_tbl = para_anchor.clone();
             let b_del_p = Arc::clone(&bridge);
             let a_del_p = para_anchor;
+            let (cur_hdr, cur_ftr, cur_pnum) = match &doc.summary {
+                OfficeFormatSummary::Docx(d) => (
+                    d.header_text.clone().unwrap_or_default(),
+                    d.footer_text.clone().unwrap_or_default(),
+                    d.has_page_numbers,
+                ),
+                _ => (String::new(), String::new(), false),
+            };
+            let insert_active = matches!(
+                dock_popover.get(),
+                OfficeDockPopover::DocxInsertHub
+                    | OfficeDockPopover::DocxInsertImage
+                    | OfficeDockPopover::DocxHyperlink
+                    | OfficeDockPopover::DocxFootnote
+            );
             let struct_well = sub_well(theme)
                 .child(pod_text_btn(
                     locale.tr("• List", "• 列表", "• 清單"),
@@ -1257,35 +1297,36 @@ fn render_edit_mode_pod(
                     },
                 ))
                 .child(pod_text_btn(
-                    locale.tr("Paragraph", "插段落", "插段落"),
+                    locale.tr("Insert ▾", "插入 ▾", "插入 ▾"),
                     Some(icons::plus()),
-                    false,
+                    insert_active,
                     snap.busy,
                     theme,
                     move || {
-                        b_ins.send(OfficeUiCommand::ApplyEdits(vec![
-                            OfficeEditOperation::DocxInsertParagraph {
-                                after_anchor: a_ins.clone(),
-                                text: "新段落内容".to_owned(),
-                                style_id: None,
-                            },
-                        ]));
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::DocxInsertHub,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
                     },
                 ))
                 .child(pod_text_btn(
-                    locale.tr("Table", "插表格", "插表格"),
-                    Some(icons::calendar_grid()),
-                    false,
+                    locale.tr("Page ▾", "页面与页眉 ▾", "頁面與頁首 ▾"),
+                    Some(icons::sliders()),
+                    dock_popover.get() == OfficeDockPopover::DocxPageSetup,
                     snap.busy,
                     theme,
                     move || {
-                        b_tbl.send(OfficeUiCommand::ApplyEdits(vec![
-                            OfficeEditOperation::DocxInsertTable {
-                                after_anchor: a_tbl.clone(),
-                                rows: 3,
-                                cols: 3,
-                            },
-                        ]));
+                        docx_tools.header_text_draft.set(cur_hdr.clone());
+                        docx_tools.footer_text_draft.set(cur_ftr.clone());
+                        docx_tools.footer_page_numbers.set(cur_pnum);
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::DocxPageSetup,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
                     },
                 ))
                 .child(pod_icon_btn(
@@ -1963,6 +2004,7 @@ pub fn render_dock_popover_overlay(
     filter_state: XlsxFilterPopoverState,
     hyperlink_state: XlsxHyperlinkPopoverState,
     data_tools: XlsxDataToolPopoverState,
+    docx_tools: DocxAuthorToolPopoverState,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -2350,6 +2392,902 @@ pub fn render_dock_popover_overlay(
                     },
                 ));
             card.into_element()
+        }
+        OfficeDockPopover::DocxInsertHub => {
+            let active_para = active_docx_paragraph_state(snap);
+            let anchor = active_para
+                .as_ref()
+                .map(|p| p.anchor.clone())
+                .unwrap_or_else(|| "p0".to_owned());
+            let cur_link = active_para
+                .as_ref()
+                .and_then(|p| p.hyperlink.clone())
+                .unwrap_or_default();
+            let cur_text = active_para
+                .as_ref()
+                .map(|p| p.text.clone())
+                .unwrap_or_default();
+
+            let b_para = Arc::clone(&bridge);
+            let a_para = anchor.clone();
+            let b_tbl = Arc::clone(&bridge);
+            let a_tbl = anchor.clone();
+            let b_pb = Arc::clone(&bridge);
+            let a_pb = anchor;
+
+            popover_card_shell(220.0, theme)
+                .child(popover_item_btn(
+                    locale.tr("New paragraph", "插入新段落", "插入新段落"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_para.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxInsertParagraph {
+                                after_anchor: a_para.clone(),
+                                text: "新段落内容".to_owned(),
+                                style_id: None,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Table (3×3)", "插入表格 (3×3)", "插入表格 (3×3)"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_tbl.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxInsertTable {
+                                after_anchor: a_tbl.clone(),
+                                rows: 3,
+                                cols: 3,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Page break", "插入分页符", "插入分頁符號"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_pb.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxInsertPageBreak {
+                                after_anchor: a_pb.clone(),
+                            },
+                        ]));
+                    },
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(base.divider_border),
+                )
+                .child(popover_item_btn(
+                    locale.tr("Inline image", "插入本地图片", "插入本機圖片"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::DocxInsertImage);
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Paragraph hyperlink", "段落超链接", "段落超連結"),
+                    theme,
+                    move || {
+                        docx_tools.hyperlink_url_draft.set(cur_link.clone());
+                        docx_tools.hyperlink_label_draft.set(cur_text.clone());
+                        dock_popover.set(OfficeDockPopover::DocxHyperlink);
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Footnote / Endnote", "插入脚注或尾注", "插入註腳或章節附註"),
+                    theme,
+                    move || {
+                        docx_tools.footnote_text_draft.set(String::new());
+                        dock_popover.set(OfficeDockPopover::DocxFootnote);
+                    },
+                ))
+                .into_element()
+        }
+        OfficeDockPopover::DocxInsertImage => {
+            let anchor = active_docx_paragraph_state(snap)
+                .map(|p| p.anchor)
+                .unwrap_or_else(|| "p0".to_owned());
+            let cur_w = docx_tools.image_width_pt.get();
+            let mut width_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for w_pt in [180u16, 260, 340, 440] {
+                width_row = width_row.child(pod_text_btn(
+                    format!("{w_pt}pt"),
+                    None,
+                    cur_w == w_pt,
+                    snap.busy,
+                    theme,
+                    move || docx_tools.image_width_pt.set(w_pt),
+                ));
+            }
+            let b_ins = bridge;
+            let a_ins = anchor;
+            popover_card_shell(296.0, theme)
+                .child(
+                    text(locale.tr(
+                        "Insert inline image from workspace",
+                        "从工作区插入内联图片",
+                        "從工作區插入內嵌圖片",
+                    ))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(base.fg),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || docx_tools.image_path_draft.get())
+                                .placeholder(locale.tr(
+                                    "Workspace path (e.g. assets/chart.png)",
+                                    "工作区图片路径（如 assets/chart.png）",
+                                    "工作區圖片路徑（如 assets/chart.png）",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .auto_focus(true)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    docx_tools.image_path_draft.set(v.to_owned())
+                                })
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        dock_popover.set(OfficeDockPopover::None);
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || docx_tools.image_alt_draft.get())
+                                .placeholder(locale.tr(
+                                    "Alt text (optional)",
+                                    "图片说明（可选）",
+                                    "圖片說明（選填）",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    docx_tools.image_alt_draft.set(v.to_owned())
+                                }),
+                        ),
+                )
+                .child(
+                    text(locale.tr("Initial width", "初始宽度", "初始寬度"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(width_row)
+                .child(
+                    view()
+                        .w_full()
+                        .pt(px(4.0))
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(pod_text_btn(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            false,
+                            false,
+                            theme,
+                            move || dock_popover.set(OfficeDockPopover::None),
+                        ))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let path_val = docx_tools
+                                        .image_path_draft
+                                        .get_untracked()
+                                        .trim()
+                                        .to_owned();
+                                    if path_val.is_empty() {
+                                        return;
+                                    }
+                                    let alt_raw = docx_tools
+                                        .image_alt_draft
+                                        .get_untracked()
+                                        .trim()
+                                        .to_owned();
+                                    let w_pt = docx_tools.image_width_pt.get_untracked();
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_ins.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::DocxInsertImage {
+                                            after_anchor: a_ins.clone(),
+                                            image_path: Some(path_val),
+                                            data_base64: None,
+                                            mime_type: None,
+                                            width_pt: Some(w_pt),
+                                            height_pt: None,
+                                            alt_text: (!alt_raw.is_empty()).then_some(alt_raw),
+                                        },
+                                    ]));
+                                })
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded(px(7.0))
+                                .bg(base.primary)
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(locale.tr("Insert image", "插入图片", "插入圖片"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(base.primary_fg),
+                                ),
+                        ),
+                )
+                .into_element()
+        }
+        OfficeDockPopover::DocxHyperlink => {
+            let anchor = active_docx_paragraph_state(snap)
+                .map(|p| p.anchor)
+                .unwrap_or_else(|| "p0".to_owned());
+            let b_apply = Arc::clone(&bridge);
+            let a_apply = anchor.clone();
+            let b_remove = bridge;
+            let a_remove = anchor;
+
+            popover_card_shell(296.0, theme)
+                .child(
+                    text(locale.tr("Paragraph hyperlink", "段落超链接", "段落超連結"))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(base.fg),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || docx_tools.hyperlink_url_draft.get())
+                                .placeholder(locale.tr(
+                                    "https://example.com or #bookmark",
+                                    "https://example.com 或 #书签",
+                                    "https://example.com 或 #書籤",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .auto_focus(true)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    docx_tools.hyperlink_url_draft.set(v.to_owned())
+                                })
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        dock_popover.set(OfficeDockPopover::None);
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || docx_tools.hyperlink_label_draft.get())
+                                .placeholder(locale.tr(
+                                    "Display text (optional)",
+                                    "显示文字（留空保持原文本）",
+                                    "顯示文字（留空維持原文字）",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    docx_tools.hyperlink_label_draft.set(v.to_owned())
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .pt(px(4.0))
+                        .flex_row()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(pod_text_btn(
+                            locale.tr("Remove link", "移除链接", "移除連結"),
+                            None,
+                            false,
+                            snap.busy,
+                            theme,
+                            move || {
+                                dock_popover.set(OfficeDockPopover::None);
+                                b_remove.send(OfficeUiCommand::ApplyEdits(vec![
+                                    OfficeEditOperation::DocxSetParagraphHyperlink {
+                                        anchor: a_remove.clone(),
+                                        url: None,
+                                        display_text: None,
+                                    },
+                                ]));
+                            },
+                        ))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let url_val = docx_tools
+                                        .hyperlink_url_draft
+                                        .get_untracked()
+                                        .trim()
+                                        .to_owned();
+                                    let lbl_val = docx_tools
+                                        .hyperlink_label_draft
+                                        .get_untracked()
+                                        .trim()
+                                        .to_owned();
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_apply.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::DocxSetParagraphHyperlink {
+                                            anchor: a_apply.clone(),
+                                            url: (!url_val.is_empty()).then_some(url_val),
+                                            display_text: (!lbl_val.is_empty()).then_some(lbl_val),
+                                        },
+                                    ]));
+                                })
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded(px(7.0))
+                                .bg(base.primary)
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(locale.tr("Apply link", "应用链接", "套用連結"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(base.primary_fg),
+                                ),
+                        ),
+                )
+                .into_element()
+        }
+        OfficeDockPopover::DocxFootnote => {
+            let anchor = active_docx_paragraph_state(snap)
+                .map(|p| p.anchor)
+                .unwrap_or_else(|| "p0".to_owned());
+            let is_endnote = docx_tools.footnote_is_endnote.get();
+            let b_add = bridge;
+            let a_add = anchor;
+
+            popover_card_shell(296.0, theme)
+                .child(
+                    text(locale.tr(
+                        "Insert Footnote / Endnote",
+                        "插入脚注或尾注",
+                        "插入註腳或章節附註",
+                    ))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(base.fg),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(pod_text_btn(
+                            locale.tr("Footnote", "脚注 (页底)", "註腳 (頁底)"),
+                            None,
+                            !is_endnote,
+                            false,
+                            theme,
+                            move || docx_tools.footnote_is_endnote.set(false),
+                        ))
+                        .child(pod_text_btn(
+                            locale.tr("Endnote", "尾注 (文末)", "章節附註 (文末)"),
+                            None,
+                            is_endnote,
+                            false,
+                            theme,
+                            move || docx_tools.footnote_is_endnote.set(true),
+                        )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .p(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .child(
+                            input()
+                                .multiline(true)
+                                .value(move || docx_tools.footnote_text_draft.get())
+                                .placeholder(locale.tr(
+                                    "Enter citation or explanation",
+                                    "输入脚注或尾注说明文字",
+                                    "輸入註腳或章節附註說明文字",
+                                ))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .auto_focus(true)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    docx_tools.footnote_text_draft.set(v.to_owned())
+                                })
+                                .on_key_press(move |k: &str| {
+                                    if k == "Escape" {
+                                        dock_popover.set(OfficeDockPopover::None);
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .pt(px(4.0))
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(pod_text_btn(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            false,
+                            false,
+                            theme,
+                            move || dock_popover.set(OfficeDockPopover::None),
+                        ))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let body = docx_tools
+                                        .footnote_text_draft
+                                        .get_untracked()
+                                        .trim()
+                                        .to_owned();
+                                    if body.is_empty() {
+                                        return;
+                                    }
+                                    let endnote_flag =
+                                        docx_tools.footnote_is_endnote.get_untracked();
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_add.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::DocxAddFootnote {
+                                            anchor: a_add.clone(),
+                                            text: body,
+                                            is_endnote: endnote_flag,
+                                        },
+                                    ]));
+                                })
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded(px(7.0))
+                                .bg(base.primary)
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(locale.tr("Insert note", "插入注释", "插入附註"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(base.primary_fg),
+                                ),
+                        ),
+                )
+                .into_element()
+        }
+        OfficeDockPopover::DocxPageSetup => {
+            let (cur_orient, cur_size, cur_margin) = snap
+                .document
+                .as_ref()
+                .and_then(|d| match &d.summary {
+                    OfficeFormatSummary::Docx(s) => Some((
+                        s.page_orientation
+                            .clone()
+                            .unwrap_or_else(|| "portrait".to_owned()),
+                        s.page_size_name.clone().unwrap_or_else(|| "A4".to_owned()),
+                        s.margin_preset
+                            .clone()
+                            .unwrap_or_else(|| "normal".to_owned()),
+                    )),
+                    _ => None,
+                })
+                .unwrap_or_else(|| ("portrait".to_owned(), "A4".to_owned(), "normal".to_owned()));
+
+            let mut orient_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for (val, lbl) in [
+                ("portrait", locale.tr("Portrait", "纵向", "縱向")),
+                ("landscape", locale.tr("Landscape", "横向", "橫向")),
+            ] {
+                let b = Arc::clone(&bridge);
+                let v = val.to_owned();
+                orient_row = orient_row.child(pod_text_btn(
+                    lbl,
+                    None,
+                    cur_orient.eq_ignore_ascii_case(val),
+                    snap.busy,
+                    theme,
+                    move || {
+                        b.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxSetPageSetup {
+                                orientation: Some(v.clone()),
+                                page_size: None,
+                                margin_preset: None,
+                                margin_top_pt: None,
+                                margin_bottom_pt: None,
+                                margin_left_pt: None,
+                                margin_right_pt: None,
+                            },
+                        ]));
+                    },
+                ));
+            }
+            for sz in ["A4", "Letter"] {
+                let b = Arc::clone(&bridge);
+                let v = sz.to_owned();
+                orient_row = orient_row.child(pod_text_btn(
+                    sz,
+                    None,
+                    cur_size.eq_ignore_ascii_case(sz),
+                    snap.busy,
+                    theme,
+                    move || {
+                        b.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxSetPageSetup {
+                                orientation: None,
+                                page_size: Some(v.clone()),
+                                margin_preset: None,
+                                margin_top_pt: None,
+                                margin_bottom_pt: None,
+                                margin_left_pt: None,
+                                margin_right_pt: None,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            let mut margin_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for (val, lbl) in [
+                ("normal", locale.tr("Normal", "标准", "標準")),
+                ("narrow", locale.tr("Narrow", "窄边距", "窄邊距")),
+                ("wide", locale.tr("Wide", "宽边距", "寬邊距")),
+            ] {
+                let b = Arc::clone(&bridge);
+                let v = val.to_owned();
+                margin_row = margin_row.child(pod_text_btn(
+                    lbl,
+                    None,
+                    cur_margin.eq_ignore_ascii_case(val),
+                    snap.busy,
+                    theme,
+                    move || {
+                        b.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxSetPageSetup {
+                                orientation: None,
+                                page_size: None,
+                                margin_preset: Some(v.clone()),
+                                margin_top_pt: None,
+                                margin_bottom_pt: None,
+                                margin_left_pt: None,
+                                margin_right_pt: None,
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            let pnum_on = docx_tools.footer_page_numbers.get();
+            let b_hf = bridge;
+            popover_card_shell(300.0, theme)
+                .child(
+                    text(locale.tr(
+                        "Page Orientation & Paper Size",
+                        "纸张方向与尺寸",
+                        "紙張方向與尺寸",
+                    ))
+                    .text_size(px(10.5))
+                    .text_color(base.fg_muted),
+                )
+                .child(orient_row)
+                .child(
+                    text(locale.tr("Margins", "页边距", "邊界"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(margin_row)
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(base.divider_border),
+                )
+                .child(
+                    text(locale.tr(
+                        "Header, Footer & Page Numbers",
+                        "页眉、页脚与页码",
+                        "頁首、頁尾與頁碼",
+                    ))
+                    .text_size(px(10.5))
+                    .text_color(base.fg_muted),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || docx_tools.header_text_draft.get())
+                                .placeholder(locale.tr("Header text", "页眉文字", "頁首文字"))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    docx_tools.header_text_draft.set(v.to_owned())
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(base.field_bg(false))
+                        .border_1()
+                        .border_color(base.input_border)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            input()
+                                .value(move || docx_tools.footer_text_draft.get())
+                                .placeholder(locale.tr("Footer text", "页脚文字", "頁尾文字"))
+                                .placeholder_color(base.fg_muted)
+                                .caret_color(base.primary)
+                                .text_size(px(11.5))
+                                .text_color(base.fg)
+                                .w_full()
+                                .on_change(move |v: &str| {
+                                    docx_tools.footer_text_draft.set(v.to_owned())
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .pt(px(2.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(pod_text_btn(
+                            locale.tr("Page numbers", "页脚页码", "頁尾頁碼"),
+                            Some(icons::check()),
+                            pnum_on,
+                            false,
+                            theme,
+                            move || docx_tools.footer_page_numbers.set(!pnum_on),
+                        ))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let hdr = docx_tools.header_text_draft.get_untracked();
+                                    let ftr = docx_tools.footer_text_draft.get_untracked();
+                                    let pnum = docx_tools.footer_page_numbers.get_untracked();
+                                    dock_popover.set(OfficeDockPopover::None);
+                                    b_hf.send(OfficeUiCommand::ApplyEdits(vec![
+                                        OfficeEditOperation::DocxSetHeaderFooter {
+                                            header_text: Some(hdr),
+                                            footer_text: Some(ftr),
+                                            include_page_numbers: Some(pnum),
+                                        },
+                                    ]));
+                                })
+                                .h(px(26.0))
+                                .px(px(11.0))
+                                .rounded(px(7.0))
+                                .bg(base.primary)
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    text(locale.tr(
+                                        "Save header/footer",
+                                        "保存页眉页脚",
+                                        "儲存頁首頁尾",
+                                    ))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(base.primary_fg),
+                                ),
+                        ),
+                )
+                .into_element()
+        }
+        OfficeDockPopover::DocxTableStyle => {
+            let (table_anchor, row_idx, col_idx) = docx_tools
+                .table_style_target
+                .get()
+                .unwrap_or_else(|| ("table:0".to_owned(), 0, 0));
+            let scope_now = docx_tools.table_style_scope.get();
+            let mut scope_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for (sc, lbl) in [
+                ("cell", locale.tr("Cell", "当前格", "目前格")),
+                ("row", locale.tr("Row", "整行", "整列")),
+                ("table", locale.tr("Table", "整表", "整表")),
+            ] {
+                scope_row = scope_row.child(pod_text_btn(
+                    lbl,
+                    None,
+                    scope_now.as_ref() == sc,
+                    false,
+                    theme,
+                    move || docx_tools.table_style_scope.set(SharedString::from(sc)),
+                ));
+            }
+
+            let mut fill_row = view().w_full().flex_row().items_center().gap(px(5.0));
+            for (hex_opt, swatch_rgb, lbl) in [
+                (None, 0x000000u32, locale.tr("None", "无底色", "無底色")),
+                (Some("#FEF3C7"), 0xFEF3C7, "Amber"),
+                (Some("#DBEAFE"), 0xDBEAFE, "Blue"),
+                (Some("#DCFCE7"), 0xDCFCE7, "Green"),
+                (Some("#FFE4E6"), 0xFFE4E6, "Rose"),
+                (Some("#F3E8FF"), 0xF3E8FF, "Violet"),
+                (Some("#E2E8F0"), 0xE2E8F0, "Slate"),
+            ] {
+                let b = Arc::clone(&bridge);
+                let ta = table_anchor.clone();
+                let is_none = hex_opt.is_none();
+                let fill_val = Some(hex_opt.unwrap_or("none").to_owned());
+                let chip: AnyElement = if is_none {
+                    text(lbl)
+                        .text_size(px(10.5))
+                        .text_color(base.fg_secondary)
+                        .into_element()
+                } else {
+                    view()
+                        .size(px(16.0))
+                        .rounded(px(4.5))
+                        .bg(rgb(swatch_rgb))
+                        .border_1()
+                        .border_color(theme.paper_border)
+                        .into_element()
+                };
+                fill_row = fill_row.child(
+                    button()
+                        .on_press(move || {
+                            let sc = docx_tools.table_style_scope.get_untracked().to_string();
+                            dock_popover.set(OfficeDockPopover::None);
+                            b.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::DocxStyleTableCell {
+                                    table_anchor: ta.clone(),
+                                    row_index: row_idx,
+                                    col_index: col_idx,
+                                    fill_color: fill_val.clone(),
+                                    border_preset: None,
+                                    border_color: None,
+                                    scope: Some(sc),
+                                },
+                            ]));
+                        })
+                        .h(px(24.0))
+                        .px(px(if is_none { 6.0 } else { 3.5 }))
+                        .rounded(px(6.0))
+                        .hover(move |s| s.bg(base.surface_hover))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(chip),
+                );
+            }
+
+            let mut border_row = view().w_full().flex_row().items_center().gap(px(4.0));
+            for (preset, lbl) in [
+                ("all", locale.tr("All", "全框线", "全框線")),
+                ("outer", locale.tr("Outer", "仅外框", "僅外框")),
+                ("bottom", locale.tr("Bottom", "仅底线", "僅底線")),
+                ("none", locale.tr("None", "无框线", "無框線")),
+            ] {
+                let b = Arc::clone(&bridge);
+                let ta = table_anchor.clone();
+                let pr = preset.to_owned();
+                border_row = border_row.child(pod_text_btn(
+                    lbl,
+                    None,
+                    false,
+                    snap.busy,
+                    theme,
+                    move || {
+                        let sc = docx_tools.table_style_scope.get_untracked().to_string();
+                        dock_popover.set(OfficeDockPopover::None);
+                        b.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxStyleTableCell {
+                                table_anchor: ta.clone(),
+                                row_index: row_idx,
+                                col_index: col_idx,
+                                fill_color: None,
+                                border_preset: Some(pr.clone()),
+                                border_color: None,
+                                scope: Some(sc),
+                            },
+                        ]));
+                    },
+                ));
+            }
+
+            popover_card_shell(276.0, theme)
+                .child(
+                    text(locale.tr("Apply to", "应用范围", "套用範圍"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(scope_row)
+                .child(
+                    text(locale.tr("Cell shading", "单元格底色", "儲存格底色"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(fill_row)
+                .child(
+                    text(locale.tr("Borders", "边框预设", "框線預設"))
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted),
+                )
+                .child(border_row)
+                .into_element()
         }
         OfficeDockPopover::XlsxFillColor => {
             let mut card = popover_card_shell(272.0, theme);
@@ -5010,6 +5948,8 @@ fn popover_item_btn(label: &str, theme: OfficeTheme, on_press: impl Fn() + 'stat
 
 struct ActiveDocxParaMeta {
     anchor: String,
+    text: String,
+    hyperlink: Option<String>,
     heading_level: Option<u8>,
     bold: bool,
     italic: bool,
@@ -5025,6 +5965,8 @@ fn active_docx_paragraph_state(snap: &OfficeUiSnapshot) -> Option<ActiveDocxPara
             blocks.iter().find_map(|b| match b {
                 OfficeDocxFlowBlock::Paragraph {
                     anchor,
+                    text,
+                    hyperlink,
                     heading_level,
                     bold,
                     italic,
@@ -5033,6 +5975,8 @@ fn active_docx_paragraph_state(snap: &OfficeUiSnapshot) -> Option<ActiveDocxPara
                     ..
                 } if anchor == target => Some(ActiveDocxParaMeta {
                     anchor: anchor.clone(),
+                    text: text.clone(),
+                    hyperlink: hyperlink.clone(),
                     heading_level: *heading_level,
                     bold: *bold,
                     italic: *italic,
@@ -5046,6 +5990,8 @@ fn active_docx_paragraph_state(snap: &OfficeUiSnapshot) -> Option<ActiveDocxPara
             blocks.iter().find_map(|b| match b {
                 OfficeDocxFlowBlock::Paragraph {
                     anchor,
+                    text,
+                    hyperlink,
                     heading_level,
                     bold,
                     italic,
@@ -5054,6 +6000,8 @@ fn active_docx_paragraph_state(snap: &OfficeUiSnapshot) -> Option<ActiveDocxPara
                     ..
                 } => Some(ActiveDocxParaMeta {
                     anchor: anchor.clone(),
+                    text: text.clone(),
+                    hyperlink: hyperlink.clone(),
                     heading_level: *heading_level,
                     bold: *bold,
                     italic: *italic,

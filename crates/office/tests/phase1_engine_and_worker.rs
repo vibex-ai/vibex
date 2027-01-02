@@ -2635,3 +2635,384 @@ fn batch2_xlsx_data_tools_comments_validations_tab_color_and_charts_round_trip()
     assert_eq!(vp_re.charts.len(), 1);
     assert_eq!(vp_re.charts[0].title.as_deref(), Some("Team Scores"));
 }
+
+#[test]
+fn batch3_docx_images_tables_headers_footnotes_pagesetup_links_round_trip() {
+    use base64::Engine as _;
+
+    // Minimal valid 1x1 red PNG (67 bytes)
+    let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let tiny_png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(tiny_png_b64)
+        .unwrap();
+
+    // 1. Create a blank DOCX and test all 6 Batch 3 capabilities in memory
+    let mut doc = OfficeDocumentSession::create_new(None, OfficeCreateKind::Docx, None, None)
+        .expect("create blank docx");
+    let v0 = doc.snapshot().unwrap().doc_version;
+
+    // Seed paragraph + insert table + insert inline image + hyperlink + footnote + endnote + header/footer/page numbers + page setup
+    let r1 = doc
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v0,
+            operations: vec![
+                OfficeEditOperation::DocxReplaceParagraphText {
+                    paragraph_index: 0,
+                    text: "Project Specification".to_owned(),
+                },
+                OfficeEditOperation::DocxSetParagraphHyperlink {
+                    anchor: "p0".to_owned(),
+                    url: Some("https://vibex.dev/docs".to_owned()),
+                    display_text: Some("Vibex Docs".to_owned()),
+                },
+                OfficeEditOperation::DocxAddFootnote {
+                    anchor: "p0".to_owned(),
+                    text: "Primary architecture footnote.".to_owned(),
+                    is_endnote: false,
+                },
+                OfficeEditOperation::DocxAddFootnote {
+                    anchor: "p0".to_owned(),
+                    text: "Appendix endnote citation.".to_owned(),
+                    is_endnote: true,
+                },
+                OfficeEditOperation::DocxInsertImage {
+                    after_anchor: "p0".to_owned(),
+                    image_path: None,
+                    data_base64: Some(tiny_png_b64.to_owned()),
+                    mime_type: Some("image/png".to_owned()),
+                    width_pt: Some(200),
+                    height_pt: Some(120),
+                    alt_text: Some("Architecture Diagram".to_owned()),
+                },
+                OfficeEditOperation::DocxInsertTable {
+                    after_anchor: "p0".to_owned(),
+                    rows: 3,
+                    cols: 3,
+                },
+                OfficeEditOperation::DocxMergeTableCells {
+                    table_anchor: "table:0".to_owned(),
+                    row_index: 0,
+                    col_index: 0,
+                    direction: "right".to_owned(),
+                },
+                OfficeEditOperation::DocxMergeTableCells {
+                    table_anchor: "table:0".to_owned(),
+                    row_index: 1,
+                    col_index: 0,
+                    direction: "down".to_owned(),
+                },
+                OfficeEditOperation::DocxStyleTableCell {
+                    table_anchor: "table:0".to_owned(),
+                    row_index: 0,
+                    col_index: 0,
+                    fill_color: Some("#DBEAFE".to_owned()),
+                    border_preset: Some("all".to_owned()),
+                    border_color: Some("#3B82F6".to_owned()),
+                    scope: Some("row".to_owned()),
+                },
+                OfficeEditOperation::DocxSetHeaderFooter {
+                    header_text: Some("Confidential Draft".to_owned()),
+                    footer_text: Some("Vibex Engineering".to_owned()),
+                    include_page_numbers: Some(true),
+                },
+                OfficeEditOperation::DocxSetPageSetup {
+                    orientation: Some("landscape".to_owned()),
+                    page_size: Some("A4".to_owned()),
+                    margin_preset: Some("narrow".to_owned()),
+                    margin_top_pt: None,
+                    margin_bottom_pt: None,
+                    margin_left_pt: None,
+                    margin_right_pt: None,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(r1.applied, "batch3 docx ops refusal: {:?}", r1.refusal);
+
+    // Find the inserted image paragraph and resize it
+    let outline1 = doc.read_outline(0, 100).unwrap();
+    let img_para_anchor = outline1
+        .docx_blocks
+        .iter()
+        .find_map(|b| match b {
+            vibex_core::OfficeDocxFlowBlock::Paragraph { anchor, images, .. }
+                if !images.is_empty() =>
+            {
+                assert_eq!(images[0].width_pt, 200);
+                assert_eq!(images[0].height_pt, 120);
+                assert_eq!(images[0].alt_text.as_deref(), Some("Architecture Diagram"));
+                assert!(images[0].preview_data_url.is_some());
+                Some(anchor.clone())
+            }
+            _ => None,
+        })
+        .expect("inserted inline image paragraph");
+
+    let v1 = doc.snapshot().unwrap().doc_version;
+    let r2 = doc
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v1,
+            operations: vec![OfficeEditOperation::DocxResizeImage {
+                paragraph_anchor: img_para_anchor.clone(),
+                image_index: 0,
+                width_pt: Some(300),
+                height_pt: None,
+                delete: false,
+            }],
+        })
+        .unwrap();
+    assert!(r2.applied, "resize image refusal: {:?}", r2.refusal);
+
+    // Verify resize + undo/redo + split cell
+    let outline2 = doc.read_outline(0, 100).unwrap();
+    let resized_dims = outline2
+        .docx_blocks
+        .iter()
+        .find_map(|b| match b {
+            vibex_core::OfficeDocxFlowBlock::Paragraph { anchor, images, .. }
+                if anchor == &img_para_anchor =>
+            {
+                Some((images[0].width_pt, images[0].height_pt))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(resized_dims, (300, 180));
+
+    // Undo resize -> back to (200, 120), Redo -> back to (300, 180)
+    doc.step_history(false).unwrap();
+    let outline_undo = doc.read_outline(0, 100).unwrap();
+    let undone_w = outline_undo
+        .docx_blocks
+        .iter()
+        .find_map(|b| match b {
+            vibex_core::OfficeDocxFlowBlock::Paragraph { anchor, images, .. }
+                if anchor == &img_para_anchor =>
+            {
+                Some(images[0].width_pt)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(undone_w, 200);
+    doc.step_history(true).unwrap();
+
+    // Save, verify round-trip, and reopen!
+    let (saved_bytes, verify_report) = doc.save_in_place_bytes().unwrap();
+    assert!(
+        verify_report.passed,
+        "verify warnings: {:?}",
+        verify_report.warnings
+    );
+
+    // Also render page 0 after Batch 3 edits to prove print rasterizer succeeds cleanly!
+    let rendered = doc
+        .render_target(&OfficeRenderTarget::DocxPage { page_index: 0 }, 1.0)
+        .expect("render batch3 docx page 0");
+    assert!(
+        rendered.width_px > rendered.height_px,
+        "landscape page should be wider than tall: {}x{}",
+        rendered.width_px,
+        rendered.height_px
+    );
+
+    let mut reopened = OfficeDocumentSession::open_bytes(
+        None,
+        Some("batch3.docx".to_owned()),
+        None,
+        saved_bytes,
+        false,
+        None,
+    )
+    .unwrap();
+    let snap_re = reopened.snapshot().unwrap();
+    match &snap_re.summary {
+        OfficeFormatSummary::Docx(d) => {
+            assert_eq!(d.page_orientation.as_deref(), Some("landscape"));
+            assert_eq!(d.page_size_name.as_deref(), Some("A4"));
+            assert_eq!(d.margin_preset.as_deref(), Some("narrow"));
+            assert_eq!(d.header_text.as_deref(), Some("Confidential Draft"));
+            assert_eq!(d.footer_text.as_deref(), Some("Vibex Engineering"));
+            assert!(d.has_page_numbers);
+            assert_eq!(d.footnotes, 1);
+            assert_eq!(d.endnotes, 1);
+        }
+        other => panic!("expected Docx summary, got {other:?}"),
+    }
+
+    let outline_re = reopened.read_outline(0, 100).unwrap();
+    assert_eq!(outline_re.docx_notes.len(), 2);
+    assert!(
+        outline_re
+            .docx_notes
+            .iter()
+            .any(|n| !n.is_endnote && n.text.contains("Primary architecture footnote."))
+    );
+    assert!(
+        outline_re
+            .docx_notes
+            .iter()
+            .any(|n| n.is_endnote && n.text.contains("Appendix endnote citation."))
+    );
+
+    // Verify hyperlink + note refs survived round-trip on p0
+    let p0_block = outline_re
+        .docx_blocks
+        .iter()
+        .find_map(|b| match b {
+            vibex_core::OfficeDocxFlowBlock::Paragraph {
+                text,
+                hyperlink,
+                note_refs,
+                ..
+            } if text.contains("Vibex Docs") => Some((hyperlink.clone(), note_refs.clone())),
+            _ => None,
+        })
+        .expect("p0 block after reopen");
+    assert_eq!(p0_block.0.as_deref(), Some("https://vibex.dev/docs"));
+    assert_eq!(p0_block.1.len(), 2);
+
+    // Verify table merge + shading + borders survived round-trip, then split cell & remove hyperlink & delete image!
+    let table_rows = outline_re
+        .docx_blocks
+        .iter()
+        .find_map(|b| match b {
+            vibex_core::OfficeDocxFlowBlock::Table { rows, .. } => Some(rows.clone()),
+            _ => None,
+        })
+        .expect("table block after reopen");
+    assert_eq!(table_rows[0].len(), 2, "row 0 merged 3 cols -> 2 cells");
+    assert_eq!(table_rows[0][0].col_span, 2);
+    assert_eq!(table_rows[0][0].fill_color.as_deref(), Some("#DBEAFE"));
+    assert_eq!(table_rows[0][0].border_preset.as_deref(), Some("all"));
+    assert_eq!(table_rows[1][0].v_merge.as_deref(), Some("restart"));
+    assert_eq!(table_rows[2][0].v_merge.as_deref(), Some("continue"));
+
+    // Verify resized image survived round-trip
+    let re_img_anchor = outline_re
+        .docx_blocks
+        .iter()
+        .find_map(|b| match b {
+            vibex_core::OfficeDocxFlowBlock::Paragraph { anchor, images, .. }
+                if !images.is_empty() =>
+            {
+                assert_eq!(images[0].width_pt, 300);
+                assert_eq!(images[0].height_pt, 180);
+                Some(anchor.clone())
+            }
+            _ => None,
+        })
+        .expect("image survived round-trip");
+
+    let v_re = reopened.snapshot().unwrap().doc_version;
+    let r3 = reopened
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v_re,
+            operations: vec![
+                OfficeEditOperation::DocxResizeImage {
+                    paragraph_anchor: re_img_anchor,
+                    image_index: 0,
+                    width_pt: None,
+                    height_pt: None,
+                    delete: true,
+                },
+                OfficeEditOperation::DocxSplitTableCell {
+                    table_anchor: "table:0".to_owned(),
+                    row_index: 0,
+                    col_index: 0,
+                },
+                OfficeEditOperation::DocxSplitTableCell {
+                    table_anchor: "table:0".to_owned(),
+                    row_index: 1,
+                    col_index: 0,
+                },
+                OfficeEditOperation::DocxSetParagraphHyperlink {
+                    anchor: "p0".to_owned(),
+                    url: None,
+                    display_text: None,
+                },
+            ],
+        })
+        .unwrap();
+    assert!(r3.applied, "split/unlink/delete refusal: {:?}", r3.refusal);
+    let outline_after_split = reopened.read_outline(0, 100).unwrap();
+    let split_rows = outline_after_split
+        .docx_blocks
+        .iter()
+        .find_map(|b| match b {
+            vibex_core::OfficeDocxFlowBlock::Table { rows, .. } => Some(rows.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(split_rows[0].len(), 3, "row 0 split back to 3 cells");
+    assert_eq!(split_rows[1][0].v_merge, None);
+    assert_eq!(split_rows[2][0].v_merge, None);
+    assert!(
+        outline_after_split.docx_blocks.iter().all(|b| match b {
+            vibex_core::OfficeDocxFlowBlock::Paragraph { images, .. } => images.is_empty(),
+            _ => true,
+        }),
+        "image should be deleted"
+    );
+
+    // 2. Verify workspace-confined image_path materialization via OfficeService
+    let dir = HomeTmpTestDir::new("batch3-img-path");
+    let docx_path = dir.path().join("doc.docx");
+    let png_path = dir.path().join("logo.png");
+    fs::write(
+        &docx_path,
+        generate_blank_ooxml(OfficeCreateKind::Docx).unwrap(),
+    )
+    .unwrap();
+    fs::write(&png_path, &tiny_png_bytes).unwrap();
+    let root = dir.path().to_path_buf();
+    let svc = vibex_office::OfficeService::new(
+        vibex_office::OfficeFontConfig::default(),
+        Some(std::sync::Arc::new(move |_| Some(root.clone()))),
+    );
+    let ws_id = vibex_core::WorkspaceId::new();
+    let opened = svc
+        .open_session(vibex_core::OpenOfficeSessionRequest {
+            workspace_id: Some(ws_id),
+            path: docx_path.to_string_lossy().into_owned(),
+            instantiate_from_template: false,
+        })
+        .unwrap();
+    let outcome = svc
+        .apply_edits(vibex_core::ApplyOfficeEditsRequest {
+            session_id: opened.session_id.clone(),
+            edit: OfficeEditRequest {
+                expect_version: opened.doc_version,
+                operations: vec![OfficeEditOperation::DocxInsertImage {
+                    after_anchor: "p0".to_owned(),
+                    image_path: Some("logo.png".to_owned()),
+                    data_base64: None,
+                    mime_type: None,
+                    width_pt: Some(150),
+                    height_pt: None,
+                    alt_text: None,
+                }],
+            },
+        })
+        .unwrap();
+    assert!(
+        outcome.applied,
+        "image_path insert refusal: {:?}",
+        outcome.refusal
+    );
+    let svc_outline = svc
+        .read_outline(vibex_core::ReadOfficeOutlineRequest {
+            session_id: opened.session_id,
+            cursor: 0,
+            limit: 50,
+        })
+        .unwrap();
+    assert!(svc_outline.docx_blocks.iter().any(|b| match b {
+        vibex_core::OfficeDocxFlowBlock::Paragraph { images, .. } => {
+            images.len() == 1
+                && images[0].width_pt == 150
+                && images[0].alt_text.as_deref() == Some("logo")
+        }
+        _ => false,
+    }));
+}

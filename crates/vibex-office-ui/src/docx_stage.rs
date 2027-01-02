@@ -13,10 +13,12 @@
 use std::sync::Arc;
 
 use nsh_base::{button, input};
+use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 use vibex_core::{
-    OfficeDocumentSnapshot, OfficeDocxFlowBlock, OfficeDocxTableCell, OfficeEditOperation,
-    OfficeEngineFamily, OfficeFormatSummary, OfficeHitBox, OfficeHitBoxKind,
+    OfficeDocumentSnapshot, OfficeDocxFlowBlock, OfficeDocxInlineImage, OfficeDocxNoteItem,
+    OfficeDocxTableCell, OfficeEditOperation, OfficeEngineFamily, OfficeFormatSummary,
+    OfficeHitBox, OfficeHitBoxKind,
 };
 use vibex_nsh_ui::{empty_state, ghost_btn, icon_btn, icons, primary_btn, secondary_btn};
 
@@ -26,15 +28,19 @@ use crate::{
         OfficeUiSnapshot, clean_human_label,
     },
     overlays::build_anchor_text_edit_op,
+    status_bar::OfficeDockPopover,
     theme::{
         FLOATING_BOTTOM_CLEARANCE_PX, NAVIGATOR_WIDTH_PX, OfficeTheme, REVIEW_DRAWER_WIDTH_PX,
     },
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_persistent_docx_flow_stage(
     effective_snap: Memo<Arc<OfficeUiSnapshot>>,
     inline_edit_open: Signal<bool>,
     inline_edit_draft: Signal<String>,
+    dock_popover: Signal<OfficeDockPopover>,
+    table_style_target: Signal<Option<(String, usize, usize)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -95,6 +101,8 @@ pub fn render_persistent_docx_flow_stage(
                             doc,
                             inline_edit_open,
                             inline_edit_draft,
+                            dock_popover,
+                            table_style_target,
                             ai_popover_open,
                             note_popover_open,
                             last_revealed_serial,
@@ -353,6 +361,32 @@ fn resolve_docx_highlight_bg(name: &str, dark_mode: bool) -> Option<Hsla> {
     ))
 }
 
+fn resolve_docx_table_fill_bg(hex: &str, dark_mode: bool) -> Option<Hsla> {
+    let cleaned = hex.trim().trim_start_matches('#');
+    let six = if cleaned.len() == 8 {
+        &cleaned[2..]
+    } else if cleaned.len() == 6 {
+        cleaned
+    } else {
+        return None;
+    };
+    let val = u32::from_str_radix(six, 16).ok()?;
+    let hsla: Hsla = rgb(val).into();
+    if dark_mode {
+        Some(vibex_nsh_ui::with_alpha(
+            Hsla {
+                h: hsla.h,
+                s: (hsla.s * 0.75).min(0.65),
+                l: (hsla.l * 0.42).clamp(0.18, 0.36),
+                a: 1.0,
+            },
+            0.78,
+        ))
+    } else {
+        Some(hsla)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FlowParagraphVisual<'a> {
     alignment: Option<&'a str>,
@@ -367,6 +401,9 @@ struct FlowParagraphVisual<'a> {
     font_size_pt: Option<u16>,
     line_spacing_pct: Option<u16>,
     indent_level: u8,
+    hyperlink: Option<&'a str>,
+    images: &'a [OfficeDocxInlineImage],
+    note_refs: &'a [OfficeDocxNoteItem],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,6 +412,8 @@ fn render_adaptive_flow_inner(
     doc: &OfficeDocumentSnapshot,
     inline_edit_open: Signal<bool>,
     inline_edit_draft: Signal<String>,
+    dock_popover: Signal<OfficeDockPopover>,
+    table_style_target: Signal<Option<(String, usize, usize)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     last_revealed_serial: Signal<u64>,
@@ -446,24 +485,80 @@ fn render_adaptive_flow_inner(
                 ));
             }
         }
+        let page_size = summary.page_size_name.as_deref().unwrap_or("A4");
+        let orient_lbl = if summary.page_orientation.as_deref() == Some("landscape") {
+            locale.tr("Landscape", "横向", "橫向")
+        } else {
+            locale.tr("Portrait", "纵向", "縱向")
+        };
+        let margin_lbl = match summary.margin_preset.as_deref() {
+            Some("narrow") => locale.tr("Narrow", "窄边距", "窄邊距"),
+            Some("wide") => locale.tr("Wide", "宽边距", "寬邊距"),
+            _ => locale.tr("Normal", "标准边距", "標準邊距"),
+        };
+        let page_setup_badge = format!("{page_size} {orient_lbl} · {margin_lbl}");
 
         doc_col = doc_col.child(
             view()
                 .w_full()
                 .pb(px(8.0))
-                .mb(px(6.0))
+                .mb(px(4.0))
                 .border_b_1()
                 .border_color(base.divider_border)
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     text(meta_parts.join("  ·  "))
                         .text_size(px(11.5))
                         .text_color(base.fg_muted)
-                        .truncate(),
+                        .truncate()
+                        .flex_1(),
+                )
+                .child(
+                    text(page_setup_badge)
+                        .text_size(px(10.5))
+                        .text_color(base.fg_muted)
+                        .flex_shrink_0(),
                 ),
         );
+
+        if let Some(hdr) = summary
+            .header_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            doc_col = doc_col.child(
+                view()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(theme.sub_well_bg)
+                    .border_1()
+                    .border_color(base.divider_border)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(locale.tr("Header", "页眉", "頁首"))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(base.fg_muted),
+                    )
+                    .child(
+                        text(hdr.to_owned())
+                            .text_size(px(11.0))
+                            .text_color(base.fg_secondary)
+                            .text_center()
+                            .flex_1()
+                            .truncate(),
+                    ),
+            );
+        }
     }
 
     if let Some(outline) = snap.outline.as_ref() {
@@ -486,14 +581,23 @@ fn render_adaptive_flow_inner(
                     font_size_pt,
                     line_spacing_pct,
                     indent_level,
+                    hyperlink,
+                    images,
+                    note_refs,
                 } => {
-                    if para_text.trim().is_empty() && heading_level.is_none() {
+                    if para_text.trim().is_empty()
+                        && heading_level.is_none()
+                        && images.is_empty()
+                        && hyperlink.is_none()
+                        && note_refs.is_empty()
+                    {
                         continue;
                     }
                     doc_col = doc_col.child(render_flow_paragraph_block(
                         snap,
                         anchor,
                         para_text,
+                        col_width,
                         FlowParagraphVisual {
                             alignment: alignment.as_deref(),
                             heading_level: *heading_level,
@@ -507,6 +611,9 @@ fn render_adaptive_flow_inner(
                             font_size_pt: *font_size_pt,
                             line_spacing_pct: *line_spacing_pct,
                             indent_level: *indent_level,
+                            hyperlink: hyperlink.as_deref(),
+                            images,
+                            note_refs,
                         },
                         can_edit,
                         inline_edit_open,
@@ -527,6 +634,8 @@ fn render_adaptive_flow_inner(
                         can_edit,
                         inline_edit_open,
                         inline_edit_draft,
+                        dock_popover,
+                        table_style_target,
                         ai_popover_open,
                         note_popover_open,
                         pending_reveal,
@@ -537,6 +646,102 @@ fn render_adaptive_flow_inner(
                 }
             }
         }
+
+        if !outline.docx_notes.is_empty() {
+            let mut notes_section = view()
+                .w_full()
+                .mt(px(14.0))
+                .pt(px(10.0))
+                .border_t_1()
+                .border_color(base.divider_border)
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    text(locale.tr("Footnotes & Endnotes", "脚注与尾注", "註腳與章節附註"))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(base.fg_muted),
+                );
+            for note in &outline.docx_notes {
+                let badge = if note.is_endnote {
+                    format!("[E{}]", note.id)
+                } else {
+                    format!("[{}]", note.id)
+                };
+                notes_section = notes_section.child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(
+                            text(badge)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(base.primary)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            text(note.text.clone())
+                                .text_size(px(12.0))
+                                .text_color(base.fg_secondary)
+                                .flex_1(),
+                        ),
+                );
+            }
+            doc_col = doc_col.child(notes_section);
+        }
+    }
+
+    if let OfficeFormatSummary::Docx(summary) = &doc.summary
+        && (summary.footer_text.is_some() || summary.has_page_numbers)
+    {
+        let mut ftr_parts = Vec::new();
+        if let Some(ft) = summary
+            .footer_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ftr_parts.push(ft.to_owned());
+        }
+        if summary.has_page_numbers {
+            ftr_parts.push(
+                locale
+                    .tr("Page 1 / N", "第 1 页 / 共 N 页", "第 1 頁 / 共 N 頁")
+                    .to_owned(),
+            );
+        }
+        doc_col = doc_col.child(
+            view()
+                .w_full()
+                .mt(px(8.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(theme.sub_well_bg)
+                .border_1()
+                .border_color(base.divider_border)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr("Footer", "页脚", "頁尾"))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(base.fg_muted),
+                )
+                .child(
+                    text(ftr_parts.join("  ·  "))
+                        .text_size(px(11.0))
+                        .text_color(base.fg_secondary)
+                        .text_center()
+                        .flex_1()
+                        .truncate(),
+                ),
+        );
     }
 
     view()
@@ -556,6 +761,7 @@ fn render_flow_paragraph_block(
     snap: &OfficeUiSnapshot,
     anchor: &str,
     para_text: &str,
+    col_width: f32,
     visual: FlowParagraphVisual<'_>,
     can_edit: bool,
     inline_edit_open: Signal<bool>,
@@ -717,16 +923,20 @@ fn render_flow_paragraph_block(
         para_text.to_owned()
     };
 
-    let resolved_fg = visual
-        .text_color
-        .and_then(|c| parse_docx_hex_color(c, base.dark))
-        .unwrap_or_else(|| {
-            if visual.heading_level.is_some() {
-                base.fg
-            } else {
-                vibex_nsh_ui::mix_hsla(base.fg, base.fg_secondary, 0.14)
-            }
-        });
+    let resolved_fg = if visual.hyperlink.is_some() {
+        base.primary
+    } else {
+        visual
+            .text_color
+            .and_then(|c| parse_docx_hex_color(c, base.dark))
+            .unwrap_or_else(|| {
+                if visual.heading_level.is_some() {
+                    base.fg
+                } else {
+                    vibex_nsh_ui::mix_hsla(base.fg, base.fg_secondary, 0.14)
+                }
+            })
+    };
 
     let mut label_el = text(display_str)
         .text_size(px(font_px))
@@ -746,7 +956,7 @@ fn render_flow_paragraph_block(
     if visual.italic {
         label_el = label_el.italic();
     }
-    if visual.underline {
+    if visual.underline || visual.hyperlink.is_some() {
         label_el = label_el.underline();
     }
     if visual.strikethrough {
@@ -760,12 +970,201 @@ fn render_flow_paragraph_block(
         .document
         .as_ref()
         .is_some_and(|d| d.access_mode.allows_in_place_save());
-    let enter_inline_on_click = is_selected && can_edit;
+    let has_no_images = visual.images.is_empty();
+    let enter_inline_on_click = is_selected && can_edit && has_no_images;
     let b_click = Arc::clone(&bridge);
+
+    let mut inner_col = view().flex_1().min_w(px(0.0)).flex_col().gap(px(6.0));
+    if !para_text.trim().is_empty() || visual.images.is_empty() {
+        let mut text_line = view()
+            .w_full()
+            .flex_row()
+            .items_start()
+            .gap(px(6.0))
+            .child(label_el);
+        for note_ref in visual.note_refs {
+            let ref_lbl = if note_ref.is_endnote {
+                format!("[E{}]", note_ref.id)
+            } else {
+                format!("[{}]", note_ref.id)
+            };
+            text_line = text_line.child(
+                view()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(theme.selection_wash)
+                    .flex_shrink_0()
+                    .child(
+                        text(ref_lbl)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .font_family(SharedString::from("monospace"))
+                            .text_color(base.primary),
+                    ),
+            );
+        }
+        inner_col = inner_col.child(text_line);
+    }
+
+    if let Some(href) = visual.hyperlink {
+        inner_col = inner_col.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    svg(icons::link())
+                        .size(px(11.0))
+                        .flex_shrink_0()
+                        .text_color(base.primary),
+                )
+                .child(
+                    text(href.to_owned())
+                        .text_size(px(10.5))
+                        .text_color(base.primary)
+                        .truncate(),
+                ),
+        );
+    }
+
+    if !visual.images.is_empty() {
+        let max_img_w = (col_width - 36.0).max(120.0);
+        for img in visual.images {
+            let raw_w = (img.width_pt as f32 * scale).max(36.0);
+            let raw_h = (img.height_pt as f32 * scale).max(24.0);
+            let fit_scale = (max_img_w / raw_w).min(1.0);
+            let disp_w = (raw_w * fit_scale).round();
+            let disp_h = (raw_h * fit_scale).round();
+            let caption = img
+                .alt_text
+                .as_deref()
+                .or(img.filename.as_deref())
+                .unwrap_or("Image");
+
+            let preview_el: AnyElement = if let Some(url) = img.preview_data_url.as_ref() {
+                let src = ImageSrc::from(url.clone()).size(Size {
+                    width: Points(disp_w),
+                    height: Points(disp_h),
+                });
+                view()
+                    .w(px(disp_w))
+                    .h(px(disp_h))
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme.paper_border)
+                    .child(image(src).w(px(disp_w)).h(px(disp_h)))
+                    .into_element()
+            } else {
+                view()
+                    .w(px(disp_w.min(340.0)))
+                    .h(px(disp_h.clamp(64.0, 180.0)))
+                    .rounded(px(8.0))
+                    .bg(theme.sub_well_bg)
+                    .border_1()
+                    .border_color(base.card_border)
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .child(
+                        svg(icons::file_text())
+                            .size(px(18.0))
+                            .text_color(base.fg_muted),
+                    )
+                    .child(
+                        text(format!("{caption} ({}×{} pt)", img.width_pt, img.height_pt))
+                            .text_size(px(11.0))
+                            .text_color(base.fg_secondary),
+                    )
+                    .into_element()
+            };
+
+            let mut img_wrap = view()
+                .w_full()
+                .flex_col()
+                .items_center()
+                .gap(px(5.0))
+                .child(preview_el);
+
+            if is_selected && can_edit {
+                let img_idx = img.image_index;
+                let cur_w = img.width_pt;
+                let mut img_bar = view()
+                    .p(px(2.5))
+                    .rounded(px(8.0))
+                    .bg(theme.sub_well_bg)
+                    .border_1()
+                    .border_color(base.divider_border)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        text(format!("{}×{} pt", img.width_pt, img.height_pt))
+                            .text_size(px(10.0))
+                            .font_family(SharedString::from("monospace"))
+                            .text_color(base.fg_muted)
+                            .px(px(4.0)),
+                    );
+
+                for (lbl, target_w) in [
+                    ("−", cur_w.saturating_sub(40).max(48)),
+                    ("180pt", 180),
+                    ("280pt", 280),
+                    ("400pt", 400),
+                    ("+", cur_w.saturating_add(40).min(520)),
+                ] {
+                    let b_rsz = Arc::clone(&bridge);
+                    let a_rsz = anchor.to_owned();
+                    img_bar = img_bar.child(mini_bar_btn(
+                        lbl,
+                        None,
+                        cur_w.abs_diff(target_w) <= 6 && lbl.ends_with("pt"),
+                        theme,
+                        move || {
+                            b_rsz.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::DocxResizeImage {
+                                    paragraph_anchor: a_rsz.clone(),
+                                    image_index: img_idx,
+                                    width_pt: Some(target_w),
+                                    height_pt: None,
+                                    delete: false,
+                                },
+                            ]));
+                        },
+                    ));
+                }
+
+                let b_rm = Arc::clone(&bridge);
+                let a_rm = anchor.to_owned();
+                img_bar = img_bar.child(mini_bar_btn(
+                    locale.tr("Remove", "删除图片", "刪除圖片"),
+                    Some(icons::trash()),
+                    false,
+                    theme,
+                    move || {
+                        b_rm.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::DocxResizeImage {
+                                paragraph_anchor: a_rm.clone(),
+                                image_index: img_idx,
+                                width_pt: None,
+                                height_pt: None,
+                                delete: true,
+                            },
+                        ]));
+                    },
+                ));
+                img_wrap = img_wrap.child(img_bar);
+            }
+
+            inner_col = inner_col.child(img_wrap);
+        }
+    }
 
     let mut row = view()
         .on_press(move |e: &PressEvent| {
-            if can_edit && (enter_inline_on_click || e.clicks >= 2) {
+            if can_edit && (enter_inline_on_click || (e.clicks >= 2 && has_no_images)) {
                 if !is_selected {
                     b_click.send(OfficeUiCommand::SelectAnchor {
                         anchor: a_press.clone(),
@@ -804,7 +1203,7 @@ fn render_flow_paragraph_block(
         .flex_row()
         .items_start()
         .gap(px(8.0))
-        .child(label_el);
+        .child(inner_col);
 
     if has_pending {
         row = row.child(flow_review_badge("P", base.primary, base.primary_fg));
@@ -853,6 +1252,8 @@ fn render_flow_table_block(
     can_edit: bool,
     inline_edit_open: Signal<bool>,
     inline_edit_draft: Signal<String>,
+    dock_popover: Signal<OfficeDockPopover>,
+    table_style_target: Signal<Option<(String, usize, usize)>>,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     pending_reveal: Option<(u64, &str)>,
@@ -876,27 +1277,26 @@ fn render_flow_table_block(
         })
     });
 
-    let selected_cell: Option<(&str, bool, Option<usize>)> =
-        snap.selection.as_ref().and_then(|sel| {
-            if sel.anchor == table_anchor {
-                return Some((sel.anchor.as_str(), false, None));
-            }
-            for (r_idx, row) in rows.iter().enumerate() {
-                for (c_idx, cell) in row.iter().enumerate() {
-                    let fallback = format!("{table_anchor}:r{r_idx}c{c_idx}");
-                    if cell.para_anchor.as_deref() == Some(sel.anchor.as_str())
-                        || sel.anchor == fallback
-                    {
-                        return Some((
-                            sel.anchor.as_str(),
-                            cell.para_anchor.is_some(),
-                            Some(r_idx),
-                        ));
-                    }
+    let selected_cell = snap.selection.as_ref().and_then(|sel| {
+        if sel.anchor == table_anchor {
+            return Some((sel.anchor.as_str(), false, None));
+        }
+        for (r_idx, row) in rows.iter().enumerate() {
+            for (c_idx, cell) in row.iter().enumerate() {
+                let fallback = format!("{table_anchor}:r{r_idx}c{c_idx}");
+                if cell.para_anchor.as_deref() == Some(sel.anchor.as_str())
+                    || sel.anchor == fallback
+                {
+                    return Some((
+                        sel.anchor.as_str(),
+                        cell.para_anchor.is_some(),
+                        Some((r_idx, c_idx)),
+                    ));
                 }
             }
-            None
-        });
+        }
+        None
+    });
 
     let mut wrapper = attach_reveal_if_targeted(
         view().w_full().py(px(8.0)).relative(),
@@ -946,26 +1346,38 @@ fn render_flow_table_block(
             let cell_inline_editing =
                 cell_selected && can_edit && cell_has_para && inline_edit_open.get();
 
+            let authored_fill = cell
+                .fill_color
+                .as_deref()
+                .and_then(|hex| resolve_docx_table_fill_bg(hex, base.dark));
             let cell_bg = if cell_selected {
                 theme.selection_wash
             } else if cell_pending {
                 theme.proposal_wash
+            } else if let Some(fill) = authored_fill {
+                fill
             } else {
                 rgba(0x00000000).into()
             };
 
-            let mut cell_container =
-                view()
-                    .flex_1()
-                    .min_w(px(72.0))
-                    .bg(cell_bg)
-                    .border_color(if cell_selected {
-                        base.primary
-                    } else {
-                        base.divider_border
-                    });
-            if c_idx > 0 {
+            let span = cell.col_span.max(1);
+            let border_is_none = cell.border_preset.as_deref() == Some("none");
+            let is_vmerge_continue = cell.v_merge.as_deref() == Some("continue");
+
+            let mut cell_container = view()
+                .flex_1()
+                .min_w(px(72.0 * f32::from(span)))
+                .bg(cell_bg)
+                .border_color(if cell_selected {
+                    base.primary
+                } else {
+                    base.divider_border
+                });
+            if c_idx > 0 && !border_is_none {
                 cell_container = cell_container.border_l_1();
+            }
+            if cell.border_preset.as_deref() == Some("bottom") {
+                cell_container = cell_container.border_b_1();
             }
 
             if cell_inline_editing {
@@ -1056,6 +1468,11 @@ fn render_flow_table_block(
                 let b_cell = Arc::clone(&bridge);
                 let open_inline_now = cell_selected && can_edit && cell_has_para;
 
+                let cell_display_text = if is_vmerge_continue && cell.text.trim().is_empty() {
+                    "↑".to_owned()
+                } else {
+                    cell.text.clone()
+                };
                 let mut inner_row = view()
                     .on_press(move |e: &PressEvent| {
                         if can_edit && cell_has_para && (open_inline_now || e.clicks >= 2) {
@@ -1094,20 +1511,32 @@ fn render_flow_table_block(
                     .justify_between()
                     .gap(px(6.0))
                     .child(
-                        text(cell.text.clone())
+                        text(cell_display_text)
                             .text_size(px(12.5 * scale))
                             .font_weight(if is_header_row || cell.bold {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(if is_header_row {
+                            .text_color(if is_vmerge_continue {
+                                base.fg_muted
+                            } else if is_header_row {
                                 base.fg
                             } else {
                                 base.fg_secondary
                             })
                             .flex_1(),
                     );
+
+                if span > 1 {
+                    inner_row = inner_row.child(
+                        text(format!("×{span}"))
+                            .text_size(px(9.5))
+                            .font_family(SharedString::from("monospace"))
+                            .text_color(base.fg_muted)
+                            .flex_shrink_0(),
+                    );
+                }
 
                 if cell_pending {
                     inner_row =
@@ -1131,7 +1560,8 @@ fn render_flow_table_block(
     wrapper = wrapper.child(table_card);
 
     // Zero-shift floating table action bar anchored above the table's top-right edge!
-    if let Some((sel_anchor, has_editable_para, active_row_idx)) = selected_cell {
+    if let Some((sel_anchor, has_editable_para, active_coords)) = selected_cell {
+        let active_row_idx = active_coords.map(|(r, _)| r);
         let sel_raw = snap
             .selection
             .as_ref()
@@ -1155,7 +1585,7 @@ fn render_flow_table_block(
             if has_editable_para {
                 let seed = sel_raw;
                 bar = bar.child(mini_bar_btn(
-                    locale.tr("Edit cell", "编辑单元格", "編輯儲存格"),
+                    locale.tr("Edit", "编辑", "編輯"),
                     Some(icons::pencil()),
                     inline_edit_open.get(),
                     theme,
@@ -1172,7 +1602,7 @@ fn render_flow_table_block(
             let b_add_row = Arc::clone(&bridge);
             let t_add = table_anchor.to_owned();
             bar = bar.child(mini_bar_btn(
-                locale.tr("+ Row", "+ 插一行", "+ 插一列"),
+                locale.tr("+ Row", "+ 行", "+ 列"),
                 Some(icons::plus()),
                 false,
                 theme,
@@ -1190,7 +1620,7 @@ fn render_flow_table_block(
             let b_add_col = Arc::clone(&bridge);
             let t_add_col = table_anchor.to_owned();
             bar = bar.child(mini_bar_btn(
-                locale.tr("+ Col", "+ 插一列", "+ 插一欄"),
+                locale.tr("+ Col", "+ 列", "+ 欄"),
                 Some(icons::plus()),
                 false,
                 theme,
@@ -1204,13 +1634,97 @@ fn render_flow_table_block(
                 },
             ));
 
+            if let Some((r_sel, c_sel)) = active_coords
+                && let Some(cell_obj) = rows.get(r_sel).and_then(|r| r.get(c_sel))
+            {
+                let row_len = rows[r_sel].len();
+                if c_sel + 1 < row_len {
+                    let b_mr = Arc::clone(&bridge);
+                    let t_mr = table_anchor.to_owned();
+                    bar = bar.child(mini_bar_btn(
+                        locale.tr("Merge →", "合并右格", "合併右格"),
+                        None,
+                        false,
+                        theme,
+                        move || {
+                            b_mr.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::DocxMergeTableCells {
+                                    table_anchor: t_mr.clone(),
+                                    row_index: r_sel,
+                                    col_index: c_sel,
+                                    direction: "right".to_owned(),
+                                },
+                            ]));
+                        },
+                    ));
+                }
+                if r_sel + 1 < rows.len() {
+                    let b_md = Arc::clone(&bridge);
+                    let t_md = table_anchor.to_owned();
+                    bar = bar.child(mini_bar_btn(
+                        locale.tr("Merge ↓", "合并下格", "合併下格"),
+                        None,
+                        false,
+                        theme,
+                        move || {
+                            b_md.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::DocxMergeTableCells {
+                                    table_anchor: t_md.clone(),
+                                    row_index: r_sel,
+                                    col_index: c_sel,
+                                    direction: "down".to_owned(),
+                                },
+                            ]));
+                        },
+                    ));
+                }
+                if cell_obj.col_span > 1 || cell_obj.v_merge.as_deref() == Some("restart") {
+                    let b_sp = Arc::clone(&bridge);
+                    let t_sp = table_anchor.to_owned();
+                    bar = bar.child(mini_bar_btn(
+                        locale.tr("Split", "拆分", "分割"),
+                        None,
+                        false,
+                        theme,
+                        move || {
+                            b_sp.send(OfficeUiCommand::ApplyEdits(vec![
+                                OfficeEditOperation::DocxSplitTableCell {
+                                    table_anchor: t_sp.clone(),
+                                    row_index: r_sel,
+                                    col_index: c_sel,
+                                },
+                            ]));
+                        },
+                    ));
+                }
+                let t_style = table_anchor.to_owned();
+                bar = bar.child(mini_bar_btn(
+                    locale.tr("Style ▾", "底色/边框 ▾", "底色/框線 ▾"),
+                    Some(icons::palette()),
+                    dock_popover.get() == OfficeDockPopover::DocxTableStyle,
+                    theme,
+                    move || {
+                        table_style_target.set(Some((t_style.clone(), r_sel, c_sel)));
+                        ai_popover_open.set(false);
+                        note_popover_open.set(false);
+                        let next =
+                            if dock_popover.get_untracked() == OfficeDockPopover::DocxTableStyle {
+                                OfficeDockPopover::None
+                            } else {
+                                OfficeDockPopover::DocxTableStyle
+                            };
+                        dock_popover.set(next);
+                    },
+                ));
+            }
+
             if rows.len() > 1
                 && let Some(r_del) = active_row_idx
             {
                 let b_del_row = Arc::clone(&bridge);
                 let t_del = table_anchor.to_owned();
                 bar = bar.child(mini_bar_btn(
-                    locale.tr("Delete row", "删当前行", "刪目前列"),
+                    locale.tr("Del row", "删行", "刪列"),
                     Some(icons::trash()),
                     false,
                     theme,
@@ -1232,7 +1746,7 @@ fn render_flow_table_block(
                 let t_del_col = table_anchor.to_owned();
                 let last_col = col_count - 1;
                 bar = bar.child(mini_bar_btn(
-                    locale.tr("Del col", "删末列", "刪末欄"),
+                    locale.tr("Del col", "删列", "刪欄"),
                     None,
                     false,
                     theme,

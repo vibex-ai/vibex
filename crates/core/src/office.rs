@@ -192,6 +192,18 @@ pub struct OfficeDocxSummary {
     pub footnotes: usize,
     pub endnotes: usize,
     pub content_controls: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_orientation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer_text: Option<String>,
+    #[serde(default)]
+    pub has_page_numbers: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,8 +342,39 @@ pub struct OfficeDocxTableCell {
     pub text: String,
     #[serde(default)]
     pub bold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_preset: Option<String>,
+    #[serde(default)]
+    pub col_span: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v_merge: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficeDocxInlineImage {
+    pub image_index: usize,
+    pub width_pt: u16,
+    pub height_pt: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficeDocxNoteItem {
+    pub id: u32,
+    pub is_endnote: bool,
+    pub text: String,
+}
+
+#[allow(clippy::large_enum_variant)] // Most DOCX flow blocks are Paragraph; boxing adds per-paragraph heap indirection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OfficeDocxFlowBlock {
@@ -366,6 +409,12 @@ pub enum OfficeDocxFlowBlock {
         line_spacing_pct: Option<u16>,
         #[serde(default)]
         indent_level: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hyperlink: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<OfficeDocxInlineImage>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        note_refs: Vec<OfficeDocxNoteItem>,
     },
     Table {
         anchor: String,
@@ -382,6 +431,8 @@ pub struct OfficeOutlinePage {
     pub total_items: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub docx_blocks: Vec<OfficeDocxFlowBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docx_notes: Vec<OfficeDocxNoteItem>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -722,6 +773,94 @@ pub enum OfficeEditOperation {
     },
     DocxInsertPageBreak {
         after_anchor: String,
+    },
+    DocxInsertImage {
+        after_anchor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt_text: Option<String>,
+    },
+    DocxResizeImage {
+        paragraph_anchor: String,
+        #[serde(default)]
+        image_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height_pt: Option<u16>,
+        #[serde(default)]
+        delete: bool,
+    },
+    DocxMergeTableCells {
+        table_anchor: String,
+        row_index: usize,
+        col_index: usize,
+        #[serde(default)]
+        direction: String,
+    },
+    DocxSplitTableCell {
+        table_anchor: String,
+        row_index: usize,
+        col_index: usize,
+    },
+    DocxStyleTableCell {
+        table_anchor: String,
+        row_index: usize,
+        col_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fill_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        border_preset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        border_color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    DocxSetHeaderFooter {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        footer_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_page_numbers: Option<bool>,
+    },
+    DocxAddFootnote {
+        anchor: String,
+        text: String,
+        #[serde(default)]
+        is_endnote: bool,
+    },
+    DocxSetPageSetup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orientation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_size: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        margin_preset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        margin_top_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        margin_bottom_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        margin_left_pt: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        margin_right_pt: Option<u16>,
+    },
+    DocxSetParagraphHyperlink {
+        anchor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_text: Option<String>,
     },
     XlsxSetCellInput {
         sheet_index: usize,

@@ -71,9 +71,9 @@ use crate::{
     },
     review_drawer::render_review_drawer,
     status_bar::{
-        XlsxDataToolPopoverState, XlsxFilterCheckedDraft, XlsxFilterPopoverState,
-        XlsxHyperlinkPopoverState, active_xlsx_range_a1, render_bottom_floating_dock,
-        render_dock_popover_overlay,
+        DocxAuthorToolPopoverState, XlsxDataToolPopoverState, XlsxFilterCheckedDraft,
+        XlsxFilterPopoverState, XlsxHyperlinkPopoverState, active_xlsx_range_a1,
+        render_bottom_floating_dock, render_dock_popover_overlay,
     },
     toolbar::render_toolbar,
     xlsx_grid::{PendingXlsxCut, render_persistent_xlsx_stage},
@@ -244,6 +244,20 @@ fn mount_office_workbench_tree(
         chart_kind: signal(SharedString::from("column")),
         chart_title_draft: signal(String::new()),
     };
+    let docx_tool_state = DocxAuthorToolPopoverState {
+        image_path_draft: signal(String::new()),
+        image_alt_draft: signal(String::new()),
+        image_width_pt: signal(260_u16),
+        hyperlink_url_draft: signal(String::new()),
+        hyperlink_label_draft: signal(String::new()),
+        footnote_is_endnote: signal(false),
+        footnote_text_draft: signal(String::new()),
+        header_text_draft: signal(String::new()),
+        footer_text_draft: signal(String::new()),
+        footer_page_numbers: signal(true),
+        table_style_target: signal(None::<(String, usize, usize)>),
+        table_style_scope: signal(SharedString::from("cell")),
+    };
     let format_painter_source = signal(None::<(usize, String)>);
     let present_elapsed_secs = signal(0_u64);
     let present_notes_open = signal(false);
@@ -330,6 +344,10 @@ fn mount_office_workbench_tree(
                     | OfficeDockPopover::XlsxComment
                     | OfficeDockPopover::XlsxDataValidation
                     | OfficeDockPopover::XlsxInsertChart
+                    | OfficeDockPopover::DocxInsertImage
+                    | OfficeDockPopover::DocxHyperlink
+                    | OfficeDockPopover::DocxFootnote
+                    | OfficeDockPopover::DocxPageSetup
             )
     };
 
@@ -1437,6 +1455,7 @@ fn mount_office_workbench_tree(
                         pending_xlsx_cut,
                         format_painter_source,
                         dock_popover,
+                        docx_tool_state.table_style_target,
                         data_tool_state.comment_draft,
                         notes_editing,
                         notes_draft,
@@ -1508,6 +1527,7 @@ fn mount_office_workbench_tree(
                             filter_popover_state,
                             hyperlink_popover_state,
                             data_tool_state,
+                            docx_tool_state,
                             theme,
                             Arc::clone(&b_islands),
                         ));
@@ -1539,6 +1559,7 @@ fn mount_office_workbench_tree(
                         theme,
                         dock_popover,
                         filter_popover_state,
+                        docx_tool_state,
                         format_painter_source,
                         ai_popover_open,
                         note_popover_open,
@@ -1620,6 +1641,7 @@ fn render_persistent_stage_by_key(
     pending_xlsx_cut: Signal<Option<PendingXlsxCut>>,
     format_painter_source: Signal<Option<(usize, String)>>,
     dock_popover: Signal<OfficeDockPopover>,
+    table_style_target: Signal<Option<(String, usize, usize)>>,
     comment_draft: Signal<String>,
     notes_editing: Signal<bool>,
     notes_draft: Signal<String>,
@@ -1634,6 +1656,8 @@ fn render_persistent_stage_by_key(
             effective_snap,
             inline_edit_open,
             inline_edit_draft,
+            dock_popover,
+            table_style_target,
             ai_popover_open,
             note_popover_open,
             bridge,
@@ -2110,6 +2134,12 @@ mod tests {
                 footnotes: 0,
                 endnotes: 0,
                 content_controls: 0,
+                page_orientation: Some("portrait".to_owned()),
+                page_size_name: Some("A4".to_owned()),
+                margin_preset: Some("normal".to_owned()),
+                header_text: None,
+                footer_text: None,
+                has_page_numbers: false,
             }),
             proposals: Vec::new(),
             font_substitutions: Vec::new(),
@@ -2158,6 +2188,12 @@ mod tests {
                 footnotes: 0,
                 endnotes: 0,
                 content_controls: 2,
+                page_orientation: Some("portrait".to_owned()),
+                page_size_name: Some("A4".to_owned()),
+                margin_preset: Some("normal".to_owned()),
+                header_text: None,
+                footer_text: None,
+                has_page_numbers: false,
             }),
             proposals: vec![
                 OfficeProposalSummary {
@@ -2459,6 +2495,9 @@ mod tests {
                 font_size_pt: Some(18),
                 line_spacing_pct: None,
                 indent_level: 0,
+                hyperlink: Some("https://vibex.dev".to_owned()),
+                images: Vec::new(),
+                note_refs: Vec::new(),
             },
             vibex_core::OfficeDocxFlowBlock::Table {
                 anchor: "t0".to_owned(),
@@ -2466,6 +2505,10 @@ mod tests {
                     para_anchor: None,
                     text: "Q1 预算".to_owned(),
                     bold: false,
+                    fill_color: Some("#DBEAFE".to_owned()),
+                    border_preset: Some("all".to_owned()),
+                    col_span: 2,
+                    v_merge: None,
                 }]],
             },
         ];

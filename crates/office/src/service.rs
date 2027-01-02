@@ -8,15 +8,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, oneshot};
 use vibex_core::{
     ApplyOfficeEditsRequest, CreateOfficeDocumentRequest, DecideOfficeProposalRequest,
     DiffOfficeGitFileRequest, ExportOfficeArtifactRequest, OFFICE_MAX_ACTIVE_SESSIONS,
     OFFICE_MAX_OOXML_SOURCE_BYTES, OFFICE_SESSION_IDLE_TTL_SECS, OfficeDocumentSnapshot,
-    OfficeEditOutcome, OfficeExportFormat, OfficeExportReceipt, OfficeGitDiffSummary,
-    OfficeMetafilePayload, OfficeOutlinePage, OfficeProposalDiffRender, OfficeProposalId,
-    OfficeProposalSummary, OfficeReadContentRequest, OfficeReadContentResponse,
+    OfficeEditOperation, OfficeEditOutcome, OfficeExportFormat, OfficeExportReceipt,
+    OfficeGitDiffSummary, OfficeMetafilePayload, OfficeOutlinePage, OfficeProposalDiffRender,
+    OfficeProposalId, OfficeProposalSummary, OfficeReadContentRequest, OfficeReadContentResponse,
     OfficeRenderedImage, OfficeSaveReceipt, OfficeSearchPage, OfficeSessionId, OfficeSheetViewport,
     OfficeVerifyReport, OpenOfficeSessionRequest, ProposeOfficeEditsRequest,
     ReadOfficeMetafileRequest, ReadOfficeOutlineRequest, ReadXlsxViewportRequest,
@@ -807,7 +808,63 @@ impl ServiceActorState {
         managed.session.verify_session_or_proposal(proposal_id)
     }
 
-    fn apply_edits(&mut self, req: ApplyOfficeEditsRequest) -> VibexResult<OfficeEditOutcome> {
+    fn materialize_edit_operations(
+        &self,
+        session_id: &OfficeSessionId,
+        operations: &mut [OfficeEditOperation],
+    ) -> VibexResult<()> {
+        let needs_roots = operations.iter().any(|op| {
+            matches!(
+                op,
+                OfficeEditOperation::DocxInsertImage {
+                    image_path: Some(_),
+                    data_base64: None,
+                    ..
+                }
+            )
+        });
+        if !needs_roots {
+            return Ok(());
+        }
+        let session_ws = self
+            .sessions
+            .get(session_id)
+            .and_then(|m| m.session.workspace_id().cloned());
+        let allowed_roots = self.effective_roots(session_ws.as_ref(), None)?;
+        const MAX_IMAGE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+        for op in operations {
+            if let OfficeEditOperation::DocxInsertImage {
+                image_path: Some(raw_path),
+                data_base64,
+                mime_type,
+                alt_text,
+                ..
+            } = op
+                && data_base64.is_none()
+            {
+                let resolved = resolve_confined_office_path(&allowed_roots, raw_path, false)?;
+                let bytes = read_office_source_file(&resolved, MAX_IMAGE_SOURCE_BYTES)?;
+                let (detected_mime, _) =
+                    crate::docx::sniff_image_bytes(&bytes).ok_or_else(|| {
+                        VibexError::validation(
+                            office_codes::EDIT_REFUSED,
+                            "Selected file is not a supported PNG, JPEG, GIF, WebP, or BMP image",
+                        )
+                    })?;
+                *data_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
+                *mime_type = Some(detected_mime.to_owned());
+                if alt_text.is_none()
+                    && let Some(stem) = resolved.file_stem().and_then(|s| s.to_str())
+                {
+                    *alt_text = Some(stem.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_edits(&mut self, mut req: ApplyOfficeEditsRequest) -> VibexResult<OfficeEditOutcome> {
+        self.materialize_edit_operations(&req.session_id, &mut req.edit.operations)?;
         let managed = get_managed_mut(self, &req.session_id)?;
         let outcome = managed.session.apply_edits(&req.edit)?;
         if outcome.applied {
@@ -819,8 +876,9 @@ impl ServiceActorState {
 
     fn propose_edits(
         &mut self,
-        req: ProposeOfficeEditsRequest,
+        mut req: ProposeOfficeEditsRequest,
     ) -> VibexResult<OfficeProposalSummary> {
+        self.materialize_edit_operations(&req.session_id, &mut req.edit.operations)?;
         let managed = get_managed_mut(self, &req.session_id)?;
         let summary = managed
             .session
