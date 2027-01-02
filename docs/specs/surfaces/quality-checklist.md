@@ -115,9 +115,10 @@ Add tests or headless UI coverage for:
    for foreground/muted text, `>= 3.0:1` for status/destructive accents).
    Desktop and shared UI crates must not introduce `IconName::Delete`, trailing
    ellipses (`…` / `...`) on button or menu command labels, raw `rgb`/`rgba`/`hsla`
-   color literals outside audited budgets, or new `app_source()` substring
-   assertions (cover layout, wheel, focus, and state invariants with real GPUI
-   behavioral tests instead).
+   color literals outside audited budgets, direct `.activate_window()`/`.remove_window()`
+   calls outside audited deferral/lifecycle allowlists, or new `app_source()`
+   substring assertions (cover layout, wheel, focus, and state invariants with
+   real GPUI behavioral tests instead).
 2. **Offline scenario playback (`VIBEX_FAKE_AGENT=1`)**: launches or refreshes
    the zero-network `Fake Agent (Dev)` (`vibex-desktop --fake-acp-agent`) so
    agents and contributors can deterministically exercise `/help`, `/basic`,
