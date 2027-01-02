@@ -254,6 +254,10 @@ pub struct LiveActivitySessionInput {
     /// Per-session plan progress (available for active and cached/prefetched
     /// background sessions).
     pub plan: Option<PlanView>,
+    /// Number of active background tasks / subagents running on this session.
+    pub background_task_count: usize,
+    /// Concise localized summary of active background tasks / subagents.
+    pub background_task_detail: Option<String>,
     /// Suppresses Live Update COMPLETED / FAILED terminal cards when the latest
     /// turn was a silent Bot turn (`[[QUIET]]`, `vibex_bot_noop`) or a hidden
     /// system-continuation Bot turn.
@@ -455,7 +459,9 @@ impl LiveActivityTracker {
                 || session.pending.is_some()
                 || session.question.is_some()
                 || (is_active_session && (active_has_pending || active_has_question));
-            let is_running = !is_waiting && session.state == SessionState::Running;
+            let is_running = !is_waiting
+                && (session.state == SessionState::Running
+                    || (session.state == SessionState::Idle && session.background_task_count > 0));
 
             if is_waiting {
                 current_active_ids.insert(session.id.clone());
@@ -855,18 +861,30 @@ impl LiveActivityTracker {
             None
         };
 
+        let background_detail = lead
+            .background_task_detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty());
         let lead_detail = if let Some(app) = &approval {
             if !app.summary.is_empty() {
                 app.summary.clone()
             } else {
                 app.title.clone()
             }
+        } else if lead.state == SessionState::Idle
+            && lead.background_task_count > 0
+            && let Some(detail) = background_detail
+        {
+            detail.to_owned()
         } else if let Some(p) = &plan {
             p.current_text.clone().unwrap_or_default()
         } else {
             lead.summary_detail
                 .as_deref()
                 .map(str::trim)
+                .filter(|detail| !detail.is_empty())
+                .or(background_detail)
                 .unwrap_or("")
                 .to_owned()
         };
@@ -2435,6 +2453,8 @@ mod tests {
             pending: None,
             question: None,
             plan: None,
+            background_task_count: 0,
+            background_task_detail: None,
             suppress_terminal_card: false,
         }
     }
@@ -3146,5 +3166,68 @@ mod tests {
                 .as_ref()
                 .is_some_and(|data| data.bytes().starts_with(b"\x89PNG\r\n\x1a\n"))
         );
+    }
+
+    #[test]
+    fn idle_session_with_active_background_tasks_stays_running_on_live_activity_until_finished() {
+        let mut tracker = LiveActivityTracker::default();
+
+        // 1. Main turn starts running.
+        let mut input = base_input(105_000);
+        input.sessions = vec![sample_session(
+            "s1",
+            "Refactor ACP",
+            "opencode",
+            SessionState::Running,
+        )];
+        let snap1 = tracker.evaluate(&input);
+        assert_eq!(snap1.phase, "running");
+        assert_eq!(snap1.running_count, 1);
+        let started_anchor = snap1.started_at_ms;
+
+        // 2. Main turn ends (`Idle`) while two background subagents continue running.
+        let mut bg = sample_session("s1", "Refactor ACP", "opencode", SessionState::Idle);
+        bg.background_task_count = 2;
+        bg.background_task_detail = Some("2 个后台任务 · Review diff".to_owned());
+        bg.plan = Some(PlanView {
+            title: "Plan".to_owned(),
+            steps: vec![PlanStepView {
+                title: "Initial step".to_owned(),
+                state: PlanStepState::Completed,
+            }],
+            completed: 1,
+            current: 0,
+        });
+        let mut input2 = base_input(120_000);
+        input2.sessions = vec![bg];
+        let snap2 = tracker.evaluate(&input2);
+        assert_eq!(snap2.phase, "running");
+        assert_eq!(snap2.running_count, 1);
+        assert_eq!(snap2.started_at_ms, started_anchor);
+        assert_eq!(snap2.lead_detail, "2 个后台任务 · Review diff");
+
+        // 3. Once the last background subagent completes, transition to the completed card.
+        let mut done = sample_session("s1", "Refactor ACP", "opencode", SessionState::Idle);
+        done.summary_detail = Some("All subagents finished".to_owned());
+        let mut input3 = base_input(150_000);
+        input3.sessions = vec![done];
+        let snap3 = tracker.evaluate(&input3);
+        assert_eq!(snap3.phase, "completed");
+        assert_eq!(snap3.lead_detail, "All subagents finished");
+    }
+
+    #[test]
+    fn failed_session_is_not_masked_by_background_task_count() {
+        let mut tracker = LiveActivityTracker::default();
+        let mut failed = sample_session("s1", "Broken run", "codex", SessionState::Failed);
+        failed.background_task_count = 1;
+        failed.background_task_detail = Some("后台工作：Subagent".to_owned());
+        failed.summary_detail = Some("Process exited".to_owned());
+        let mut input = base_input(105_000);
+        input.sessions = vec![failed];
+
+        let snap = tracker.evaluate(&input);
+        assert_eq!(snap.phase, "failed");
+        assert_eq!(snap.lead_detail, "Process exited");
     }
 }

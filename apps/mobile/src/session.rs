@@ -488,6 +488,8 @@ struct BackgroundLiveMeta {
     pending: Option<PendingPermission>,
     question: Option<PendingQuestion>,
     plan: Option<PlanView>,
+    background_task_count: usize,
+    background_task_detail: Option<String>,
     running_detail: Option<String>,
     failed_detail: Option<String>,
     completed_detail: Option<String>,
@@ -4804,11 +4806,15 @@ impl SessionService {
             let optimistic = service.optimistically_resolved_requests.borrow();
             let (pending, question) = extract_pending_from_items(&sid, &page.items, &optimistic);
             drop(optimistic);
+            let (background_task_count, background_task_detail) =
+                background_tasks_live_summary(&page.items);
             let meta = BackgroundLiveMeta {
                 fetched_at_ms: unix_timestamp_ms(),
                 pending,
                 question,
                 plan: plan_view(&page.items),
+                background_task_count,
+                background_task_detail,
                 running_detail: extract_running_action_detail(&page.items),
                 failed_detail: extract_summary_detail_from_items(&page.items, true),
                 completed_detail: extract_summary_detail_from_items(&page.items, false),
@@ -4824,9 +4830,21 @@ impl SessionService {
     }
 
     /// Returns `true` when any tracked workspace or Bot session is currently
-    /// running or waiting for input, meaning Live Updates / Fluid Cloud is active.
+    /// running, waiting for input, or still running background tasks/subagents,
+    /// meaning Live Updates / Fluid Cloud is active.
     fn has_active_live_sessions(&self) -> bool {
-        if self.pending.get_untracked().is_some() || self.question.get_untracked().is_some() {
+        if self.pending.get_untracked().is_some()
+            || self.question.get_untracked().is_some()
+            || !self.background_tasks.with_untracked(Vec::is_empty)
+        {
+            return true;
+        }
+        if self
+            .bg_live_meta
+            .borrow()
+            .values()
+            .any(|meta| meta.background_task_count > 0)
+        {
             return true;
         }
         self.sessions.with_untracked(|sessions| {
@@ -7863,6 +7881,20 @@ impl SessionService {
                         .or_else(|| bg_meta.and_then(|meta| meta.plan.clone()))
                 };
 
+                let (background_task_count, background_task_detail) = active_items
+                    .or(cached_items)
+                    .map(background_tasks_live_summary)
+                    .unwrap_or_else(|| {
+                        bg_meta
+                            .map(|meta| {
+                                (
+                                    meta.background_task_count,
+                                    meta.background_task_detail.clone(),
+                                )
+                            })
+                            .unwrap_or((0, None))
+                    });
+
                 let summary_detail = match summary.state {
                     SessionState::Failed => active_items
                         .or(cached_items)
@@ -7920,6 +7952,8 @@ impl SessionService {
                     pending,
                     question,
                     plan,
+                    background_task_count,
+                    background_task_detail,
                     suppress_terminal_card,
                 }
             })
@@ -8034,6 +8068,13 @@ impl SessionService {
                     };
                 }
                 SessionState::Idle => {
+                    if !self.background_tasks.with_untracked(Vec::is_empty) {
+                        return CapsuleStatusSnapshot {
+                            state: "running",
+                            summary: title,
+                            session_id: Some(active.id.clone()),
+                        };
+                    }
                     if let Some(running) =
                         sessions.iter().find(|s| s.state == SessionState::Running)
                     {
@@ -11013,7 +11054,7 @@ impl SessionService {
                         ..TimelineEntry::default()
                     });
                 } else if self.show_generation_status.get_untracked() {
-                    let mut live = live_turn_entry(turn);
+                    let mut live = live_turn_entry(turn, &model.items);
                     if let Some(adopted) = adopted {
                         live.render_key = Some(adopted.live_key.clone());
                     }
@@ -22139,13 +22180,30 @@ fn extract_running_action_detail_for_locale(
                     ))
                 };
             }
-            TimelinePayload::Collaboration(_) => {
-                return Some(locale.text_filled(
-                    "Collaborating…",
-                    "协作处理中…",
-                    "協作處理中…",
-                    &[],
-                ));
+            TimelinePayload::Collaboration(collaboration) => {
+                // Background tasks belong to the background-work summary fallback
+                // below when no foreground step is actively running.
+                if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION {
+                    continue;
+                }
+                let name = collaboration
+                    .agent_label
+                    .as_deref()
+                    .map(|label| clean_inline_code_excerpt(label, 36))
+                    .filter(|label| !label.is_empty())
+                    .or_else(|| {
+                        let summary = clean_inline_code_excerpt(&collaboration.summary, 40);
+                        (!summary.is_empty()).then_some(summary)
+                    });
+                return Some(match name {
+                    Some(name) => locale.text_filled(
+                        "Subagent: {name}",
+                        "子代理：{name}",
+                        "子代理：{name}",
+                        &[("name", name)],
+                    ),
+                    None => locale.text_filled("Collaborating…", "协作处理中…", "協作處理中…", &[]),
+                });
             }
             TimelinePayload::ImageGeneration(_) => {
                 return Some(locale.text_filled(
@@ -22169,7 +22227,64 @@ fn extract_running_action_detail_for_locale(
             _ => {}
         }
     }
-    None
+    background_tasks_live_summary_for_locale(items, locale).1
+}
+
+fn background_tasks_live_summary(items: &[vibex_core::TimelineItem]) -> (usize, Option<String>) {
+    background_tasks_live_summary_for_locale(items, copy::language().locale())
+}
+
+fn background_tasks_live_summary_for_locale(
+    items: &[vibex_core::TimelineItem],
+    locale: vibex_ui::locale::Locale,
+) -> (usize, Option<String>) {
+    let active = vibex_desktop_model::active_collaborations(items)
+        .into_iter()
+        .filter(|task| task.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION)
+        .collect::<Vec<_>>();
+    let Some(latest) = active.last() else {
+        return (0, None);
+    };
+    let latest_name = {
+        let summary = clean_inline_code_excerpt(&latest.summary, 44);
+        if !summary.is_empty() {
+            summary
+        } else {
+            latest
+                .agent_label
+                .as_deref()
+                .map(|label| clean_inline_code_excerpt(label, 36))
+                .unwrap_or_default()
+        }
+    };
+    let count = active.len();
+    let detail = match (count, latest_name.is_empty()) {
+        (1, true) => locale.text_filled(
+            "Background work running",
+            "后台任务运行中",
+            "背景工作執行中",
+            &[],
+        ),
+        (1, false) => locale.text_filled(
+            "Background work: {name}",
+            "后台工作：{name}",
+            "背景工作：{name}",
+            &[("name", latest_name)],
+        ),
+        (_, true) => locale.text_filled(
+            "{count} background tasks running",
+            "{count} 个后台任务运行中",
+            "{count} 個背景任務執行中",
+            &[("count", count.to_string())],
+        ),
+        (_, false) => locale.text_filled(
+            "{count} background tasks · {name}",
+            "{count} 个后台任务 · {name}",
+            "{count} 個背景任務 · {name}",
+            &[("count", count.to_string()), ("name", latest_name)],
+        ),
+    };
+    (count, Some(detail))
 }
 
 /// Preserves already-loaded older items strictly below `page_items`'s oldest
@@ -24682,25 +24797,82 @@ fn turn_file_change(
     )
 }
 
+fn turn_wait_reason_text_for_locale(
+    reason: &vibex_desktop_model::TurnWaitReason,
+    locale: vibex_ui::locale::Locale,
+) -> String {
+    match reason {
+        vibex_desktop_model::TurnWaitReason::Approval { title } => title.clone(),
+        vibex_desktop_model::TurnWaitReason::Retry { title, detail } => {
+            let detail = detail.lines().next().unwrap_or_default().trim();
+            if detail.is_empty() {
+                title.clone()
+            } else {
+                format!("{title} · {detail}")
+            }
+        }
+        vibex_desktop_model::TurnWaitReason::Subagents { count: 1, latest } => locale.text_filled(
+            "Waiting on subagent: {name}",
+            "等待子代理：{name}",
+            "等待子代理：{name}",
+            &[("name", latest.clone())],
+        ),
+        vibex_desktop_model::TurnWaitReason::Subagents { count, latest } => locale.text_filled(
+            "Waiting on {count} subagents · {name}",
+            "等待 {count} 个子代理 · {name}",
+            "等待 {count} 個子代理 · {name}",
+            &[("count", count.to_string()), ("name", latest.clone())],
+        ),
+        vibex_desktop_model::TurnWaitReason::BackgroundTasks { count: 1, latest } => locale
+            .text_filled(
+                "Waiting on background work: {name}",
+                "等待后台工作：{name}",
+                "等待背景工作：{name}",
+                &[("name", latest.clone())],
+            ),
+        vibex_desktop_model::TurnWaitReason::BackgroundTasks { count, latest } => locale
+            .text_filled(
+                "Waiting on {count} background tasks · {name}",
+                "等待 {count} 个后台任务 · {name}",
+                "等待 {count} 個背景任務 · {name}",
+                &[("count", count.to_string()), ("name", latest.clone())],
+            ),
+        vibex_desktop_model::TurnWaitReason::Tool { title } => title.clone(),
+    }
+}
+
+fn is_background_task_timeline_row(row: &TimelineRow, items: &[vibex_core::TimelineItem]) -> bool {
+    row.kind == TimelineRowKind::Collaboration
+        && matches!(
+            row_payload(row, items),
+            Some(TimelinePayload::Collaboration(collaboration))
+                if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+        )
+}
+
 /// What a running turn is doing, as the desktop's own phases name it.
 ///
 /// The row at the foot of a live transcript says the turn's phase rather than
 /// one fixed word: a turn that is thinking, calling a tool and writing its
 /// answer are three different things to wait for, and a row that always said
 /// the same word said none of them.
-fn live_turn_phase(turn: &TimelineConversationTurn) -> &'static str {
+fn live_turn_phase_for_locale(
+    turn: &TimelineConversationTurn,
+    items: &[vibex_core::TimelineItem],
+    locale: vibex_ui::locale::Locale,
+) -> &'static str {
     if turn.pending_permission {
-        return copy::text("Waiting for approval", "等待确认", "等待確認");
+        return locale.text("Waiting for approval", "等待确认", "等待確認");
     }
-    // The newest row still streaming is what the turn is doing now; a turn with
-    // none has not started its first step yet.
+    // The newest foreground row still streaming is what the turn is doing now;
+    // background-task rows belong to `TurnWaitReason::BackgroundTasks`.
     let latest = turn
         .conclusion_row
         .iter()
         .chain(turn.process_rows.iter().rev())
-        .find(|row| row.streaming);
+        .find(|row| row.streaming && !is_background_task_timeline_row(row, items));
     match latest.map(|row| row.kind) {
-        Some(TimelineRowKind::AgentMessage) => copy::text("Generating", "生成中", "生成中"),
+        Some(TimelineRowKind::AgentMessage) => locale.text("Generating", "生成中", "生成中"),
         Some(
             TimelineRowKind::ToolCall
             | TimelineRowKind::Command
@@ -24708,25 +24880,43 @@ fn live_turn_phase(turn: &TimelineConversationTurn) -> &'static str {
             | TimelineRowKind::WebSearch
             | TimelineRowKind::Collaboration
             | TimelineRowKind::ImageGeneration,
-        ) => copy::text("Calling tool", "调用工具", "呼叫工具"),
-        Some(TimelineRowKind::Reasoning) => copy::text("Thinking", "思考中", "思考中"),
-        Some(_) | None if turn.live_status.is_some() => copy::text("Thinking", "思考中", "思考中"),
-        Some(_) | None => copy::text("Preparing", "准备中", "準備中"),
+        ) => locale.text("Calling tool", "调用工具", "呼叫工具"),
+        Some(TimelineRowKind::Reasoning) => locale.text("Thinking", "思考中", "思考中"),
+        Some(_) | None if turn.live_status.is_some() => locale.text("Thinking", "思考中", "思考中"),
+        Some(_) | None => locale.text("Preparing", "准备中", "準備中"),
     }
 }
 
-fn live_turn_entry(turn: &TimelineConversationTurn) -> TimelineEntry {
+fn live_turn_body_for_locale(
+    turn: &TimelineConversationTurn,
+    items: &[vibex_core::TimelineItem],
+    locale: vibex_ui::locale::Locale,
+) -> String {
+    if let Some(reason) = vibex_desktop_model::turn_wait_reason(turn, items, || {
+        vibex_desktop_model::active_collaborations(items)
+    }) && matches!(
+        reason,
+        vibex_desktop_model::TurnWaitReason::Subagents { .. }
+            | vibex_desktop_model::TurnWaitReason::BackgroundTasks { .. }
+            | vibex_desktop_model::TurnWaitReason::Retry { .. }
+    ) {
+        return turn_wait_reason_text_for_locale(&reason, locale);
+    }
+    match turn.live_status.as_deref().map(str::trim) {
+        Some(activity) if !activity.is_empty() => activity.to_owned(),
+        _ => format!("{}…", live_turn_phase_for_locale(turn, items, locale)),
+    }
+}
+
+fn live_turn_entry(
+    turn: &TimelineConversationTurn,
+    items: &[vibex_core::TimelineItem],
+) -> TimelineEntry {
     TimelineEntry {
         id: format!("turn-live:{}", turn.id),
         kind: EntryKind::Generating,
         title: copy::text("Agent", "Agent", "Agent").to_owned(),
-        // The runtime's own line while it has one, the phase otherwise: the
-        // row is the surface that says work is still arriving, so it closes
-        // the wording with the one ellipsis its indicator wears.
-        body: match turn.live_status.as_deref().map(str::trim) {
-            Some(activity) if !activity.is_empty() => activity.to_owned(),
-            _ => format!("{}…", live_turn_phase(turn)),
-        },
+        body: live_turn_body_for_locale(turn, items, copy::language().locale()),
         meta: String::new(),
         streaming: true,
         turn_id: turn.id.clone(),
@@ -38008,6 +38198,150 @@ mod background_send_reconciliation_tests {
         assert_eq!(projected[1].label, "");
         assert_eq!(projected[1].status, super::BackgroundTaskStatus::Started);
         assert_eq!(projected[1].started_at_ms, 2_000);
+    }
+
+    #[test]
+    fn live_turn_body_and_running_action_detail_surface_background_subagent_wait_reasons() {
+        let session_id = VibexSessionId::new();
+        let user_item = make_user_timeline_item(&session_id, 1, "Run subagents");
+        let make_bg = |sequence: i64,
+                       correlation: &str,
+                       status: vibex_core::ToolCallStatus,
+                       summary: &str| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms: sequence * 1_000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::Collaboration,
+            correlation_id: None,
+            provider_correlation_id: Some(correlation.to_owned()),
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::Collaboration(vibex_core::CollaborationPayload {
+                action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.to_owned(),
+                status,
+                summary: summary.to_owned(),
+                agent_label: Some("Subagent".to_owned()),
+                delegation_id: None,
+                child_session_id: None,
+                raw_extension: None,
+            }),
+        };
+
+        let project_running_turn = |items: &[vibex_core::TimelineItem]| {
+            let model = vibex_desktop_model::TimelineModel {
+                items: items.to_vec(),
+                ..Default::default()
+            };
+            model
+                .conversation_turns_with_reasoning_mode(
+                    Some(AgentSessionState::Running),
+                    true,
+                    vibex_desktop_model::ReasoningDisplayMode::LatestAtBottom,
+                )
+                .pop()
+                .expect("running turn projected")
+        };
+
+        // 1. Quiet running turn held open by one background subagent reports the wait reason.
+        let one_bg_items = vec![
+            user_item.clone(),
+            make_bg(
+                2,
+                "bg-1",
+                vibex_core::ToolCallStatus::Started,
+                "Explore workspace",
+            ),
+        ];
+        let turn = project_running_turn(&one_bg_items);
+        assert_eq!(
+            super::live_turn_body_for_locale(&turn, &one_bg_items, vibex_ui::locale::Locale::En),
+            "Waiting on background work: Explore workspace"
+        );
+        assert_eq!(
+            super::live_turn_body_for_locale(&turn, &one_bg_items, vibex_ui::locale::Locale::ZhCn),
+            "等待后台工作：Explore workspace"
+        );
+        assert_eq!(
+            super::extract_running_action_detail_for_locale(
+                &one_bg_items,
+                vibex_ui::locale::Locale::ZhCn,
+            )
+            .as_deref(),
+            Some("后台工作：Explore workspace")
+        );
+
+        // 2. Two active background subagents surface the count + latest task summary.
+        let two_bg_items = vec![
+            user_item.clone(),
+            make_bg(
+                2,
+                "bg-1",
+                vibex_core::ToolCallStatus::Started,
+                "Explore workspace",
+            ),
+            make_bg(
+                3,
+                "bg-2",
+                vibex_core::ToolCallStatus::Progress,
+                "Review diff",
+            ),
+        ];
+        let turn_two = project_running_turn(&two_bg_items);
+        assert_eq!(
+            super::live_turn_body_for_locale(
+                &turn_two,
+                &two_bg_items,
+                vibex_ui::locale::Locale::En,
+            ),
+            "Waiting on 2 background tasks · Review diff"
+        );
+        assert_eq!(
+            super::background_tasks_live_summary_for_locale(
+                &two_bg_items,
+                vibex_ui::locale::Locale::ZhCn,
+            ),
+            (2, Some("2 个后台任务 · Review diff".to_owned()))
+        );
+
+        // 3. While the model is actively streaming prose, foreground output wins over background work.
+        let mut writing_items = two_bg_items;
+        writing_items.push(vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: 4,
+            timestamp_ms: 4_000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessage,
+            correlation_id: None,
+            provider_correlation_id: Some("msg-1".to_owned()),
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "Drafting summary".to_owned(),
+                is_final: false,
+            }),
+        });
+        let turn_writing = project_running_turn(&writing_items);
+        assert_eq!(
+            super::live_turn_body_for_locale(
+                &turn_writing,
+                &writing_items,
+                vibex_ui::locale::Locale::En,
+            ),
+            "Generating…"
+        );
+        assert_eq!(
+            super::extract_running_action_detail_for_locale(
+                &writing_items,
+                vibex_ui::locale::Locale::En,
+            )
+            .as_deref(),
+            Some("Writing reply…")
+        );
     }
 }
 
