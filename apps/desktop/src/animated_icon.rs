@@ -107,6 +107,18 @@ pub enum AnimatedIconKind {
     Layers,
     /// `columns-2.svg`: steady frame with center pane divider gliding cleanly right.
     Columns2,
+    /// `globe.svg`: steady globe rim and equator with meridian sweeping smoothly across.
+    Globe,
+    /// `file.svg`: subtle page lift with text lines drawing in on hover.
+    File,
+    /// `folder-open.svg`: open folder whose front flap tilts smoothly wider on hover.
+    FolderOpen,
+    /// `file-plus.svg`: steady document silhouette whose centered `+` turns 90°.
+    FilePlus,
+    /// `folder-plus.svg`: folder silhouette whose centered `+` turns 90°.
+    FolderPlus,
+    /// `chevrons-right.svg`: twin right-pointing chevrons gliding smoothly rightward.
+    ChevronsRight,
 }
 
 /// Interactive hover-morphed icon element (`RenderOnce`).
@@ -503,6 +515,12 @@ fn paint_vector_icon(
         AnimatedIconKind::Crosshair => paint_crosshair(t, bounds, color, window),
         AnimatedIconKind::Layers => paint_layers(t, bounds, color, window),
         AnimatedIconKind::Columns2 => paint_columns_2(t, bounds, color, window),
+        AnimatedIconKind::Globe => paint_globe(t, bounds, color, window),
+        AnimatedIconKind::File => paint_file(t, bounds, color, window),
+        AnimatedIconKind::FolderOpen => paint_folder_open(t, bounds, color, window),
+        AnimatedIconKind::FilePlus => paint_file_plus(t, bounds, color, window),
+        AnimatedIconKind::FolderPlus => paint_folder_plus(t, bounds, color, window),
+        AnimatedIconKind::ChevronsRight => paint_chevrons_right(t, bounds, color, window),
         AnimatedIconKind::Settings | AnimatedIconKind::Paperclip | AnimatedIconKind::RotateCcw => {}
     }
 }
@@ -1704,11 +1722,301 @@ fn paint_columns_2(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Win
     paint_builder(pb, color, window);
 }
 
+fn paint_globe(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let smooth = motion::EASE_IN_OUT.eval(t);
+
+    // Exact paths from `lucide-globe`:
+    // Outer circle (12, 12, r=10), equator (2, 12) -> (22, 12), and central
+    // meridian ellipse with half-width 4.0 at y = 12 (`sin(theta0) = 0.4`).
+    // Sweeping `theta` by -PI rotates the meridian smoothly across the sphere
+    // with exact two-quarter-ellipse Bézier arcs that never leave the rim.
+    let theta0 = 0.4_f32.asin();
+    let bx = 10.0 * (theta0 - PI * smooth).sin();
+    let ky = 10.0 * CIRCLE_KAPPA;
+
+    let mut pb = vb.stroke(2.0);
+    add_circle_contour(&mut pb, vb, 12.0, 12.0, 10.0);
+    pb.move_to(vb.pt(2.0, 12.0));
+    pb.line_to(vb.pt(22.0, 12.0));
+
+    let add_meridian_arc = |pb: &mut PathBuilder, half_w: f32| {
+        let kx = half_w * CIRCLE_KAPPA;
+        pb.move_to(vb.pt(12.0, 2.0));
+        pb.cubic_bezier_to(
+            vb.pt(12.0 + half_w, 12.0),
+            vb.pt(12.0 + kx, 2.0),
+            vb.pt(12.0 + half_w, 12.0 - ky),
+        );
+        pb.cubic_bezier_to(
+            vb.pt(12.0, 22.0),
+            vb.pt(12.0 + half_w, 12.0 + ky),
+            vb.pt(12.0 + kx, 22.0),
+        );
+    };
+    add_meridian_arc(&mut pb, -bx);
+    add_meridian_arc(&mut pb, bx);
+    paint_builder(pb, color, window);
+}
+
+fn paint_file(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let wave = (t * PI).sin();
+    let dy = -0.65 * wave;
+    let k = 2.0 * CIRCLE_KAPPA;
+
+    // Exact paths from `lucide-file`:
+    // M15 2 H6 a2 2 0 0 0-2 2 v16 a2 2 0 0 0 2 2 h12 a2 2 0 0 0 2-2 V7 Z
+    // M14 2 v4 a2 2 0 0 0 2 2 h4
+    let mut pb = vb.stroke(2.0);
+    pb.move_to(vb.pt(15.0, 2.0 + dy));
+    pb.line_to(vb.pt(6.0, 2.0 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(4.0, 4.0 + dy),
+        vb.pt(6.0 - k, 2.0 + dy),
+        vb.pt(4.0, 4.0 + dy - k),
+    );
+    pb.line_to(vb.pt(4.0, 20.0 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(6.0, 22.0 + dy),
+        vb.pt(4.0, 20.0 + dy + k),
+        vb.pt(6.0 - k, 22.0 + dy),
+    );
+    pb.line_to(vb.pt(18.0, 22.0 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(20.0, 20.0 + dy),
+        vb.pt(18.0 + k, 22.0 + dy),
+        vb.pt(20.0, 20.0 + dy + k),
+    );
+    pb.line_to(vb.pt(20.0, 7.0 + dy));
+    pb.close();
+
+    pb.move_to(vb.pt(14.0, 2.0 + dy));
+    pb.line_to(vb.pt(14.0, 6.0 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(16.0, 8.0 + dy),
+        vb.pt(14.0, 6.0 + dy + k),
+        vb.pt(16.0 - k, 8.0 + dy),
+    );
+    pb.line_to(vb.pt(20.0, 8.0 + dy));
+    paint_builder(pb, color, window);
+
+    if t > 0.05 {
+        let l1 = motion::EASE_OUT_EXPO.eval(((t - 0.05) / 0.70).clamp(0.0, 1.0));
+        let l2 = motion::EASE_OUT_EXPO.eval(((t - 0.22) / 0.78).clamp(0.0, 1.0));
+        let alpha = (t * 2.4).clamp(0.0, 1.0);
+        let mut lines = vb.stroke(1.85);
+        if l1 > 0.02 {
+            lines.move_to(vb.pt(8.0, 13.0 + dy));
+            lines.line_to(vb.pt(8.0 + 8.0 * l1, 13.0 + dy));
+        }
+        if l2 > 0.02 {
+            lines.move_to(vb.pt(8.0, 17.0 + dy));
+            lines.line_to(vb.pt(8.0 + 5.5 * l2, 17.0 + dy));
+        }
+        paint_builder(lines, color.opacity(alpha), window);
+    }
+}
+
+fn paint_folder_open(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let spring = motion::ease_out_back(t);
+    let k = 2.0 * CIRCLE_KAPPA;
+
+    // Exact silhouette from `lucide-folder-open`:
+    // Back folder shell `(2..20, 3..20)` plus angled front flap starting at
+    // `(6, 14) -> (9.24, 10) -> (20, 10) -> (21.94, 12.5) -> (20.4, 18.5) -> (18.45, 20)`.
+    // On hover the front flap opens slightly lower/wider while the rear tab lifts.
+    let back_dy = -0.55 * spring;
+    let flap_dy = 1.25 * spring;
+    let flap_dx = 0.75 * spring;
+
+    let mut pb = vb.stroke(2.0);
+    // Back body + tab
+    pb.move_to(vb.pt(4.0, 20.0));
+    pb.cubic_bezier_to(vb.pt(2.0, 18.0), vb.pt(4.0 - k, 20.0), vb.pt(2.0, 18.0 + k));
+    pb.line_to(vb.pt(2.0, 5.0 + back_dy));
+    pb.cubic_bezier_to(
+        vb.pt(4.0, 3.0 + back_dy),
+        vb.pt(2.0, 5.0 + back_dy - k),
+        vb.pt(4.0 - k, 3.0 + back_dy),
+    );
+    pb.line_to(vb.pt(7.9, 3.0 + back_dy));
+    pb.cubic_bezier_to(
+        vb.pt(9.59, 3.9 + back_dy),
+        vb.pt(8.6, 3.0 + back_dy),
+        vb.pt(9.2, 3.3 + back_dy),
+    );
+    pb.line_to(vb.pt(10.4, 5.1 + back_dy));
+    pb.cubic_bezier_to(
+        vb.pt(12.07, 6.0 + back_dy),
+        vb.pt(10.8, 5.65 + back_dy),
+        vb.pt(11.35, 6.0 + back_dy),
+    );
+    pb.line_to(vb.pt(18.0, 6.0 + back_dy));
+    pb.cubic_bezier_to(
+        vb.pt(20.0, 8.0 + back_dy),
+        vb.pt(18.0 + k, 6.0 + back_dy),
+        vb.pt(20.0, 8.0 + back_dy - k),
+    );
+    pb.line_to(vb.pt(20.0, 10.0 + flap_dy));
+
+    // Front open flap
+    pb.move_to(vb.pt(6.0 - 0.3 * spring, 14.0 + flap_dy * 0.65));
+    pb.line_to(vb.pt(7.5 + flap_dx * 0.4, 11.1 + flap_dy));
+    pb.cubic_bezier_to(
+        vb.pt(9.24 + flap_dx * 0.5, 10.0 + flap_dy),
+        vb.pt(7.9 + flap_dx * 0.4, 10.4 + flap_dy),
+        vb.pt(8.5 + flap_dx * 0.5, 10.0 + flap_dy),
+    );
+    pb.line_to(vb.pt(20.0 + flap_dx * 0.5, 10.0 + flap_dy));
+    pb.cubic_bezier_to(
+        vb.pt(21.94 + flap_dx * 0.6, 12.5 + flap_dy),
+        vb.pt(21.3 + flap_dx * 0.5, 10.0 + flap_dy),
+        vb.pt(22.25 + flap_dx * 0.6, 11.25 + flap_dy),
+    );
+    pb.line_to(vb.pt(20.4 + flap_dx * 0.3, 18.5));
+    pb.cubic_bezier_to(vb.pt(18.45, 20.0), vb.pt(20.1, 19.4), vb.pt(19.3, 20.0));
+    pb.line_to(vb.pt(4.0, 20.0));
+    paint_builder(pb, color, window);
+}
+
+fn paint_file_plus(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let angle = motion::ease_out_back(t) * FRAC_PI_2;
+    let sc = 1.0 + (t * PI).sin() * 0.10;
+    let k = 2.0 * CIRCLE_KAPPA;
+    let k1 = CIRCLE_KAPPA;
+
+    // Exact paths from `icons/vibex/file-plus.svg`:
+    let mut pb = vb.stroke(2.0);
+    pb.move_to(vb.pt(6.0, 22.0));
+    pb.cubic_bezier_to(vb.pt(4.0, 20.0), vb.pt(6.0 - k, 22.0), vb.pt(4.0, 20.0 + k));
+    pb.line_to(vb.pt(4.0, 4.0));
+    pb.cubic_bezier_to(vb.pt(6.0, 2.0), vb.pt(4.0, 4.0 - k), vb.pt(6.0 - k, 2.0));
+    pb.line_to(vb.pt(14.0, 2.0));
+    pb.cubic_bezier_to(vb.pt(15.704, 2.706), vb.pt(14.7, 2.0), vb.pt(15.25, 2.25));
+    pb.line_to(vb.pt(19.292, 6.294));
+    pb.cubic_bezier_to(vb.pt(20.0, 8.0), vb.pt(19.75, 6.75), vb.pt(20.0, 7.3));
+    pb.line_to(vb.pt(20.0, 20.0));
+    pb.cubic_bezier_to(
+        vb.pt(18.0, 22.0),
+        vb.pt(20.0, 20.0 + k),
+        vb.pt(18.0 + k, 22.0),
+    );
+    pb.close();
+
+    pb.move_to(vb.pt(14.0, 2.0));
+    pb.line_to(vb.pt(14.0, 7.0));
+    pb.cubic_bezier_to(
+        vb.pt(15.0, 8.0),
+        vb.pt(14.0, 7.0 + k1),
+        vb.pt(15.0 - k1, 8.0),
+    );
+    pb.line_to(vb.pt(20.0, 8.0));
+
+    // Centered `+` at (12, 15) rotating 90° smoothly on hover.
+    let c = [12.0, 15.0];
+    pb.move_to(vb.p(xform([9.0, 15.0], c, angle, sc, [0.0, 0.0])));
+    pb.line_to(vb.p(xform([15.0, 15.0], c, angle, sc, [0.0, 0.0])));
+    pb.move_to(vb.p(xform([12.0, 18.0], c, angle, sc, [0.0, 0.0])));
+    pb.line_to(vb.p(xform([12.0, 12.0], c, angle, sc, [0.0, 0.0])));
+    paint_builder(pb, color, window);
+}
+
+fn paint_folder_plus(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let angle = motion::ease_out_back(t) * FRAC_PI_2;
+    let wave = (t * PI).sin();
+    let sc = 1.0 + wave * 0.10;
+    let dy = -0.45 * wave;
+    let k = 2.0 * CIRCLE_KAPPA;
+
+    // Exact paths from `icons/vibex/folder-plus.svg`:
+    let mut pb = vb.stroke(2.0);
+    pb.move_to(vb.pt(20.0, 20.0 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(22.0, 18.0 + dy),
+        vb.pt(20.0 + k, 20.0 + dy),
+        vb.pt(22.0, 18.0 + dy + k),
+    );
+    pb.line_to(vb.pt(22.0, 8.0 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(20.0, 6.0 + dy),
+        vb.pt(22.0, 8.0 + dy - k),
+        vb.pt(20.0 + k, 6.0 + dy),
+    );
+    pb.line_to(vb.pt(12.1, 6.0 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(10.41, 5.1 + dy),
+        vb.pt(11.35, 6.0 + dy),
+        vb.pt(10.8, 5.65 + dy),
+    );
+    pb.line_to(vb.pt(9.6, 3.9 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(7.93, 3.0 + dy),
+        vb.pt(9.2, 3.3 + dy),
+        vb.pt(8.6, 3.0 + dy),
+    );
+    pb.line_to(vb.pt(4.0, 3.0 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(2.0, 5.0 + dy),
+        vb.pt(4.0 - k, 3.0 + dy),
+        vb.pt(2.0, 5.0 + dy - k),
+    );
+    pb.line_to(vb.pt(2.0, 18.0 + dy));
+    pb.cubic_bezier_to(
+        vb.pt(4.0, 20.0 + dy),
+        vb.pt(2.0, 18.0 + dy + k),
+        vb.pt(4.0 - k, 20.0 + dy),
+    );
+    pb.close();
+
+    // Centered `+` at (12, 13) rotating 90° smoothly on hover.
+    let c = [12.0, 13.0 + dy];
+    pb.move_to(vb.p(xform([9.0, 13.0 + dy], c, angle, sc, [0.0, 0.0])));
+    pb.line_to(vb.p(xform([15.0, 13.0 + dy], c, angle, sc, [0.0, 0.0])));
+    pb.move_to(vb.p(xform([12.0, 10.0 + dy], c, angle, sc, [0.0, 0.0])));
+    pb.line_to(vb.p(xform([12.0, 16.0 + dy], c, angle, sc, [0.0, 0.0])));
+    paint_builder(pb, color, window);
+}
+
+fn paint_chevrons_right(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let spring = motion::ease_out_back(t);
+    let d_back = 1.9 * spring;
+    let d_front = 2.6 * spring;
+
+    // Exact paths from `icons/vibex/chevrons-right.svg`:
+    // `m6 17 5-5-5-5` and `m13 17 5-5-5-5`.
+    let mut pb = vb.stroke(2.0);
+    pb.move_to(vb.pt(6.0 + d_back, 17.0));
+    pb.line_to(vb.pt(11.0 + d_back, 12.0));
+    pb.line_to(vb.pt(6.0 + d_back, 7.0));
+
+    pb.move_to(vb.pt(13.0 + d_front, 17.0));
+    pb.line_to(vb.pt(18.0 + d_front, 12.0));
+    pb.line_to(vb.pt(13.0 + d_front, 7.0));
+    paint_builder(pb, color, window);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL_VECTOR_KINDS: [AnimatedIconKind; 31] = [
+    const ALL_VECTOR_KINDS: [AnimatedIconKind; 37] = [
         AnimatedIconKind::Plus,
         AnimatedIconKind::MessageSquare,
         AnimatedIconKind::MessageLinesFill,
@@ -1740,6 +2048,12 @@ mod tests {
         AnimatedIconKind::Crosshair,
         AnimatedIconKind::Layers,
         AnimatedIconKind::Columns2,
+        AnimatedIconKind::Globe,
+        AnimatedIconKind::File,
+        AnimatedIconKind::FolderOpen,
+        AnimatedIconKind::FilePlus,
+        AnimatedIconKind::FolderPlus,
+        AnimatedIconKind::ChevronsRight,
     ];
 
     #[test]

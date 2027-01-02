@@ -20068,124 +20068,150 @@ impl CodeWorkbench {
         let shield_drop_pane_id = pane_id.clone();
         let focus_capture_pane_id = pane_id.clone();
         let show_content_drop_shield = cx.has_active_drag() && self.preview_tab_dragging;
+        let new_tab_hover_key = SharedString::from(format!("preview-pane-icon:new:{pane_id}"));
         let new_tab_button: AnyElement = if unified_mode {
             let new_tab_pane_id = pane_id.clone();
             let has_open_tabs = !tabs.is_empty();
             let new_tab_label = locale::text("New tab", "新建标签页", "新增分頁");
-            Button::new(format!("preview-pane-new:{pane_id}"))
-                .small()
-                .ghost()
-                .compact()
-                .when(!multi_row_tabs, |button| button.ml_1())
-                .flex_none()
-                .icon(IconName::Plus)
-                .text_color(cx.theme().muted_foreground)
-                .tooltip(new_tab_label)
-                .accessibility_label(new_tab_label)
-                .when(show_editor_chrome, |button| {
-                    button.debug_selector(|| "preview-pane-new".to_string())
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if has_open_tabs {
-                        this.preview.focused_pane_id = new_tab_pane_id.clone();
-                        this.unified_new_tab_panes.insert(new_tab_pane_id.clone());
-                        this.sync_active_right_rail_tool_ids(cx);
-                        cx.notify();
-                    }
-                }))
-                .into_any_element()
+            crate::animated_icon::hover_icon_wrapper(
+                new_tab_hover_key.clone(),
+                cx.entity_id(),
+                Button::new(format!("preview-pane-new:{pane_id}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .size(px(24.0))
+                    .p(px(0.0))
+                    .when(!multi_row_tabs, |button| button.ml_1())
+                    .flex_none()
+                    .child(
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            crate::animated_icon::AnimatedIconKind::Plus,
+                            new_tab_hover_key.as_ref(),
+                        )
+                        .size(px(14.0)),
+                    )
+                    .text_color(cx.theme().muted_foreground)
+                    .tooltip(new_tab_label)
+                    .accessibility_label(new_tab_label)
+                    .when(show_editor_chrome, |button| {
+                        button.debug_selector(|| "preview-pane-new".to_string())
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if has_open_tabs {
+                            this.preview.focused_pane_id = new_tab_pane_id.clone();
+                            this.unified_new_tab_panes.insert(new_tab_pane_id.clone());
+                            this.sync_active_right_rail_tool_ids(cx);
+                            cx.notify();
+                        }
+                    })),
+            )
         } else {
             let new_tab_label = locale::text("New tab", "新建标签页", "新增分頁");
-            Button::new(format!("preview-pane-new:{pane_id}"))
-                .small()
-                .ghost()
-                .compact()
-                .when(!multi_row_tabs, |button| button.ml_1())
-                .flex_none()
-                .icon(IconName::Plus)
-                .text_color(cx.theme().muted_foreground)
-                .tooltip(new_tab_label)
-                .accessibility_label(new_tab_label)
-                .when(show_editor_chrome, |button| {
-                    button.debug_selector(|| "preview-pane-new".to_string())
-                })
-                .dropdown_menu(move |menu, _, _| {
-                    let terminal_entity = new_terminal_entity.clone();
-                    let terminal_pane_id = new_terminal_pane_id.clone();
-                    let browser_entity = new_browser_entity.clone();
-                    let browser_pane_id = new_browser_pane_id.clone();
-                    let file_entity = open_file_entity.clone();
-                    let file_pane_id = open_file_pane_id.clone();
-                    let sc_entity = side_chat_entity.clone();
-                    let sc_pane_id = side_chat_pane_id.clone();
-                    let mut menu = menu
-                        .min_w(px(176.0))
-                        .max_w(px(176.0))
-                        .item(
-                            PopupMenuItem::new(locale::text(
-                                "New terminal",
-                                "新建终端",
-                                "新增終端",
-                            ))
-                            .icon(IconName::SquareTerminal)
-                            .disabled(!terminal_available)
-                            .on_click(move |_, window, cx| {
-                                let _ = terminal_entity.update(cx, |this, cx| {
-                                    this.request_new_preview_terminal(
-                                        window.window_handle(),
-                                        Some(terminal_pane_id.clone()),
-                                        None,
-                                        cx,
-                                    )
-                                });
-                            }),
+            crate::animated_icon::hover_icon_wrapper(
+                new_tab_hover_key.clone(),
+                cx.entity_id(),
+                Button::new(format!("preview-pane-new:{pane_id}"))
+                    .small()
+                    .ghost()
+                    .compact()
+                    .size(px(24.0))
+                    .p(px(0.0))
+                    .when(!multi_row_tabs, |button| button.ml_1())
+                    .flex_none()
+                    .child(
+                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                            crate::animated_icon::AnimatedIconKind::Plus,
+                            new_tab_hover_key.as_ref(),
                         )
-                        .item(
-                            PopupMenuItem::new(locale::text(
-                                "New browser",
-                                "新建浏览器",
-                                "新增瀏覽器",
-                            ))
-                            .icon(IconName::Globe)
-                            .disabled(!browser_available)
-                            .on_click(move |_, window, cx| {
-                                let _ = browser_entity.update(cx, |this, cx| {
-                                    this.open_browser_new_tab(
-                                        Some(browser_pane_id.clone()),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }),
-                        );
-                    if show_side_chat {
-                        menu = menu.item(
-                            PopupMenuItem::new(locale::text("Side Chat", "侧聊", "側聊"))
-                                .icon(Icon::default().path("icons/vibex/message-square.svg"))
-                                .disabled(!side_chat_available)
-                                .on_click(move |_, _, cx| {
-                                    let _ = sc_entity.update(cx, |this, cx| {
-                                        this.request_open_side_chat(Some(sc_pane_id.clone()), cx)
+                        .size(px(14.0)),
+                    )
+                    .text_color(cx.theme().muted_foreground)
+                    .tooltip(new_tab_label)
+                    .accessibility_label(new_tab_label)
+                    .when(show_editor_chrome, |button| {
+                        button.debug_selector(|| "preview-pane-new".to_string())
+                    })
+                    .dropdown_menu(move |menu, _, _| {
+                        let terminal_entity = new_terminal_entity.clone();
+                        let terminal_pane_id = new_terminal_pane_id.clone();
+                        let browser_entity = new_browser_entity.clone();
+                        let browser_pane_id = new_browser_pane_id.clone();
+                        let file_entity = open_file_entity.clone();
+                        let file_pane_id = open_file_pane_id.clone();
+                        let sc_entity = side_chat_entity.clone();
+                        let sc_pane_id = side_chat_pane_id.clone();
+                        let mut menu = menu
+                            .min_w(px(176.0))
+                            .max_w(px(176.0))
+                            .item(
+                                PopupMenuItem::new(locale::text(
+                                    "New terminal",
+                                    "新建终端",
+                                    "新增終端",
+                                ))
+                                .icon(IconName::SquareTerminal)
+                                .disabled(!terminal_available)
+                                .on_click(move |_, window, cx| {
+                                    let _ = terminal_entity.update(cx, |this, cx| {
+                                        this.request_new_preview_terminal(
+                                            window.window_handle(),
+                                            Some(terminal_pane_id.clone()),
+                                            None,
+                                            cx,
+                                        )
                                     });
                                 }),
-                        );
-                    }
-                    menu.separator().item(
-                        PopupMenuItem::new(locale::text("Open file", "打开文件", "開啟檔案"))
-                            .icon(IconName::File)
-                            .disabled(!file_browser_available)
-                            .on_click(move |_, window, cx| {
-                                let _ = file_entity.update(cx, |this, cx| {
-                                    this.open_preview_file_picker(
-                                        Some(file_pane_id.clone()),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }),
-                    )
-                })
-                .into_any_element()
+                            )
+                            .item(
+                                PopupMenuItem::new(locale::text(
+                                    "New browser",
+                                    "新建浏览器",
+                                    "新增瀏覽器",
+                                ))
+                                .icon(IconName::Globe)
+                                .disabled(!browser_available)
+                                .on_click(move |_, window, cx| {
+                                    let _ = browser_entity.update(cx, |this, cx| {
+                                        this.open_browser_new_tab(
+                                            Some(browser_pane_id.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                            );
+                        if show_side_chat {
+                            menu = menu.item(
+                                PopupMenuItem::new(locale::text("Side Chat", "侧聊", "側聊"))
+                                    .icon(Icon::default().path("icons/vibex/message-square.svg"))
+                                    .disabled(!side_chat_available)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = sc_entity.update(cx, |this, cx| {
+                                            this.request_open_side_chat(
+                                                Some(sc_pane_id.clone()),
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            );
+                        }
+                        menu.separator().item(
+                            PopupMenuItem::new(locale::text("Open file", "打开文件", "開啟檔案"))
+                                .icon(IconName::File)
+                                .disabled(!file_browser_available)
+                                .on_click(move |_, window, cx| {
+                                    let _ = file_entity.update(cx, |this, cx| {
+                                        this.open_preview_file_picker(
+                                            Some(file_pane_id.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                    }),
+            )
         };
         let multi_row_max_height = px(theme::WORKBENCH_PANE_HEADER_HEIGHT * MULTI_ROW_TAB_MAX_ROWS);
         let tab_strip_element = if multi_row_tabs {
@@ -20452,18 +20478,30 @@ impl CodeWorkbench {
                                 } else {
                                     locale::text("Tab actions", "标签操作", "標籤操作")
                                 };
-                                Button::new(format!("preview-pane-tabs-menu:{pane_id}"))
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(26.0))
-                                    .icon(IconName::Ellipsis)
-                                    .tooltip(more_label)
-                                    .accessibility_label(more_label)
-                                    .when(show_editor_chrome, |button| {
-                                        button.debug_selector(|| "preview-pane-more".to_string())
-                                    })
-                                    .dropdown_menu(move |menu, window, cx| {
+                                let more_hover_key =
+                                    SharedString::from(format!("preview-pane-icon:more:{pane_id}"));
+                                crate::animated_icon::hover_icon_wrapper(
+                                    more_hover_key.clone(),
+                                    cx.entity_id(),
+                                    Button::new(format!("preview-pane-tabs-menu:{pane_id}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .p(px(0.0))
+                                        .child(
+                                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                crate::animated_icon::AnimatedIconKind::Ellipsis,
+                                                more_hover_key.as_ref(),
+                                            )
+                                            .size(px(13.0)),
+                                        )
+                                        .tooltip(more_label)
+                                        .accessibility_label(more_label)
+                                        .when(show_editor_chrome, |button| {
+                                            button.debug_selector(|| "preview-pane-more".to_string())
+                                        })
+                                        .dropdown_menu(move |menu, window, cx| {
                                         let entity = tabs_menu_entity.clone();
                                         let menu_pane_id = tabs_menu_pane_id.clone();
                                         let close_all_entity = tabs_menu_entity.clone();
@@ -20691,7 +20729,8 @@ impl CodeWorkbench {
                                             );
                                         }
                                         menu
-                                    })
+                                    }),
+                                )
                             })
                             .when(show_editor_chrome, |this| {
                                 let dock_label = locale::text(
@@ -20706,6 +20745,8 @@ impl CodeWorkbench {
                                 };
                                 let close_label =
                                     locale::text("Close editor", "关闭编辑器", "關閉編輯器");
+                                const FULLSCREEN_HOVER_KEY: &str = "preview-pane-icon:fullscreen";
+                                const CLOSE_HOVER_KEY: &str = "preview-pane-icon:close";
                                 this.child(if is_detached {
                                     Button::new("toggle-preview-window")
                                         .xsmall()
@@ -20725,38 +20766,59 @@ impl CodeWorkbench {
                                         }))
                                         .into_any_element()
                                 } else {
-                                    Button::new("toggle-preview-fullscreen")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .size(px(26.0))
-                                        .icon(if is_fullscreen {
-                                            IconName::Minimize
-                                        } else {
-                                            IconName::Maximize
-                                        })
-                                        .tooltip(fullscreen_label)
-                                        .accessibility_label(fullscreen_label)
-                                        .debug_selector(|| "toggle-preview-fullscreen".to_string())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_fullscreen(cx);
-                                        }))
-                                        .into_any_element()
+                                    crate::animated_icon::hover_icon_wrapper(
+                                        FULLSCREEN_HOVER_KEY,
+                                        cx.entity_id(),
+                                        Button::new("toggle-preview-fullscreen")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .size(px(26.0))
+                                            .p(px(0.0))
+                                            .child(
+                                                crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                    if is_fullscreen {
+                                                        crate::animated_icon::AnimatedIconKind::Minimize
+                                                    } else {
+                                                        crate::animated_icon::AnimatedIconKind::Maximize
+                                                    },
+                                                    FULLSCREEN_HOVER_KEY,
+                                                )
+                                                .size(px(13.0)),
+                                            )
+                                            .tooltip(fullscreen_label)
+                                            .accessibility_label(fullscreen_label)
+                                            .debug_selector(|| {
+                                                "toggle-preview-fullscreen".to_string()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_fullscreen(cx);
+                                            })),
+                                    )
                                 })
-                                .child(
+                                .child(crate::animated_icon::hover_icon_wrapper(
+                                    CLOSE_HOVER_KEY,
+                                    cx.entity_id(),
                                     Button::new("close-preview-panel")
                                         .xsmall()
                                         .ghost()
                                         .compact()
                                         .size(px(26.0))
-                                        .icon(IconName::Close)
+                                        .p(px(0.0))
+                                        .child(
+                                            crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                crate::animated_icon::AnimatedIconKind::Close,
+                                                CLOSE_HOVER_KEY,
+                                            )
+                                            .size(px(13.0)),
+                                        )
                                         .tooltip(close_label)
                                         .accessibility_label(close_label)
                                         .debug_selector(|| "close-preview-panel".to_string())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.request_close_preview_panel(cx)
                                         })),
-                                )
+                                ))
                             }),
                     )
                     // The drop cue is painted over the strip's bottom edge, not
@@ -20985,9 +21047,11 @@ impl CodeWorkbench {
         let open_file_pane_id = pane_id.to_string();
         let palette_entity = cx.weak_entity();
 
-        let terminal_row = Self::render_preview_empty_action_row(
+        let hover_owner = cx.entity_id();
+        let terminal_row = Self::render_preview_empty_animated_action_row(
             format!("preview-empty-new-terminal:{pane_id}"),
-            Icon::new(IconName::SquareTerminal),
+            hover_owner,
+            crate::animated_icon::AnimatedIconKind::SquareTerminal,
             locale::text("Terminal", "终端", "終端"),
             if terminal_available {
                 PreviewEmptyTrailing::None
@@ -21007,9 +21071,10 @@ impl CodeWorkbench {
             }),
             cx,
         );
-        let browser_row = Self::render_preview_empty_action_row(
+        let browser_row = Self::render_preview_empty_animated_action_row(
             format!("preview-empty-new-browser:{pane_id}"),
-            Icon::new(IconName::Globe),
+            hover_owner,
+            crate::animated_icon::AnimatedIconKind::Globe,
             locale::text("Browser", "浏览器", "瀏覽器"),
             if browser_available {
                 PreviewEmptyTrailing::None
@@ -21024,9 +21089,10 @@ impl CodeWorkbench {
             }),
             cx,
         );
-        let quick_open_row = Self::render_preview_empty_action_row(
+        let quick_open_row = Self::render_preview_empty_animated_action_row(
             format!("preview-empty-quick-open:{pane_id}"),
-            Icon::new(IconName::File),
+            hover_owner,
+            crate::animated_icon::AnimatedIconKind::File,
             locale::text("Open file", "快速打开文件", "快速開啟檔案"),
             if workspace_available {
                 PreviewEmptyTrailing::Shortcut(quick_open_shortcut)
@@ -21042,9 +21108,10 @@ impl CodeWorkbench {
             cx,
         );
         let open_file_row = file_browser_available.then(|| {
-            Self::render_preview_empty_action_row(
+            Self::render_preview_empty_animated_action_row(
                 format!("preview-empty-open-file:{pane_id}"),
-                Icon::new(IconName::FolderOpen),
+                hover_owner,
+                crate::animated_icon::AnimatedIconKind::FolderOpen,
                 locale::text("Browse local file", "打开本地文件", "開啟本地檔案"),
                 PreviewEmptyTrailing::None,
                 true,
@@ -21057,9 +21124,10 @@ impl CodeWorkbench {
             )
         });
         let global_search_row = (!is_detached).then(|| {
-            Self::render_preview_empty_action_row(
+            Self::render_preview_empty_animated_action_row(
                 format!("preview-empty-command-palette:{pane_id}"),
-                Icon::new(IconName::Search),
+                hover_owner,
+                crate::animated_icon::AnimatedIconKind::Search,
                 locale::text("Global search", "全局搜索", "全域搜尋"),
                 PreviewEmptyTrailing::Shortcut(command_palette_shortcut),
                 true,
@@ -21105,39 +21173,65 @@ impl CodeWorkbench {
                 } else {
                     PreviewEmptyTrailing::None
                 };
-                let icon_el = if entry.plugin_name.is_some() {
-                    crate::plugin_slots::render_slot_icon_or_puzzle(
-                        entry.custom_icon,
-                        15.0,
-                        3.5,
-                        cx.theme(),
+                let row_id = format!("preview-empty-unified-{}:{pane_id}", entry.tool_id);
+                let (icon_el, row_hover_key) = if entry.plugin_name.is_some() {
+                    (
+                        crate::plugin_slots::render_slot_icon_or_puzzle(
+                            entry.custom_icon,
+                            15.0,
+                            3.5,
+                            cx.theme(),
+                        ),
+                        None,
                     )
                 } else {
-                    let icon = match entry.tool_id.as_str() {
-                        "files" => Icon::new(IconName::Folder),
-                        "git" => Icon::default().path("icons/vibex/git-branch.svg"),
-                        "child-agents" => Icon::new(IconName::Bot),
-                        "side-chat" => Icon::default().path("icons/vibex/message-square.svg"),
-                        "computer" => Icon::default().path("icons/vibex/monitor.svg"),
-                        "phone" => Icon::default().path("icons/vibex/smartphone.svg"),
-                        _ => Icon::default().path("icons/vibex/puzzle.svg"),
-                    };
                     let icon_color = if row_enabled {
                         cx.theme().muted_foreground
                     } else {
                         cx.theme().muted_foreground.opacity(0.45)
                     };
-                    icon.size(px(15.0))
-                        .flex_none()
-                        .text_color(icon_color)
-                        .into_any_element()
+                    let animated_kind = match entry.tool_id.as_str() {
+                        "files" => Some(crate::animated_icon::AnimatedIconKind::Folder),
+                        "git" => Some(crate::animated_icon::AnimatedIconKind::GitBranch),
+                        "child-agents" => Some(crate::animated_icon::AnimatedIconKind::Bot),
+                        "side-chat" => Some(crate::animated_icon::AnimatedIconKind::MessageSquare),
+                        "computer" => Some(crate::animated_icon::AnimatedIconKind::Monitor),
+                        "phone" => Some(crate::animated_icon::AnimatedIconKind::Smartphone),
+                        _ => None,
+                    };
+                    if let Some(kind) = animated_kind {
+                        let hover_key = SharedString::from(format!("preview-empty-icon:{row_id}"));
+                        let progress = if row_enabled {
+                            crate::motion::icon_hover_t(hover_key.as_ref())
+                        } else {
+                            0.0
+                        };
+                        (
+                            crate::animated_icon::AnimatedIcon::new(kind, progress)
+                                .size(px(15.0))
+                                .text_color(icon_color)
+                                .into_any_element(),
+                            Some((hover_owner, hover_key)),
+                        )
+                    } else {
+                        (
+                            Icon::default()
+                                .path("icons/vibex/puzzle.svg")
+                                .size(px(15.0))
+                                .flex_none()
+                                .text_color(icon_color)
+                                .into_any_element(),
+                            None,
+                        )
+                    }
                 };
                 actions = actions.child(Self::render_preview_empty_custom_action_row(
-                    format!("preview-empty-unified-{}:{pane_id}", entry.tool_id),
+                    row_id,
                     icon_el,
                     SharedString::from(label),
                     trailing,
                     row_enabled,
+                    row_hover_key,
                     Rc::new(move |_, cx| {
                         let _ = row_entity.update(cx, |this, cx| {
                             this.unified_new_tab_panes.remove(&row_pane_id);
@@ -21167,9 +21261,10 @@ impl CodeWorkbench {
             let side_chat_pane_id = pane_id.to_string();
             actions = actions
                 .when(show_side_chat, |this| {
-                    this.child(Self::render_preview_empty_action_row(
+                    this.child(Self::render_preview_empty_animated_action_row(
                         format!("preview-empty-side-chat:{pane_id}"),
-                        Icon::default().path("icons/vibex/message-square.svg"),
+                        hover_owner,
+                        crate::animated_icon::AnimatedIconKind::MessageSquare,
                         locale::text("Side Chat", "侧聊", "側聊"),
                         if side_chat_available {
                             PreviewEmptyTrailing::None
@@ -21194,9 +21289,10 @@ impl CodeWorkbench {
                 let files_entity = cx.weak_entity();
                 let git_entity = cx.weak_entity();
                 actions = actions
-                    .child(Self::render_preview_empty_action_row(
+                    .child(Self::render_preview_empty_animated_action_row(
                         format!("preview-empty-open-files:{pane_id}"),
-                        Icon::new(IconName::Folder),
+                        hover_owner,
+                        crate::animated_icon::AnimatedIconKind::Folder,
                         locale::text("Files", "文件", "檔案"),
                         if workspace_available {
                             PreviewEmptyTrailing::None
@@ -21213,9 +21309,10 @@ impl CodeWorkbench {
                         }),
                         cx,
                     ))
-                    .child(Self::render_preview_empty_action_row(
+                    .child(Self::render_preview_empty_animated_action_row(
                         format!("preview-empty-open-git:{pane_id}"),
-                        Icon::default().path("icons/vibex/git-branch.svg"),
+                        hover_owner,
+                        crate::animated_icon::AnimatedIconKind::GitBranch,
                         "Git",
                         if git_available {
                             PreviewEmptyTrailing::None
@@ -21480,6 +21577,7 @@ impl CodeWorkbench {
             .into_any_element()
     }
 
+    #[allow(dead_code)]
     fn render_preview_empty_action_row(
         id: impl Into<gpui::ElementId>,
         icon: Icon,
@@ -21503,17 +21601,57 @@ impl CodeWorkbench {
             SharedString::from(label),
             trailing,
             enabled,
+            None,
             on_activate,
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_preview_empty_animated_action_row(
+        id: String,
+        hover_owner: gpui::EntityId,
+        kind: crate::animated_icon::AnimatedIconKind,
+        label: &'static str,
+        trailing: PreviewEmptyTrailing,
+        enabled: bool,
+        on_activate: PreviewEmptyActivateHandler,
+        cx: &App,
+    ) -> AnyElement {
+        let icon_color = if enabled {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().muted_foreground.opacity(0.45)
+        };
+        let hover_key = SharedString::from(format!("preview-empty-icon:{id}"));
+        let progress = if enabled {
+            crate::motion::icon_hover_t(hover_key.as_ref())
+        } else {
+            0.0
+        };
+        Self::render_preview_empty_custom_action_row(
+            id,
+            crate::animated_icon::AnimatedIcon::new(kind, progress)
+                .size(px(15.0))
+                .text_color(icon_color)
+                .into_any_element(),
+            SharedString::from(label),
+            trailing,
+            enabled,
+            Some((hover_owner, hover_key)),
+            on_activate,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_preview_empty_custom_action_row(
         id: impl Into<gpui::ElementId>,
         icon: AnyElement,
         label: SharedString,
         trailing: PreviewEmptyTrailing,
         enabled: bool,
+        hover_icon: Option<(gpui::EntityId, SharedString)>,
         on_activate: PreviewEmptyActivateHandler,
         cx: &App,
     ) -> AnyElement {
@@ -21562,6 +21700,9 @@ impl CodeWorkbench {
                             gpui::BoxShadow::new(px(0.0), px(0.0), focus_ring)
                                 .spread_radius(px(2.0)),
                         ])
+                    })
+                    .when_some(hover_icon, |this, (owner, key)| {
+                        this.on_hover(hover_listener(owner, key))
                     })
                     .on_click(move |_, window, cx| {
                         click_handler(window, cx);
@@ -30044,6 +30185,7 @@ impl Render for CodeWorkbench {
         let is_fullscreen = self.preview_panel_fullscreen;
         let root = self.preview.root.clone();
         let side_preview = self.preview.side_preview_tab_id.clone();
+        crate::motion::schedule_hover_frames_for(cx.entity_id(), window);
         v_flex()
             .id("code-workbench-preview")
             .relative()
@@ -38736,66 +38878,96 @@ impl CodeRightRail {
         let primary_view = cx.weak_entity();
         let menu_view = cx.weak_entity();
         let icon_color = cx.theme().muted_foreground;
+        const NEW_FILE_HOVER_KEY: &str = "file-tree-header-icon:new-file";
+        const NEW_FOLDER_HOVER_KEY: &str = "file-tree-header-icon:new-folder";
+        const REFRESH_HOVER_KEY: &str = "file-tree-header-icon:refresh";
+        const OPTIONS_HOVER_KEY: &str = "file-tree-header-icon:options";
+        let create_disabled = !workspace_available || mutation_pending;
+        let header_owner = cx.entity_id();
         h_flex()
             .flex_none()
             .items_center()
             .gap_0p5()
-            .child(
+            .child(crate::animated_icon::hover_icon_wrapper(
+                NEW_FILE_HOVER_KEY,
+                header_owner,
                 Button::new("file-tree-new-file")
                     .small()
                     .ghost()
                     .compact()
                     .w_6()
-                    .px_0()
-                    .icon(
-                        Icon::empty()
-                            .path("icons/vibex/file-plus.svg")
-                            .size(px(15.0))
-                            .text_color(icon_color),
+                    .p(px(0.0))
+                    .child(
+                        crate::animated_icon::AnimatedIcon::new(
+                            crate::animated_icon::AnimatedIconKind::FilePlus,
+                            if create_disabled {
+                                0.0
+                            } else {
+                                crate::motion::icon_hover_t(NEW_FILE_HOVER_KEY)
+                            },
+                        )
+                        .size(px(15.0))
+                        .text_color(icon_color),
                     )
                     .tooltip(locale::text("New File", "新建文件", "新增檔案"))
-                    .disabled(!workspace_available || mutation_pending)
+                    .disabled(create_disabled)
                     .on_click(move |_, window, cx| {
                         let _ = new_file_view.update(cx, |this, cx| {
                             let target_dir = this.selected_target_directory(cx);
                             this.begin_inline_create(target_dir, false, window, cx);
                         });
                     }),
-            )
-            .child(
+            ))
+            .child(crate::animated_icon::hover_icon_wrapper(
+                NEW_FOLDER_HOVER_KEY,
+                header_owner,
                 Button::new("file-tree-new-folder")
                     .small()
                     .ghost()
                     .compact()
                     .w_6()
-                    .px_0()
-                    .icon(
-                        Icon::empty()
-                            .path("icons/vibex/folder-plus.svg")
-                            .size(px(15.0))
-                            .text_color(icon_color),
+                    .p(px(0.0))
+                    .child(
+                        crate::animated_icon::AnimatedIcon::new(
+                            crate::animated_icon::AnimatedIconKind::FolderPlus,
+                            if create_disabled {
+                                0.0
+                            } else {
+                                crate::motion::icon_hover_t(NEW_FOLDER_HOVER_KEY)
+                            },
+                        )
+                        .size(px(15.0))
+                        .text_color(icon_color),
                     )
                     .tooltip(locale::text("New Folder", "新建文件夹", "新增資料夾"))
-                    .disabled(!workspace_available || mutation_pending)
+                    .disabled(create_disabled)
                     .on_click(move |_, window, cx| {
                         let _ = new_folder_view.update(cx, |this, cx| {
                             let target_dir = this.selected_target_directory(cx);
                             this.begin_inline_create(target_dir, true, window, cx);
                         });
                     }),
-            )
-            .child(
+            ))
+            .child(crate::animated_icon::hover_icon_wrapper(
+                REFRESH_HOVER_KEY,
+                header_owner,
                 Button::new("file-tree-refresh")
                     .small()
                     .ghost()
                     .compact()
                     .w_6()
-                    .px_0()
-                    .icon(
-                        Icon::empty()
-                            .path("icons/vibex/rotate-ccw.svg")
-                            .size(px(15.0))
-                            .text_color(icon_color),
+                    .p(px(0.0))
+                    .child(
+                        crate::animated_icon::AnimatedIcon::new(
+                            crate::animated_icon::AnimatedIconKind::RotateCcw,
+                            if workspace_available {
+                                crate::motion::icon_hover_t(REFRESH_HOVER_KEY)
+                            } else {
+                                0.0
+                            },
+                        )
+                        .size(px(15.0))
+                        .text_color(icon_color),
                     )
                     .tooltip(locale::text("Refresh Files", "刷新文件", "重新整理檔案"))
                     .disabled(!workspace_available)
@@ -38804,18 +38976,27 @@ impl CodeRightRail {
                             workbench.refresh_file_tree(cx);
                         });
                     }),
-            )
-            .child(
+            ))
+            .child(crate::animated_icon::hover_icon_wrapper(
+                OPTIONS_HOVER_KEY,
+                header_owner,
                 Button::new("file-tree-view-options")
                     .small()
                     .ghost()
                     .compact()
                     .w_6()
-                    .px_0()
-                    .icon(
-                        Icon::new(IconName::Ellipsis)
-                            .size(px(15.0))
-                            .text_color(icon_color),
+                    .p(px(0.0))
+                    .child(
+                        crate::animated_icon::AnimatedIcon::new(
+                            crate::animated_icon::AnimatedIconKind::Ellipsis,
+                            if workspace_available {
+                                crate::motion::icon_hover_t(OPTIONS_HOVER_KEY)
+                            } else {
+                                0.0
+                            },
+                        )
+                        .size(px(15.0))
+                        .text_color(icon_color),
                     )
                     .tooltip(locale::text(
                         "More & View Options",
@@ -38985,7 +39166,7 @@ impl CodeRightRail {
                                 }),
                             )
                     }),
-            )
+            ))
             .child(
                 div()
                     .w(px(1.0))
@@ -39170,11 +39351,13 @@ fn rail_surface(cx: &App) -> Hsla {
 }
 
 impl Render for CodeRightRail {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.render_count = self.render_count.saturating_add(1);
         }
+        const CLOSE_RAIL_HOVER_KEY: &str = "right-rail-header-icon:close";
+        crate::motion::schedule_hover_frames_for(cx.entity_id(), window);
         let mode = self.projection.mode;
         v_flex()
             .id("code-workbench-right-rail")
@@ -39207,22 +39390,26 @@ impl Render for CodeRightRail {
                             .when(mode == RightRailMode::Files, |this| {
                                 this.child(self.render_file_header_actions(cx))
                             })
-                            .child(
+                            .child(crate::animated_icon::hover_icon_wrapper(
+                                CLOSE_RAIL_HOVER_KEY,
+                                cx.entity_id(),
                                 Button::new("close-right-rail")
                                     .xsmall()
                                     .ghost()
                                     .compact()
                                     .w(px(26.0))
                                     .h(px(26.0))
-                                    .px_0()
+                                    .p(px(0.0))
                                     .child(
-                                        Icon::default()
-                                            .path("icons/vibex/chevrons-right.svg")
-                                            .size(px(16.0)),
+                                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                                            crate::animated_icon::AnimatedIconKind::ChevronsRight,
+                                            CLOSE_RAIL_HOVER_KEY,
+                                        )
+                                        .size(px(16.0)),
                                     )
                                     .tooltip(locale::text("Close panel", "关闭面板", "關閉面板"))
                                     .on_click(cx.listener(|this, _, _, cx| this.close_panel(cx))),
-                            ),
+                            )),
                     ),
             )
             .child(match mode {
