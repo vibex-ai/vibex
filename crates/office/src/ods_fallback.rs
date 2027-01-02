@@ -175,6 +175,10 @@ impl OdsReadOnlyWorkbook {
             cells,
             selection_stats: None,
             charts: Vec::new(),
+            hidden_rows: Vec::new(),
+            hidden_cols: Vec::new(),
+            auto_filter_range: None,
+            active_column_filter: None,
         })
     }
 

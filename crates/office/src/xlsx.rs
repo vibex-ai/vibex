@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use betteroffice_xlsx::{
     CalculationOptions, CellPosition, CellRange, CellRef, CellState, CellValue,
@@ -9,11 +9,12 @@ use betteroffice_xlsx::{
 use serde_json::json;
 use vibex_core::{
     OFFICE_MAX_EDIT_BATCH_STEPS, OFFICE_MAX_SHEET_VIEWPORT_CELLS, OfficeCellValueKind,
-    OfficeEditOperation, OfficeEditOutcome, OfficeEditRefusal, OfficeEditRequest,
-    OfficeFontSubstitution, OfficeOutlineNode, OfficeOutlineNodeKind, OfficeOutlinePage,
-    OfficeRenderTarget, OfficeRenderedImage, OfficeSearchHit, OfficeSearchPage,
-    OfficeSelectionStats, OfficeSheetChartMeta, OfficeSheetViewport, OfficeViewportCell,
-    OfficeXlsxSheetSummary, OfficeXlsxSummary, VibexError, VibexResult, office_codes,
+    OfficeColumnFilterSummary, OfficeColumnFilterValue, OfficeEditOperation, OfficeEditOutcome,
+    OfficeEditRefusal, OfficeEditRequest, OfficeFontSubstitution, OfficeOutlineNode,
+    OfficeOutlineNodeKind, OfficeOutlinePage, OfficeRenderTarget, OfficeRenderedImage,
+    OfficeSearchHit, OfficeSearchPage, OfficeSelectionStats, OfficeSheetChartMeta,
+    OfficeSheetViewport, OfficeViewportCell, OfficeXlsxSheetSummary, OfficeXlsxSummary, VibexError,
+    VibexResult, office_codes,
 };
 
 use crate::error::map_xlsx_error;
@@ -27,6 +28,7 @@ pub struct XlsxEngineSession {
     workbook: Workbook,
     dirty: bool,
     last_substitutions: Vec<OfficeFontSubstitution>,
+    active_column_filters: HashMap<(usize, u32), HashSet<String>>,
 }
 
 impl XlsxEngineSession {
@@ -38,6 +40,7 @@ impl XlsxEngineSession {
             workbook,
             dirty: false,
             last_substitutions: Vec::new(),
+            active_column_filters: HashMap::new(),
         })
     }
 
@@ -238,20 +241,67 @@ impl XlsxEngineSession {
             row_heights_pt.push(height_px * 72.0 / 96.0);
         }
 
+        let mut hidden_rows: Vec<u32> = sheet
+            .row_heights
+            .iter()
+            .filter_map(|(&r, &h)| (h == 0.0).then_some(r))
+            .collect();
+        hidden_rows.sort_unstable();
+        let mut hidden_cols: Vec<u32> = sheet
+            .col_widths
+            .iter()
+            .filter_map(|(&c, &w)| (w == 0.0).then_some(c))
+            .collect();
+        hidden_cols.sort_unstable();
+        let auto_filter_range = sheet.auto_filter.as_ref().map(|af| af.range.to_a1());
+
         let mut cells = Vec::new();
         if row_count > 0 && col_count > 0 {
-            let end_row = row_start.saturating_add(row_count - 1);
             let end_col = col_start.saturating_add(col_count - 1);
-            let pinned_prefix_end = if info.frozen_rows > 0 && row_start > 0 {
-                Some(info.frozen_rows.min(row_start).min(20) - 1)
+            let row_bands: Vec<(u32, u32)> = if hidden_rows.is_empty() {
+                let end_row = row_start.saturating_add(row_count - 1);
+                let pinned_prefix_end = if info.frozen_rows > 0 && row_start > 0 {
+                    Some(info.frozen_rows.min(row_start).min(20) - 1)
+                } else {
+                    None
+                };
+                let mut bands = Vec::with_capacity(2);
+                if let Some(p_end) = pinned_prefix_end {
+                    bands.push((0_u32, p_end));
+                }
+                bands.push((row_start, end_row));
+                bands
             } else {
-                None
+                let hidden_set: HashSet<u32> = hidden_rows.iter().copied().collect();
+                let mut visible_rows = Vec::with_capacity(row_count as usize + 20);
+                if info.frozen_rows > 0 && row_start > 0 {
+                    for r in 0..info.frozen_rows.min(row_start).min(20) {
+                        if !hidden_set.contains(&r) {
+                            visible_rows.push(r);
+                        }
+                    }
+                }
+                let max_hidden_end = hidden_rows
+                    .last()
+                    .copied()
+                    .map_or(0, |h| h.saturating_add(1));
+                let max_scan = total_rows
+                    .max(row_start.saturating_add(row_count))
+                    .max(max_hidden_end);
+                let mut r = row_start;
+                let mut collected = 0_u32;
+                while collected < row_count && r < max_scan.saturating_add(row_count) {
+                    if !hidden_set.contains(&r) {
+                        visible_rows.push(r);
+                        collected += 1;
+                    }
+                    r = r.saturating_add(1);
+                    if r >= betteroffice_xlsx::MAX_ROWS {
+                        break;
+                    }
+                }
+                coalesce_sorted_row_bands(&visible_rows)
             };
-            let mut row_bands = Vec::with_capacity(2);
-            if let Some(p_end) = pinned_prefix_end {
-                row_bands.push((0_u32, p_end));
-            }
-            row_bands.push((row_start, end_row));
             let cf_overrides = if sheet.conditional_formats.is_empty() {
                 HashMap::new()
             } else {
@@ -446,6 +496,14 @@ impl XlsxEngineSession {
             })
             .collect();
 
+        let filter_col = selection_range_a1
+            .map(strip_sheet_prefix)
+            .and_then(|raw| CellRange::parse_a1(raw).ok())
+            .map(|r| r.start.col.min(r.end.col))
+            .unwrap_or(0);
+        let active_column_filter =
+            build_column_filter_summary(&self.workbook, sheet_index, sheet_id, sheet, filter_col);
+
         Ok(OfficeSheetViewport {
             doc_version: self.doc_version(),
             sheet_index,
@@ -463,6 +521,10 @@ impl XlsxEngineSession {
             cells,
             selection_stats,
             charts,
+            hidden_rows,
+            hidden_cols,
+            auto_filter_range,
+            active_column_filter,
         })
     }
 
@@ -760,6 +822,7 @@ impl XlsxEngineSession {
                     }
                 }
                 OfficeEditOperation::XlsxDeleteSheet { sheet_index } => {
+                    self.active_column_filters.clear();
                     let anchor = format!("sheet-{}", sheet_index + 1);
                     match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
                         Ok(sheet_id_str) => self.run_xlsx_batch_step(
@@ -776,6 +839,7 @@ impl XlsxEngineSession {
                     from_index,
                     to_index,
                 } => {
+                    self.active_column_filters.clear();
                     let anchor = format!("sheet-{}", from_index + 1);
                     let count = self.workbook.sheet_count();
                     if *from_index >= count || *to_index >= count {
@@ -805,7 +869,10 @@ impl XlsxEngineSession {
                 OfficeEditOperation::XlsxDuplicateSheet {
                     sheet_index,
                     new_name,
-                } => self.duplicate_xlsx_sheet(*sheet_index, new_name.as_deref()),
+                } => {
+                    self.active_column_filters.clear();
+                    self.duplicate_xlsx_sheet(*sheet_index, new_name.as_deref())
+                }
                 OfficeEditOperation::XlsxAddConditionalFormat {
                     sheet_index,
                     range_a1,
@@ -951,6 +1018,10 @@ impl XlsxEngineSession {
                     range_a1,
                     enabled,
                 } => {
+                    if !*enabled {
+                        self.active_column_filters
+                            .retain(|&(s_idx, _), _| s_idx != *sheet_index);
+                    }
                     let clean_range = strip_sheet_prefix(range_a1);
                     let anchor = format!("sheet-{}:{clean_range}", sheet_index + 1);
                     match self.resolve_sheet_batch_id(*sheet_index, &anchor) {
@@ -1096,6 +1167,27 @@ impl XlsxEngineSession {
                     sheet_index,
                     range_a1,
                 } => self.auto_fit_xlsx_columns(*sheet_index, range_a1),
+                OfficeEditOperation::XlsxSetRowsHidden {
+                    sheet_index,
+                    range_a1,
+                    hidden,
+                } => self.set_xlsx_rows_hidden(*sheet_index, range_a1.as_deref(), *hidden),
+                OfficeEditOperation::XlsxSetColumnsHidden {
+                    sheet_index,
+                    range_a1,
+                    hidden,
+                } => self.set_xlsx_columns_hidden(*sheet_index, range_a1.as_deref(), *hidden),
+                OfficeEditOperation::XlsxFilterColumnValues {
+                    sheet_index,
+                    col,
+                    range_a1,
+                    allowed_values,
+                } => self.filter_xlsx_column_values(
+                    *sheet_index,
+                    *col,
+                    range_a1.as_deref(),
+                    allowed_values.as_deref(),
+                ),
                 OfficeEditOperation::XlsxSortRange {
                     sheet_index,
                     range_a1,
@@ -2337,8 +2429,365 @@ impl XlsxEngineSession {
         .map_err(|e| map_xlsx_error(&e))?;
         if res.applied {
             self.dirty = self.workbook.can_undo();
+            self.active_column_filters.clear();
         }
         Ok(res.applied)
+    }
+
+    fn set_xlsx_rows_hidden(
+        &mut self,
+        sheet_index: usize,
+        range_a1: Option<&str>,
+        hidden: bool,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let anchor = match range_a1 {
+            Some(r) => format!("sheet-{}:{}", sheet_index + 1, strip_sheet_prefix(r)),
+            None => format!("sheet-{}", sheet_index + 1),
+        };
+        if sheet_index >= self.workbook.sheet_count() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Worksheet index is out of bounds",
+                ),
+            )));
+        }
+        let sheet_id = SheetId(sheet_index as u32);
+        let ops: Vec<Op> = match range_a1.map(strip_sheet_prefix).filter(|s| !s.is_empty()) {
+            Some(clean_range) => {
+                let parsed = CellRange::parse_a1(clean_range).map_err(|_| {
+                    Box::new((
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Invalid A1 range for row visibility",
+                        ),
+                    ))
+                })?;
+                let mut r1 = parsed.start.row.min(parsed.end.row);
+                let mut r2 = parsed.start.row.max(parsed.end.row);
+                if !hidden {
+                    let sheet = self
+                        .workbook
+                        .sheet(sheet_id)
+                        .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+                    let has_hidden_inside = (r1..=r2).any(|r| sheet.row_hidden(r));
+                    if !has_hidden_inside {
+                        while r1 > 0 && sheet.row_hidden(r1 - 1) {
+                            r1 -= 1;
+                        }
+                        while r2 + 1 < betteroffice_xlsx::MAX_ROWS && sheet.row_hidden(r2 + 1) {
+                            r2 += 1;
+                        }
+                    }
+                }
+                if r2 - r1 + 1 > 20_000 {
+                    return Err(Box::new((
+                        anchor,
+                        VibexError::validation(
+                            office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                            "Row visibility operation exceeds the 20,000-row interactive budget",
+                        ),
+                    )));
+                }
+                (r1..=r2)
+                    .map(|row| Op::SetRowVisibility {
+                        sheet: sheet_id,
+                        row,
+                        hidden,
+                    })
+                    .collect()
+            }
+            None => {
+                if hidden {
+                    return Err(Box::new((
+                        anchor,
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Hiding rows requires an explicit A1 range",
+                        ),
+                    )));
+                }
+                self.active_column_filters
+                    .retain(|&(s_idx, _), _| s_idx != sheet_index);
+                let sheet = self
+                    .workbook
+                    .sheet(sheet_id)
+                    .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+                let mut hidden_rows: Vec<u32> = sheet
+                    .row_heights
+                    .iter()
+                    .filter_map(|(&r, &h)| (h == 0.0).then_some(r))
+                    .collect();
+                hidden_rows.sort_unstable();
+                hidden_rows
+                    .into_iter()
+                    .map(|row| Op::SetRowVisibility {
+                        sheet: sheet_id,
+                        row,
+                        hidden: false,
+                    })
+                    .collect()
+            }
+        };
+        if ops.is_empty() {
+            return Ok((0, 0));
+        }
+        self.workbook
+            .apply_ops(ops, CalculationOptions::default())
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
+    }
+
+    fn set_xlsx_columns_hidden(
+        &mut self,
+        sheet_index: usize,
+        range_a1: Option<&str>,
+        hidden: bool,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let anchor = match range_a1 {
+            Some(r) => format!("sheet-{}:{}", sheet_index + 1, strip_sheet_prefix(r)),
+            None => format!("sheet-{}", sheet_index + 1),
+        };
+        if sheet_index >= self.workbook.sheet_count() {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Worksheet index is out of bounds",
+                ),
+            )));
+        }
+        let sheet_id = SheetId(sheet_index as u32);
+        let ops: Vec<Op> = match range_a1.map(strip_sheet_prefix).filter(|s| !s.is_empty()) {
+            Some(clean_range) => {
+                let parsed = CellRange::parse_a1(clean_range).map_err(|_| {
+                    Box::new((
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Invalid A1 range for column visibility",
+                        ),
+                    ))
+                })?;
+                let mut c1 = parsed.start.col.min(parsed.end.col);
+                let mut c2 = parsed.start.col.max(parsed.end.col);
+                if !hidden {
+                    let sheet = self
+                        .workbook
+                        .sheet(sheet_id)
+                        .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+                    let has_hidden_inside = (c1..=c2).any(|c| sheet.col_hidden(c));
+                    if !has_hidden_inside {
+                        while c1 > 0 && sheet.col_hidden(c1 - 1) {
+                            c1 -= 1;
+                        }
+                        while c2 + 1 < betteroffice_xlsx::MAX_COLS && sheet.col_hidden(c2 + 1) {
+                            c2 += 1;
+                        }
+                    }
+                }
+                if c2 - c1 + 1 > 1_024 {
+                    return Err(Box::new((
+                        anchor,
+                        VibexError::validation(
+                            office_codes::VIEWPORT_EXCEEDS_BUDGET,
+                            "Column visibility operation exceeds the 1,024-column interactive budget",
+                        ),
+                    )));
+                }
+                (c1..=c2)
+                    .map(|col| Op::SetColVisibility {
+                        sheet: sheet_id,
+                        col,
+                        hidden,
+                    })
+                    .collect()
+            }
+            None => {
+                if hidden {
+                    return Err(Box::new((
+                        anchor,
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Hiding columns requires an explicit A1 range",
+                        ),
+                    )));
+                }
+                let sheet = self
+                    .workbook
+                    .sheet(sheet_id)
+                    .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+                let mut hidden_cols: Vec<u32> = sheet
+                    .col_widths
+                    .iter()
+                    .filter_map(|(&c, &w)| (w == 0.0).then_some(c))
+                    .collect();
+                hidden_cols.sort_unstable();
+                hidden_cols
+                    .into_iter()
+                    .map(|col| Op::SetColVisibility {
+                        sheet: sheet_id,
+                        col,
+                        hidden: false,
+                    })
+                    .collect()
+            }
+        };
+        if ops.is_empty() {
+            return Ok((0, 0));
+        }
+        self.workbook
+            .apply_ops(ops, CalculationOptions::default())
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
+    }
+
+    fn filter_xlsx_column_values(
+        &mut self,
+        sheet_index: usize,
+        col: u32,
+        range_a1: Option<&str>,
+        allowed_values: Option<&[String]>,
+    ) -> Result<(usize, usize), Box<(String, VibexError)>> {
+        let col_ltr = format_col_letters(col);
+        let anchor = format!("sheet-{}:{col_ltr}1", sheet_index + 1);
+        if sheet_index >= self.workbook.sheet_count() || col >= betteroffice_xlsx::MAX_COLS {
+            return Err(Box::new((
+                anchor,
+                VibexError::validation(
+                    office_codes::TARGET_OUT_OF_BOUNDS,
+                    "Column filter target is out of bounds",
+                ),
+            )));
+        }
+        let sheet_id = SheetId(sheet_index as u32);
+        let (filter_range, data_start, data_end, needs_autofilter) = {
+            let sheet = self
+                .workbook
+                .sheet(sheet_id)
+                .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+            let (used_rows, used_cols) = compute_used_bounds(sheet);
+            let explicit_range = range_a1
+                .map(strip_sheet_prefix)
+                .filter(|s| !s.is_empty())
+                .map(CellRange::parse_a1)
+                .transpose()
+                .map_err(|_| {
+                    Box::new((
+                        anchor.clone(),
+                        VibexError::validation(
+                            office_codes::TARGET_OUT_OF_BOUNDS,
+                            "Invalid A1 range for column filter",
+                        ),
+                    ))
+                })?;
+            let resolved = explicit_range
+                .or_else(|| sheet.auto_filter.as_ref().map(|af| af.range))
+                .unwrap_or_else(|| {
+                    CellRange::new(
+                        CellRef::new(0, 0),
+                        CellRef::new(
+                            used_rows.saturating_sub(1).max(1),
+                            used_cols.saturating_sub(1).max(col),
+                        ),
+                    )
+                });
+            let r1 = resolved.start.row.min(resolved.end.row);
+            let r2 = resolved.start.row.max(resolved.end.row);
+            let c1 = resolved.start.col.min(resolved.end.col).min(col);
+            let c2 = resolved.start.col.max(resolved.end.col).max(col);
+            let norm = CellRange::new(CellRef::new(r1, c1), CellRef::new(r2, c2));
+            let d_start = r1.saturating_add(1);
+            let d_end = r2.min(d_start.saturating_add(19_999));
+            let need_af = sheet.auto_filter.is_none() && allowed_values.is_some();
+            (norm, d_start, d_end, need_af)
+        };
+        if data_start > data_end {
+            return Ok((0, 0));
+        }
+
+        match allowed_values {
+            Some(list) => {
+                let set: HashSet<String> = list.iter().cloned().collect();
+                self.active_column_filters.insert((sheet_index, col), set);
+            }
+            None => {
+                self.active_column_filters.remove(&(sheet_index, col));
+            }
+        }
+
+        let active_cols: Vec<(u32, HashSet<String>)> = self
+            .active_column_filters
+            .iter()
+            .filter(|&(&(s_idx, _), _)| s_idx == sheet_index)
+            .map(|(&(_, f_col), allowed)| (f_col, allowed.clone()))
+            .collect();
+
+        let mut ops = Vec::new();
+        if needs_autofilter {
+            ops.push(Op::SetAutoFilter {
+                sheet: sheet_id,
+                range: Some(filter_range),
+            });
+        }
+
+        // Read display values for each active filtered column across `data_start..=data_end`.
+        let sid_str = self.resolve_sheet_batch_id(sheet_index, &anchor)?;
+        let mut col_texts: Vec<(Vec<String>, HashSet<String>)> =
+            Vec::with_capacity(active_cols.len());
+        for (f_col, allowed) in active_cols {
+            let texts = read_column_display_texts(
+                &self.workbook,
+                &sid_str,
+                sheet_id,
+                f_col,
+                data_start,
+                data_end,
+            );
+            col_texts.push((texts, allowed));
+        }
+
+        let sheet = self
+            .workbook
+            .sheet(sheet_id)
+            .map_err(|e| Box::new((anchor.clone(), map_xlsx_error(&e))))?;
+        let mut rows_to_hide = Vec::new();
+        let mut rows_to_show = Vec::new();
+        for (offset, r) in (data_start..=data_end).enumerate() {
+            let visible = col_texts.iter().all(|(texts, allowed)| {
+                let val = texts.get(offset).map(String::as_str).unwrap_or("");
+                allowed.contains(val)
+            });
+            let currently_hidden = sheet.row_hidden(r);
+            if !visible && !currently_hidden {
+                rows_to_hide.push(r);
+            } else if visible && currently_hidden {
+                rows_to_show.push(r);
+            }
+        }
+        for row in rows_to_show {
+            ops.push(Op::SetRowVisibility {
+                sheet: sheet_id,
+                row,
+                hidden: false,
+            });
+        }
+        for row in rows_to_hide {
+            ops.push(Op::SetRowVisibility {
+                sheet: sheet_id,
+                row,
+                hidden: true,
+            });
+        }
+        if ops.is_empty() {
+            return Ok((0, 0));
+        }
+        self.workbook
+            .apply_ops(ops, CalculationOptions::default())
+            .map(|m| (m.changed.len(), m.cycle_cells.len()))
+            .map_err(|e| Box::new((anchor, map_xlsx_error(&e))))
     }
 
     pub fn render_target(
@@ -2978,6 +3427,161 @@ fn pt_to_excel_col_width(width_pt: f32, styles: &betteroffice_xlsx::Stylesheet) 
     let target_px = (f64::from(clamped_pt) * 96.0 / 72.0).round().max(1.0);
     let digit = sheet_normal_digit_width_px(styles);
     (target_px / digit * 256.0).trunc() / 256.0
+}
+
+fn coalesce_sorted_row_bands(sorted_rows: &[u32]) -> Vec<(u32, u32)> {
+    let mut bands: Vec<(u32, u32)> = Vec::new();
+    for &r in sorted_rows {
+        if let Some(last) = bands.last_mut()
+            && r <= last.1.saturating_add(1)
+        {
+            if r > last.1 {
+                last.1 = r;
+            }
+        } else {
+            bands.push((r, r));
+        }
+    }
+    bands
+}
+
+fn read_column_display_texts(
+    workbook: &Workbook,
+    sheet_id_str: &str,
+    sheet_id: SheetId,
+    col: u32,
+    row_start: u32,
+    row_end: u32,
+) -> Vec<String> {
+    if row_start > row_end {
+        return Vec::new();
+    }
+    let count = (row_end - row_start + 1) as usize;
+    if let Ok(Ok(mut read)) = workbook.read_cells(&ReadRequest {
+        ranges: vec![RangeTarget {
+            sheet_id: sheet_id_str.to_owned(),
+            range: RangeAddress::RowCol {
+                start: CellPosition {
+                    row: row_start,
+                    col,
+                },
+                end: CellPosition { row: row_end, col },
+            },
+        }],
+        include: Vec::new(),
+    }) && let Some(range) = read.ranges.pop()
+    {
+        return range
+            .cells
+            .into_iter()
+            .map(|mut row| row.pop().map(|c| c.display_text).unwrap_or_default())
+            .collect();
+    }
+    let mut fallback = Vec::with_capacity(count);
+    for r in row_start..=row_end {
+        let txt = workbook
+            .cell(sheet_id, CellRef::new(r, col))
+            .map(|c| c.input)
+            .unwrap_or_default();
+        fallback.push(txt);
+    }
+    fallback
+}
+
+fn build_column_filter_summary(
+    workbook: &Workbook,
+    sheet_index: usize,
+    sheet_id: SheetId,
+    sheet: &betteroffice_xlsx::Sheet,
+    col: u32,
+) -> Option<OfficeColumnFilterSummary> {
+    let (used_rows, used_cols) = compute_used_bounds(sheet);
+    if used_rows <= 1 || used_cols == 0 {
+        return None;
+    }
+    let (header_row, data_row_start, data_row_end) = if let Some(af) = sheet.auto_filter.as_ref() {
+        let r1 = af.range.start.row.min(af.range.end.row);
+        let r2 = af.range.start.row.max(af.range.end.row);
+        (r1, r1.saturating_add(1), r2.min(r1.saturating_add(20_000)))
+    } else {
+        (0, 1, used_rows.saturating_sub(1).min(20_000))
+    };
+    if data_row_start > data_row_end {
+        return None;
+    }
+    let sid_str = workbook.sheet_ids().get(sheet_index)?.clone();
+    let header_texts =
+        read_column_display_texts(workbook, &sid_str, sheet_id, col, header_row, header_row);
+    let col_letter = format_col_letters(col);
+    let header_label = header_texts
+        .into_iter()
+        .next()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Column {col_letter}"));
+
+    let data_texts = read_column_display_texts(
+        workbook,
+        &sid_str,
+        sheet_id,
+        col,
+        data_row_start,
+        data_row_end,
+    );
+    let mut counts: HashMap<String, (u32, u32)> = HashMap::new();
+    for (offset, val) in data_texts.into_iter().enumerate() {
+        let r = data_row_start + offset as u32;
+        let visible = !sheet.row_hidden(r);
+        let entry = counts.entry(val).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        if visible {
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+    let mut items: Vec<OfficeColumnFilterValue> = counts
+        .into_iter()
+        .map(
+            |(value, (total_count, visible_count))| OfficeColumnFilterValue {
+                value,
+                total_count,
+                visible_count,
+            },
+        )
+        .collect();
+    items.sort_by(|a, b| match (a.value.is_empty(), b.value.is_empty()) {
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        _ => match (
+            a.value.trim().parse::<f64>().ok(),
+            b.value.trim().parse::<f64>().ok(),
+        ) {
+            (Some(na), Some(nb)) if na.is_finite() && nb.is_finite() => na
+                .partial_cmp(&nb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.value.cmp(&b.value)),
+            _ => a
+                .value
+                .to_lowercase()
+                .cmp(&b.value.to_lowercase())
+                .then_with(|| a.value.cmp(&b.value)),
+        },
+    });
+    const MAX_FILTER_VALUES: usize = 150;
+    let truncated = items.len() > MAX_FILTER_VALUES;
+    if truncated {
+        items.truncate(MAX_FILTER_VALUES);
+    }
+
+    Some(OfficeColumnFilterSummary {
+        col,
+        col_letter,
+        header_label,
+        header_row,
+        data_row_start,
+        data_row_end,
+        values: items,
+        truncated,
+    })
 }
 
 fn cell_ranges_overlap(a: CellRange, b: CellRange) -> bool {

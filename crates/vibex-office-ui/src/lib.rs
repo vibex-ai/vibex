@@ -70,7 +70,10 @@ use crate::{
         render_pptx_presentation_stage,
     },
     review_drawer::render_review_drawer,
-    status_bar::{active_xlsx_range_a1, render_bottom_floating_dock, render_dock_popover_overlay},
+    status_bar::{
+        XlsxFilterCheckedDraft, XlsxFilterPopoverState, active_xlsx_range_a1,
+        render_bottom_floating_dock, render_dock_popover_overlay,
+    },
     toolbar::render_toolbar,
     xlsx_grid::{PendingXlsxCut, render_persistent_xlsx_stage},
 };
@@ -218,6 +221,11 @@ fn mount_office_workbench_tree(
     let font_popover_open = signal(false);
     let dock_popover = signal(OfficeDockPopover::None);
     let conditional_threshold_draft = signal("0".to_owned());
+    let filter_popover_state = XlsxFilterPopoverState {
+        search_draft: signal(String::new()),
+        target_col: signal(0_u32),
+        checked_draft: signal(None::<XlsxFilterCheckedDraft>),
+    };
     let ai_popover_open = signal(false);
     let ai_prompt_draft = signal(String::new());
     let note_popover_open = signal(false);
@@ -277,7 +285,10 @@ fn mount_office_workbench_tree(
             || sheet_renaming.get_untracked().is_some()
             || ai_popover_open.get_untracked()
             || note_popover_open.get_untracked()
-            || dock_popover.get_untracked() == OfficeDockPopover::XlsxConditionalFormatting
+            || matches!(
+                dock_popover.get_untracked(),
+                OfficeDockPopover::XlsxConditionalFormatting | OfficeDockPopover::XlsxColumnFilter
+            )
     };
 
     // Standard desktop keyboard shortcuts.
@@ -1355,6 +1366,7 @@ fn mount_office_workbench_tree(
                             active_dock_pop,
                             dock_popover,
                             conditional_threshold_draft,
+                            filter_popover_state,
                             theme,
                             Arc::clone(&b_islands),
                         ));
@@ -1385,6 +1397,7 @@ fn mount_office_workbench_tree(
                         doc,
                         theme,
                         dock_popover,
+                        filter_popover_state,
                         ai_popover_open,
                         note_popover_open,
                         sheet_renaming,
@@ -1868,6 +1881,10 @@ mod tests {
             ],
             selection_stats: None,
             charts: Vec::new(),
+            hidden_rows: Vec::new(),
+            hidden_cols: Vec::new(),
+            auto_filter_range: None,
+            active_column_filter: None,
         };
 
         let stats =
@@ -2117,6 +2134,10 @@ mod tests {
             row_heights_pt: vec![24.0; 10],
             charts: Vec::new(),
             selection_stats: None,
+            hidden_rows: Vec::new(),
+            hidden_cols: Vec::new(),
+            auto_filter_range: None,
+            active_column_filter: None,
             cells: vec![
                 vibex_core::OfficeViewportCell {
                     row: 0,

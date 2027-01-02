@@ -88,6 +88,156 @@ struct FrozenRowCellView {
 
 type CellMetaMap = HashMap<(u32, u32), (String, Option<String>)>;
 
+/// Bidirectional O(log H) mapping between dense visual `DataTable` row indices
+/// (`0..visible_total_rows`) and authentic Excel 0-based row indices whenever a
+/// worksheet has manually hidden or column-filtered rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleRowMapping {
+    hidden_rows: Vec<u32>,
+    pub visible_total_rows: u32,
+    pub visual_data_start: u32,
+    pub window_excel_rows: Vec<u32>,
+    pub pinned_excel_rows: Vec<u32>,
+}
+
+impl VisibleRowMapping {
+    pub fn new(
+        total_excel_rows: u32,
+        excel_row_start: u32,
+        row_count_window: u32,
+        frozen_rows: u32,
+        mut hidden_rows: Vec<u32>,
+    ) -> Self {
+        hidden_rows.sort_unstable();
+        hidden_rows.dedup();
+        let pinned_cap = frozen_rows.min(20);
+        if hidden_rows.is_empty() {
+            let visible_total_rows = total_excel_rows
+                .max(excel_row_start.saturating_add(row_count_window))
+                .max(1);
+            let window_excel_rows =
+                (excel_row_start..excel_row_start.saturating_add(row_count_window)).collect();
+            let pinned_excel_rows = (0..pinned_cap).collect();
+            return Self {
+                hidden_rows,
+                visible_total_rows,
+                visual_data_start: excel_row_start,
+                window_excel_rows,
+                pinned_excel_rows,
+            };
+        }
+
+        let hidden_before_start = hidden_rows.partition_point(|&h| h < excel_row_start) as u32;
+        let visual_data_start = excel_row_start.saturating_sub(hidden_before_start);
+        let hidden_in_total = hidden_rows.partition_point(|&h| h < total_excel_rows) as u32;
+        let visible_total_rows = total_excel_rows
+            .saturating_sub(hidden_in_total)
+            .max(visual_data_start.saturating_add(row_count_window))
+            .max(1);
+
+        let mut mapping = Self {
+            hidden_rows,
+            visible_total_rows,
+            visual_data_start,
+            window_excel_rows: Vec::with_capacity(row_count_window as usize),
+            pinned_excel_rows: Vec::with_capacity(pinned_cap as usize),
+        };
+        for offset in 0..row_count_window {
+            mapping
+                .window_excel_rows
+                .push(mapping.visual_to_excel(visual_data_start.saturating_add(offset)));
+        }
+        for r in 0..pinned_cap {
+            if !mapping.is_row_hidden(r) {
+                mapping.pinned_excel_rows.push(r);
+            }
+        }
+        mapping
+    }
+
+    pub fn has_hidden_rows(&self) -> bool {
+        !self.hidden_rows.is_empty()
+    }
+
+    pub fn is_row_hidden(&self, excel_r: u32) -> bool {
+        !self.hidden_rows.is_empty() && self.hidden_rows.binary_search(&excel_r).is_ok()
+    }
+
+    pub fn count_hidden_before(&self, excel_r: u32) -> u32 {
+        if self.hidden_rows.is_empty() {
+            return 0;
+        }
+        self.hidden_rows.partition_point(|&h| h < excel_r) as u32
+    }
+
+    pub fn excel_to_visual_exact(&self, excel_r: u32) -> Option<u32> {
+        if self.hidden_rows.is_empty() {
+            return Some(excel_r);
+        }
+        if self.is_row_hidden(excel_r) {
+            return None;
+        }
+        Some(excel_r.saturating_sub(self.count_hidden_before(excel_r)))
+    }
+
+    pub fn excel_to_visual_floor(&self, excel_r: u32) -> u32 {
+        if self.hidden_rows.is_empty() {
+            return excel_r;
+        }
+        excel_r
+            .saturating_sub(self.count_hidden_before(excel_r))
+            .min(self.visible_total_rows.saturating_sub(1))
+    }
+
+    /// Maps an inclusive Excel row range `r1..=r2` to the inclusive visual row
+    /// range of all visible rows inside it, returning `None` when every row in
+    /// `r1..=r2` is hidden.
+    pub fn excel_range_to_visual(&self, r1: u32, r2: u32) -> Option<(u32, u32)> {
+        if self.hidden_rows.is_empty() {
+            return Some((r1, r2));
+        }
+        let lo = r1.min(r2);
+        let hi = r1.max(r2);
+        let vis_before_lo = lo.saturating_sub(self.count_hidden_before(lo));
+        let vis_upto_hi = hi
+            .saturating_add(1)
+            .saturating_sub(self.count_hidden_before(hi.saturating_add(1)));
+        if vis_upto_hi <= vis_before_lo {
+            None
+        } else {
+            Some((vis_before_lo, vis_upto_hi - 1))
+        }
+    }
+
+    /// Maps a visual `DataTable` 0-based row index to its authentic Excel 0-based
+    /// row index in O(log H) time.
+    pub fn visual_to_excel(&self, visual_r: u32) -> u32 {
+        if self.hidden_rows.is_empty() {
+            return visual_r;
+        }
+        let mut lo = 0usize;
+        let mut hi = self.hidden_rows.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let vis_before = self.hidden_rows[mid].saturating_sub(mid as u32);
+            if vis_before <= visual_r {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        visual_r.saturating_add(lo as u32)
+    }
+
+    pub fn next_visible_excel_row(&self, excel_r: u32) -> u32 {
+        let mut next = excel_r.saturating_add(1);
+        while next < XLSX_MAX_ROW_INDEX && self.is_row_hidden(next) {
+            next = next.saturating_add(1);
+        }
+        next
+    }
+}
+
 #[derive(Clone)]
 struct PreparedViewportGrid {
     doc_version: String,
@@ -114,6 +264,8 @@ struct PreparedViewportGrid {
     badge_map: Arc<HashMap<(u32, u32), CellBadgeStyle>>,
     pinned_row_cells: Arc<HashMap<(u32, u32), FrozenRowCellView>>,
     multi_col_merged: Arc<HashSet<(u32, u32)>>,
+    row_mapping: Arc<VisibleRowMapping>,
+    hidden_cols: Arc<HashSet<u32>>,
 }
 
 impl PartialEq for PreparedViewportGrid {
@@ -139,6 +291,8 @@ impl PartialEq for PreparedViewportGrid {
             && Arc::ptr_eq(&self.badge_map, &other.badge_map)
             && Arc::ptr_eq(&self.pinned_row_cells, &other.pinned_row_cells)
             && Arc::ptr_eq(&self.multi_col_merged, &other.multi_col_merged)
+            && self.row_mapping == other.row_mapping
+            && self.hidden_cols == other.hidden_cols
     }
 }
 
@@ -154,6 +308,17 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
     let total_cols = vp.total_cols.max(vp.col_start + col_count).max(26);
     let editable_doc = doc.access_mode.allows_in_place_save();
     let can_edit = snap.effective_interaction_mode() == OfficeInteractionMode::Edit && editable_doc;
+
+    let row_mapping = Arc::new(VisibleRowMapping::new(
+        total_rows,
+        vp.row_start,
+        row_count_window,
+        vp.frozen_rows,
+        vp.hidden_rows.clone(),
+    ));
+    let hidden_cols: Arc<HashSet<u32>> = Arc::new(vp.hidden_cols.iter().copied().collect());
+    let visual_window_start = row_mapping.visual_data_start;
+    let visual_window_end = visual_window_start.saturating_add(row_count_window);
 
     let mut cell_lookup: HashMap<(u32, u32), &vibex_core::OfficeViewportCell> =
         HashMap::with_capacity(vp.cells.len());
@@ -195,7 +360,7 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
             }
         }
 
-        if cell.row < pinned_cap {
+        if cell.row < pinned_cap && !row_mapping.is_row_hidden(cell.row) {
             let fill_hsla = cell
                 .fill_color
                 .as_deref()
@@ -219,10 +384,14 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
             );
         }
 
-        if cell.row >= vp.row_start && cell.col >= vp.col_start {
-            let lr = cell.row - vp.row_start;
+        if cell.col >= vp.col_start
+            && let Some(vis_r) = row_mapping.excel_to_visual_exact(cell.row)
+            && vis_r >= visual_window_start
+            && vis_r < visual_window_end
+        {
+            let lr = vis_r - visual_window_start;
             let lc = cell.col - vp.col_start;
-            if lr < row_count_window && lc < col_count {
+            if lc < col_count {
                 cell_lookup.insert((lr, lc), cell);
                 if cell.value_kind != OfficeCellValueKind::Empty {
                     non_empty_votes[lc as usize] += 1;
@@ -240,12 +409,17 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
 
     let mut cell_classes: Vec<DataTableCellClass> = Vec::new();
     for cell in &vp.cells {
-        if cell.row < vp.row_start || cell.col < vp.col_start {
+        if cell.col < vp.col_start {
             continue;
         }
-        let lr = cell.row - vp.row_start;
+        let Some(vis_r) = row_mapping.excel_to_visual_exact(cell.row) else {
+            continue;
+        };
+        if vis_r < visual_window_start || vis_r >= visual_window_end {
+            continue;
+        }
         let lc = cell.col - vp.col_start;
-        if lr >= row_count_window || lc >= col_count {
+        if lc >= col_count {
             continue;
         }
 
@@ -320,7 +494,7 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         }
         if !cls_parts.is_empty() {
             let mut entry = DataTableCellClass::default();
-            entry.row = cell.row;
+            entry.row = vis_r;
             entry.column = lc;
             entry.class = SharedString::from(cls_parts.join(" "));
             cell_classes.push(entry);
@@ -377,6 +551,7 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         let abs_col = vp.col_start + lc;
         let col_letter = col_index_to_letters(abs_col);
         let key = format!("c{abs_col}");
+        let is_hidden_col = hidden_cols.contains(&abs_col);
         let width_pt = (vp
             .column_widths_pt
             .get(lc as usize)
@@ -390,6 +565,7 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         let mut col_def = DataTableColumn::default();
         col_def.key = SharedString::from(key.clone());
         col_def.title = Some(SharedString::from(col_letter));
+        col_def.hidden = is_hidden_col;
         col_def.width = Some(Points(width_pt));
         col_def.min_width = Some(Points(MIN_COL_WIDTH_PX));
         col_def.max_width = Some(Points(MAX_COL_WIDTH_PX));
@@ -452,6 +628,8 @@ fn prepare_grid_from_snapshot(snap: &OfficeUiSnapshot) -> Option<PreparedViewpor
         badge_map: Arc::new(badge_map),
         pinned_row_cells: Arc::new(pinned_row_cells),
         multi_col_merged: Arc::new(multi_col_merged),
+        row_mapping,
+        hidden_cols,
     })
 }
 
@@ -522,6 +700,15 @@ pub fn map_anchor_to_table_selection(
     col_start: u32,
     col_count: u32,
 ) -> Option<DataTableSelection> {
+    map_anchor_to_table_selection_with_mapping(anchor, col_start, col_count, None)
+}
+
+pub fn map_anchor_to_table_selection_with_mapping(
+    anchor: &str,
+    col_start: u32,
+    col_count: u32,
+    row_mapping: Option<&VisibleRowMapping>,
+) -> Option<DataTableSelection> {
     let (r1, c1, r2, c2) = parse_a1_range_zero_based(anchor)?;
     let col_end = col_start.saturating_add(col_count);
     if c2 < col_start || c1 >= col_end {
@@ -530,13 +717,18 @@ pub fn map_anchor_to_table_selection(
     let lc1 = c1.max(col_start) - col_start;
     let lc2 = c2.min(col_end.saturating_sub(1)) - col_start;
 
+    let (vr1, vr2) = match row_mapping {
+        Some(m) if m.has_hidden_rows() => m.excel_range_to_visual(r1, r2)?,
+        _ => (r1, r2),
+    };
+
     let mut sel = DataTableSelection::default();
-    sel.row = Some(r1);
+    sel.row = Some(vr1);
     sel.column = Some(lc1);
-    if r1 != r2 || lc1 != lc2 {
+    if vr1 != vr2 || lc1 != lc2 {
         sel.range = Some(DataTableCellRange::new(
-            DataTableCellPosition::new(r1, lc1),
-            DataTableCellPosition::new(r2, lc2),
+            DataTableCellPosition::new(vr1, lc1),
+            DataTableCellPosition::new(vr2, lc2),
         ));
     }
     Some(sel)
@@ -1476,6 +1668,7 @@ fn commit_active_cell_edit(
     fallback: (usize, &str, &str),
     val: String,
     step: (u32, u32),
+    row_mapping: Option<&VisibleRowMapping>,
     bridge: &OfficeBridge,
 ) -> Option<(u32, u32)> {
     let (fallback_sheet_index, fallback_sheet_name, fallback_cell_a1) = fallback;
@@ -1507,7 +1700,14 @@ fn commit_active_cell_edit(
     if (dr > 0 || dc > 0)
         && let Some((r, c)) = coords
     {
-        let next_r = r.saturating_add(dr);
+        let next_r = if dr > 0 {
+            match row_mapping {
+                Some(m) if m.has_hidden_rows() => m.next_visible_excel_row(r),
+                _ => r.saturating_add(dr),
+            }
+        } else {
+            r
+        };
         let next_c = c.saturating_add(dc);
         let next_a1 = format!("{}{}", col_index_to_letters(next_c), next_r + 1);
         let next_anchor = format!("{sheet_name}!{next_a1}");
@@ -1767,6 +1967,7 @@ fn render_formula_subheader(
                     (sheet_idx, &s_name, &cell_a1),
                     val,
                     (dr, dc),
+                    None,
                     &b,
                 );
             }
@@ -2429,7 +2630,12 @@ fn mount_persistent_data_table(
                         )
                     {
                         if let Some(api) = table_handle.api::<DataTableApi>() {
-                            api.scroll_to_row(next_edit.row, Some(false));
+                            let target_vr = prepared.with_untracked(|g| {
+                                g.as_ref().map_or(next_edit.row, |p| {
+                                    p.row_mapping.excel_to_visual_floor(next_edit.row)
+                                })
+                            });
+                            api.scroll_to_row(target_vr, Some(false));
                             api.scroll_to_column(format!("c{}", next_edit.abs_col), Some(false));
                         }
                         formula_draft.set(initial_draft);
@@ -2473,20 +2679,26 @@ fn mount_persistent_data_table(
         let snap = effective_snap.get_untracked();
         let theme = OfficeTheme::from_snapshot(&snap);
         let base = theme.base;
-        let (col_start, font_pt, row_h, badge_arc) = prepared.with_untracked(|g| {
+        let (col_start, font_pt, row_h, badge_arc, row_mapping) = prepared.with_untracked(|g| {
             if let Some(p) = g.as_ref() {
                 (
                     p.col_start,
                     p.font_pt,
                     p.row_h,
                     Some(Arc::clone(&p.badge_map)),
+                    Some(Arc::clone(&p.row_mapping)),
                 )
             } else {
-                (0, 12.0, 27.0, None)
+                (0, 12.0, 27.0, None, None)
             }
         });
         let abs_col = col_start + cell.column;
-        let vis = badge_arc.as_ref().and_then(|m| m.get(&(cell.row, abs_col)));
+        let excel_row = row_mapping
+            .as_ref()
+            .map_or(cell.row, |m| m.visual_to_excel(cell.row));
+        let vis = badge_arc
+            .as_ref()
+            .and_then(|m| m.get(&(excel_row, abs_col)));
 
         let mut box_el = view()
             .w_full()
@@ -2581,7 +2793,13 @@ fn mount_persistent_data_table(
         effect(move || {
             let next_widths: Vec<f32> = columns_memo.with(|cols| {
                 cols.iter()
-                    .map(|c| c.width.map_or(104.0, |w| w.0))
+                    .map(|c| {
+                        if c.hidden {
+                            0.0
+                        } else {
+                            c.width.map_or(104.0, |w| w.0)
+                        }
+                    })
                     .collect()
             });
             if active_resize.with_untracked(Option::is_none) {
@@ -2609,9 +2827,17 @@ fn mount_persistent_data_table(
         let th = table_total_h.get();
         prepared.with(|g| {
             g.as_ref().map_or(0_u32, |p| {
-                compute_effective_pinned_rows(p.frozen_rows, p.row_h, th)
+                compute_effective_pinned_rows(
+                    p.row_mapping.pinned_excel_rows.len() as u32,
+                    p.row_h,
+                    th,
+                )
             })
         })
+    });
+
+    let has_hidden_rows_memo = computed(move || {
+        prepared.with(|g| g.as_ref().is_some_and(|p| p.row_mapping.has_hidden_rows()))
     });
 
     let handle_slots_memo = computed(move || {
@@ -2624,6 +2850,7 @@ fn mount_persistent_data_table(
     let b_cell_edit = Arc::clone(&bridge);
     let b_fill = Arc::clone(&bridge);
     let b_frozen_rows = Arc::clone(&bridge);
+    let b_gutter = Arc::clone(&bridge);
     let b_rows = Arc::clone(&bridge);
     let b_cols = Arc::clone(&bridge);
     let b_cols_after_resize = bridge;
@@ -2634,7 +2861,12 @@ fn mount_persistent_data_table(
         let sel = snap.selection.as_ref()?;
         prepared.with(|g_opt| {
             let g = g_opt.as_ref()?;
-            map_anchor_to_table_selection(&sel.anchor, g.col_start, g.col_count)
+            map_anchor_to_table_selection_with_mapping(
+                &sel.anchor,
+                g.col_start,
+                g.col_count,
+                Some(&g.row_mapping),
+            )
         })
     });
 
@@ -2655,8 +2887,10 @@ fn mount_persistent_data_table(
                     .unwrap_or_default()
             })
         })
-        .row_count(move || prepared.with(|g| g.as_ref().map(|p| p.total_rows)))
-        .data_start(move || prepared.with(|g| g.as_ref().map_or(0, |p| p.row_start)))
+        .row_count(move || prepared.with(|g| g.as_ref().map(|p| p.row_mapping.visible_total_rows)))
+        .data_start(move || {
+            prepared.with(|g| g.as_ref().map_or(0, |p| p.row_mapping.visual_data_start))
+        })
         .row_height(move || Points(prepared.with(|g| g.as_ref().map_or(27.0, |p| p.row_h))))
         .header_height(Some(Points(HEADER_HEIGHT_PX)))
         .row_header(Some(true))
@@ -2690,8 +2924,8 @@ fn mount_persistent_data_table(
             let Some(sel) = sel else {
                 return;
             };
-            let Some((sheet_index, sheet_name, col_start, editable_doc, cell_meta)) = prepared
-                .with_untracked(|g| {
+            let Some((sheet_index, sheet_name, col_start, editable_doc, cell_meta, row_mapping)) =
+                prepared.with_untracked(|g| {
                     g.as_ref().map(|p| {
                         (
                             p.sheet_index,
@@ -2699,6 +2933,7 @@ fn mount_persistent_data_table(
                             p.col_start,
                             p.editable_doc,
                             Arc::clone(&p.cell_meta),
+                            Arc::clone(&p.row_mapping),
                         )
                     })
                 })
@@ -2714,8 +2949,10 @@ fn mount_persistent_data_table(
             active_cell_edit.set(None);
             formula_editing.set(false);
             if let Some(range) = sel.range {
-                let r1 = range.start.row.min(range.end.row);
-                let r2 = range.start.row.max(range.end.row);
+                let vr1 = range.start.row.min(range.end.row);
+                let vr2 = range.start.row.max(range.end.row);
+                let r1 = row_mapping.visual_to_excel(vr1);
+                let r2 = row_mapping.visual_to_excel(vr2);
                 let c1 = col_start + range.start.column.min(range.end.column);
                 let c2 = col_start + range.start.column.max(range.end.column);
                 optimistic_primary_cell.set(Some((sheet_index, r1, c1)));
@@ -2734,7 +2971,8 @@ fn mount_persistent_data_table(
                     formula_or_raw,
                     editable: editable_doc,
                 });
-            } else if let (Some(r), Some(c)) = (sel.row, sel.column) {
+            } else if let (Some(vr), Some(c)) = (sel.row, sel.column) {
+                let r = row_mapping.visual_to_excel(vr);
                 let abs_col = col_start + c;
                 optimistic_primary_cell.set(Some((sheet_index, r, abs_col)));
                 let a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
@@ -2754,7 +2992,8 @@ fn mount_persistent_data_table(
                     formula_or_raw,
                     editable: editable_doc,
                 });
-            } else if let Some(r) = sel.row {
+            } else if let Some(vr) = sel.row {
+                let r = row_mapping.visual_to_excel(vr);
                 optimistic_primary_cell.set(Some((sheet_index, r, 0)));
                 let last_col = prepared.with_untracked(|g| {
                     g.as_ref()
@@ -2772,10 +3011,7 @@ fn mount_persistent_data_table(
                 let abs_col = col_start + c;
                 optimistic_primary_cell.set(Some((sheet_index, 0, abs_col)));
                 let col_ltr = col_index_to_letters(abs_col);
-                let last_row = prepared.with_untracked(|g| {
-                    g.as_ref()
-                        .map_or(60, |p| p.row_start + p.row_count_window.saturating_sub(1))
-                });
+                let last_row = row_mapping.window_excel_rows.last().copied().unwrap_or(59);
                 let range_str = format!("{col_ltr}1:{col_ltr}{}", last_row + 1);
                 let anchor = format!("{sheet_name}!{range_str}");
                 b_sel.send(OfficeUiCommand::SelectAnchor {
@@ -2799,25 +3035,34 @@ fn mount_persistent_data_table(
         .on_double_press({
             let table_handle = dt_ref;
             move |target: &DataTableTarget| {
-                let (Some(r), Some(c)) = (target.row, target.column) else {
+                let (Some(vr), Some(c)) = (target.row, target.column) else {
                     return;
                 };
-                let Some((sheet_index, sheet_name, col_start, editable_doc, can_edit, cell_meta)) =
-                    prepared.with_untracked(|g| {
-                        g.as_ref().map(|p| {
-                            (
-                                p.sheet_index,
-                                p.sheet_name.clone(),
-                                p.col_start,
-                                p.editable_doc,
-                                p.can_edit,
-                                Arc::clone(&p.cell_meta),
-                            )
-                        })
+                let Some((
+                    sheet_index,
+                    sheet_name,
+                    col_start,
+                    editable_doc,
+                    can_edit,
+                    cell_meta,
+                    row_mapping,
+                )) = prepared.with_untracked(|g| {
+                    g.as_ref().map(|p| {
+                        (
+                            p.sheet_index,
+                            p.sheet_name.clone(),
+                            p.col_start,
+                            p.editable_doc,
+                            p.can_edit,
+                            Arc::clone(&p.cell_meta),
+                            Arc::clone(&p.row_mapping),
+                        )
                     })
+                })
                 else {
                     return;
                 };
+                let r = row_mapping.visual_to_excel(vr);
                 let abs_col = col_start + c;
                 optimistic_primary_cell.set(Some((sheet_index, r, abs_col)));
                 let a1 = format!("{}{}", col_index_to_letters(abs_col), r + 1);
@@ -2835,7 +3080,7 @@ fn mount_persistent_data_table(
                 });
                 if can_edit {
                     if let Some(api) = table_handle.api::<DataTableApi>() {
-                        api.scroll_to_row(r, Some(false));
+                        api.scroll_to_row(vr, Some(false));
                         api.scroll_to_column(format!("c{abs_col}"), Some(false));
                     }
                     let (initial_val, draft_val) =
@@ -2880,30 +3125,32 @@ fn mount_persistent_data_table(
             }
         })
         .on_visible_rows_change(move |range: &DataTableRange| {
-            let Some((sheet_index, row_start, col_start, row_count_window, col_count)) = prepared
+            let Some((sheet_index, col_start, row_count_window, col_count, row_mapping)) = prepared
                 .with_untracked(|g| {
                     g.as_ref().map(|p| {
                         (
                             p.sheet_index,
-                            p.row_start,
                             p.col_start,
                             p.row_count_window,
                             p.col_count,
+                            Arc::clone(&p.row_mapping),
                         )
                     })
                 })
             else {
                 return;
             };
-            let window_end = row_start.saturating_add(row_count_window);
-            if range.start < row_start || range.end > window_end {
-                let next_start = range.start.saturating_sub(20);
+            let visual_start = row_mapping.visual_data_start;
+            let visual_window_end = visual_start.saturating_add(row_count_window);
+            if range.start < visual_start || range.end > visual_window_end {
+                let next_visual_start = range.start.saturating_sub(20);
+                let next_excel_start = row_mapping.visual_to_excel(next_visual_start);
                 let desired_rows = (range.end.saturating_sub(range.start) + 56).clamp(72, 160);
                 let (clamped_rows, clamped_cols) =
                     clamp_xlsx_viewport_dimensions(desired_rows, col_count);
                 b_rows.send(OfficeUiCommand::SheetViewportChanged {
                     sheet_index,
-                    row_start: next_start,
+                    row_start: next_excel_start,
                     col_start,
                     row_count: clamped_rows,
                     col_count: clamped_cols,
@@ -2958,6 +3205,10 @@ fn mount_persistent_data_table(
                     if active_resize.with(|a| a.is_some_and(|r| r.lc == lc)) {
                         return false;
                     }
+                    if live_col_widths.with(|widths| widths.get(lc).copied().unwrap_or(0.0) <= 0.5)
+                    {
+                        return true;
+                    }
                     let Some(bx) = bx_memo.get() else {
                         return true;
                     };
@@ -2976,6 +3227,14 @@ fn mount_persistent_data_table(
                 let highlighted_memo = computed(move || {
                     hovered_divider.get() == Some(lc)
                         || active_resize.with(|a| a.is_some_and(|r| r.lc == lc))
+                });
+                let has_hidden_neighbor_memo = computed(move || {
+                    prepared.with(|g| {
+                        g.as_ref().is_some_and(|p| {
+                            let abs_col = p.col_start + lc as u32;
+                            p.hidden_cols.contains(&(abs_col + 1))
+                        })
+                    })
                 });
 
                 let ds_grant = Rc::clone(&drag_session);
@@ -3298,17 +3557,16 @@ fn mount_persistent_data_table(
                             .rounded(px(1.0))
                             .pointer_events(PointerEvents::None)
                             .bg(move || {
+                                let base = OfficeTheme::from_snapshot(&effective_snap.get()).base;
                                 if highlighted_memo.get() {
-                                    OfficeTheme::from_snapshot(&effective_snap.get())
-                                        .base
-                                        .primary
-                                } else {
+                                    base.primary
+                                } else if has_hidden_neighbor_memo.get() {
                                     vibex_nsh_ui::with_alpha(
-                                        OfficeTheme::from_snapshot(&effective_snap.get())
-                                            .base
-                                            .primary,
-                                        0.0,
+                                        base.primary,
+                                        if base.dark { 0.80 } else { 0.72 },
                                     )
+                                } else {
+                                    vibex_nsh_ui::with_alpha(base.primary, 0.0)
                                 }
                             }),
                     )
@@ -3426,11 +3684,11 @@ fn mount_persistent_data_table(
         if edit.origin != XlsxEditFocusOrigin::InCell {
             return None;
         }
-        let (col_start, row_h, font_pt) = prepared.with(|g| {
-            g.as_ref()
-                .map(|p| (p.col_start, p.row_h, p.font_pt))
-                .unwrap_or((0, 27.0, 12.0))
-        });
+        let (col_start, row_h, font_pt, row_mapping) = prepared.with(|g| {
+            let p = g.as_ref()?;
+            Some((p.col_start, p.row_h, p.font_pt, Arc::clone(&p.row_mapping)))
+        })?;
+        let vis_row = row_mapping.excel_to_visual_exact(edit.row)?;
         let lead = lead_width_memo.get();
         let frozen_local = frozen_local_memo.get();
         let pinned_rows = pinned_rows_memo.get();
@@ -3447,7 +3705,7 @@ fn mount_persistent_data_table(
         };
         live_col_widths.with(|widths| {
             compute_cell_editor_rect_with_frozen_rows(
-                edit.row,
+                vis_row,
                 edit.abs_col,
                 col_start,
                 row_h,
@@ -3539,12 +3797,16 @@ fn mount_persistent_data_table(
                             } else if k == "Tab" {
                                 pending_xlsx_cut.set(None);
                                 let val = formula_draft.get_untracked();
+                                let mapping = prepared.with_untracked(|g| {
+                                    g.as_ref().map(|p| Arc::clone(&p.row_mapping))
+                                });
                                 let stepped = commit_active_cell_edit(
                                     active_cell_edit,
                                     formula_editing,
                                     (sheet_index, &s_name_tab, &a1_tab),
                                     val,
                                     (0, 1),
+                                    mapping.as_deref(),
                                     &b_tab,
                                 );
                                 if let Some((nr, nc)) = stepped {
@@ -3552,7 +3814,10 @@ fn mount_persistent_data_table(
                                 }
                                 if let Some(api) = dt_tab.api::<DataTableApi>() {
                                     if let Some((nr, nc)) = stepped {
-                                        api.scroll_to_row(nr, Some(false));
+                                        let target_vr = mapping
+                                            .as_deref()
+                                            .map_or(nr, |m| m.excel_to_visual_floor(nr));
+                                        api.scroll_to_row(target_vr, Some(false));
                                         api.scroll_to_column(format!("c{nc}"), Some(false));
                                     }
                                     api.focus();
@@ -3561,12 +3826,15 @@ fn mount_persistent_data_table(
                         })
                         .on_submit(move |v: &str| {
                             pending_xlsx_cut.set(None);
+                            let mapping = prepared
+                                .with_untracked(|g| g.as_ref().map(|p| Arc::clone(&p.row_mapping)));
                             let stepped = commit_active_cell_edit(
                                 active_cell_edit,
                                 formula_editing,
                                 (sheet_index, &s_name_submit, &a1_submit),
                                 v.to_owned(),
                                 (1, 0),
+                                mapping.as_deref(),
                                 &b_submit,
                             );
                             if let Some((nr, nc)) = stepped {
@@ -3574,7 +3842,10 @@ fn mount_persistent_data_table(
                             }
                             if let Some(api) = dt_submit.api::<DataTableApi>() {
                                 if let Some((nr, nc)) = stepped {
-                                    api.scroll_to_row(nr, Some(false));
+                                    let target_vr = mapping
+                                        .as_deref()
+                                        .map_or(nr, |m| m.excel_to_visual_floor(nr));
+                                    api.scroll_to_row(target_vr, Some(false));
                                     api.scroll_to_column(format!("c{nc}"), Some(false));
                                 }
                                 api.focus();
@@ -3588,13 +3859,20 @@ fn mount_persistent_data_table(
     // `Ctrl/Cmd+X` cut rectangle on the active sheet until pasted or cancelled.
     let cut_overlay_rect_memo = computed(move || {
         let cut = pending_xlsx_cut.get()?;
-        let (sheet_index, col_start, row_h) = prepared.with(|g| {
+        let (sheet_index, col_start, row_h, row_mapping) = prepared.with(|g| {
             let p = g.as_ref()?;
-            Some((p.sheet_index, p.col_start, p.row_h))
+            Some((
+                p.sheet_index,
+                p.col_start,
+                p.row_h,
+                Arc::clone(&p.row_mapping),
+            ))
         })?;
         if cut.sheet_index != sheet_index {
             return None;
         }
+        let (vr1, vr2) = row_mapping.excel_range_to_visual(cut.bounds.0, cut.bounds.2)?;
+        let vis_bounds = (vr1, cut.bounds.1, vr2, cut.bounds.3);
         let lead = lead_width_memo.get();
         let frozen_local = frozen_local_memo.get();
         let pinned_rows = pinned_rows_memo.get();
@@ -3604,7 +3882,7 @@ fn mount_persistent_data_table(
         let th = table_total_h.get();
         live_col_widths.with(|widths| {
             compute_range_overlay_rect_with_frozen_rows(
-                cut.bounds,
+                vis_bounds,
                 col_start,
                 row_h,
                 lead,
@@ -3681,10 +3959,12 @@ fn mount_persistent_data_table(
 
     let fill_handle_corner_memo = computed(move || {
         let bounds = active_selection_bounds_memo.get()?;
-        let (col_start, row_h) = prepared.with(|g| {
+        let (col_start, row_h, row_mapping) = prepared.with(|g| {
             let p = g.as_ref()?;
-            Some((p.col_start, p.row_h))
+            Some((p.col_start, p.row_h, Arc::clone(&p.row_mapping)))
         })?;
+        let (vr1, vr2) = row_mapping.excel_range_to_visual(bounds.0, bounds.2)?;
+        let vis_bounds = (vr1, bounds.1, vr2, bounds.3);
         let lead = lead_width_memo.get();
         let frozen_local = frozen_local_memo.get();
         let pinned_rows = pinned_rows_memo.get();
@@ -3694,7 +3974,7 @@ fn mount_persistent_data_table(
         let th = table_total_h.get();
         live_col_widths.with(|widths| {
             compute_fill_handle_corner_with_frozen_rows(
-                bounds,
+                vis_bounds,
                 col_start,
                 row_h,
                 lead,
@@ -3714,10 +3994,13 @@ fn mount_persistent_data_table(
         if !drag.moved || drag.target_bounds == drag.source_bounds {
             return None;
         }
-        let (col_start, row_h) = prepared.with(|g| {
+        let (col_start, row_h, row_mapping) = prepared.with(|g| {
             let p = g.as_ref()?;
-            Some((p.col_start, p.row_h))
+            Some((p.col_start, p.row_h, Arc::clone(&p.row_mapping)))
         })?;
+        let (vr1, vr2) =
+            row_mapping.excel_range_to_visual(drag.target_bounds.0, drag.target_bounds.2)?;
+        let vis_target = (vr1, drag.target_bounds.1, vr2, drag.target_bounds.3);
         let lead = lead_width_memo.get();
         let frozen_local = frozen_local_memo.get();
         let pinned_rows = pinned_rows_memo.get();
@@ -3727,7 +4010,7 @@ fn mount_persistent_data_table(
         let th = table_total_h.get();
         live_col_widths.with(|widths| {
             compute_range_overlay_rect_with_frozen_rows(
-                drag.target_bounds,
+                vis_target,
                 col_start,
                 row_h,
                 lead,
@@ -3873,17 +4156,46 @@ fn mount_persistent_data_table(
                         let dx = e.gesture.delta.x.0;
                         let dy = e.gesture.delta.y.0;
                         let moved = cur.moved || dx.abs() > 3.5 || dy.abs() > 3.5;
-                        let (col_start, row_h) = prepared.with_untracked(|g| {
-                            g.as_ref().map_or((0, 27.0), |p| (p.col_start, p.row_h))
+                        let (col_start, row_h, row_mapping) = prepared.with_untracked(|g| {
+                            g.as_ref().map_or((0, 27.0, None), |p| {
+                                (p.col_start, p.row_h, Some(Arc::clone(&p.row_mapping)))
+                            })
                         });
                         let next_target = live_col_widths.with_untracked(|widths| {
-                            compute_fill_handle_drag_target(
-                                cur.source_bounds,
-                                (dx, dy),
-                                col_start,
-                                row_h,
-                                widths,
-                            )
+                            if let Some(m) = row_mapping.as_deref()
+                                && m.has_hidden_rows()
+                                && let Some((vsr1, vsr2)) = m
+                                    .excel_range_to_visual(cur.source_bounds.0, cur.source_bounds.2)
+                            {
+                                let vis_src =
+                                    (vsr1, cur.source_bounds.1, vsr2, cur.source_bounds.3);
+                                let vis_dst = compute_fill_handle_drag_target(
+                                    vis_src,
+                                    (dx, dy),
+                                    col_start,
+                                    row_h,
+                                    widths,
+                                );
+                                let excel_r2 = if vis_dst.2 == vsr2 {
+                                    cur.source_bounds.2
+                                } else {
+                                    m.visual_to_excel(vis_dst.2)
+                                };
+                                (
+                                    cur.source_bounds.0,
+                                    cur.source_bounds.1,
+                                    excel_r2,
+                                    vis_dst.3,
+                                )
+                            } else {
+                                compute_fill_handle_drag_target(
+                                    cur.source_bounds,
+                                    (dx, dy),
+                                    col_start,
+                                    row_h,
+                                    widths,
+                                )
+                            }
                         });
                         active_fill_drag.set(Some(ActiveFillDrag {
                             source_bounds: cur.source_bounds,
@@ -4032,6 +4344,7 @@ fn mount_persistent_data_table(
                         editable_doc,
                         can_edit,
                         pinned_map,
+                        row_mapping,
                     )) = prepared.with(|g| {
                         g.as_ref().map(|p| {
                             (
@@ -4044,6 +4357,7 @@ fn mount_persistent_data_table(
                                 p.editable_doc,
                                 p.can_edit,
                                 Arc::clone(&p.pinned_row_cells),
+                                Arc::clone(&p.row_mapping),
                             )
                         })
                     })
@@ -4204,7 +4518,11 @@ fn mount_persistent_data_table(
                         .bg(base.canvas_bg)
                         .flex_col();
 
-                    for r in 0..pinned_rows {
+                    for &r in row_mapping
+                        .pinned_excel_rows
+                        .iter()
+                        .take(pinned_rows as usize)
+                    {
                         let row_highlighted = r >= sel_bounds.0 && r <= sel_bounds.2;
                         let b_rh = Arc::clone(&b_fr);
                         let s_name_rh = sheet_name.clone();
@@ -4260,12 +4578,18 @@ fn mount_persistent_data_table(
                             .flex_shrink_0()
                             .flex_row();
                         for (lc, &w) in widths.iter().enumerate().take(fixed_n) {
+                            if w <= 0.5 {
+                                continue;
+                            }
                             fixed_band = fixed_band.child(build_frozen_cell(r, lc, w));
                         }
 
                         let mut scroll_inner =
                             view().relative().left(px(-sx)).h(px(row_h)).flex_row();
                         for (lc, &w) in widths.iter().enumerate().skip(fixed_n) {
+                            if w <= 0.5 {
+                                continue;
+                            }
                             scroll_inner = scroll_inner.child(build_frozen_cell(r, lc, w));
                         }
 
@@ -4287,6 +4611,155 @@ fn mount_persistent_data_table(
                         );
                     }
                     stack.into_element()
+                }))
+        },
+    );
+
+    // Authentic Excel row-number gutter overlay rendered ONLY when rows are
+    // hidden or filtered (`!hidden_rows.is_empty()`), displaying true Excel row
+    // numbers (`1, 2, 5, 8`) with primary tint and `2 px` hidden-row gap bars.
+    let hidden_row_gutter_overlay = when(
+        move || has_hidden_rows_memo.get(),
+        move || {
+            let b_gut = Arc::clone(&b_gutter);
+            view()
+                .absolute()
+                .top(px(HEADER_HEIGHT_PX))
+                .left_0()
+                .bottom_0()
+                .w(move || Length::from(px(lead_width_memo.get())))
+                .overflow_hidden()
+                .child(dynamic(move || {
+                    let Some((
+                        sheet_index,
+                        sheet_name,
+                        col_start,
+                        col_count,
+                        row_h,
+                        font_pt,
+                        editable_doc,
+                        row_mapping,
+                    )) = prepared.with(|g| {
+                        g.as_ref().map(|p| {
+                            (
+                                p.sheet_index,
+                                p.sheet_name.clone(),
+                                p.col_start,
+                                p.col_count,
+                                p.row_h,
+                                p.font_pt,
+                                p.editable_doc,
+                                Arc::clone(&p.row_mapping),
+                            )
+                        })
+                    })
+                    else {
+                        return view().into_element();
+                    };
+                    if !row_mapping.has_hidden_rows() {
+                        return view().into_element();
+                    }
+
+                    let snap = effective_snap.get();
+                    let theme = OfficeTheme::from_snapshot(&snap);
+                    let base = theme.base;
+                    let sel_bounds = snap
+                        .selection
+                        .as_ref()
+                        .and_then(|s| parse_a1_range_zero_based(&s.anchor));
+                    let sy = scroll_y.get();
+                    let th = table_total_h.get();
+                    let body_h = (th - HEADER_HEIGHT_PX).max(240.0);
+                    let first_vr = (sy / row_h.max(12.0)).floor().max(0.0) as u32;
+                    let vis_count = ((body_h / row_h.max(12.0)).ceil() as u32)
+                        .saturating_add(2)
+                        .min(96);
+                    let end_vr = first_vr
+                        .saturating_add(vis_count)
+                        .min(row_mapping.visible_total_rows);
+                    let last_col = col_start + col_count.saturating_sub(1);
+
+                    let mut col_box = view().relative().w_full().h_full().bg(theme.sub_well_bg);
+                    let mut prev_excel_r: Option<u32> = first_vr
+                        .checked_sub(1)
+                        .map(|pvr| row_mapping.visual_to_excel(pvr));
+
+                    for vr in first_vr..end_vr {
+                        let excel_r = row_mapping.visual_to_excel(vr);
+                        let top_y = (vr as f32) * row_h - sy;
+                        let has_gap_above = match prev_excel_r {
+                            None => excel_r > 0,
+                            Some(prev) => excel_r > prev + 1,
+                        };
+                        let shifted = has_gap_above || excel_r != vr;
+                        let row_selected =
+                            sel_bounds.is_some_and(|(r1, _, r2, _)| excel_r >= r1 && excel_r <= r2);
+                        prev_excel_r = Some(excel_r);
+
+                        let b_click = Arc::clone(&b_gut);
+                        let s_name = sheet_name.clone();
+                        let mut cell_btn = button()
+                            .on_press(move || {
+                                optimistic_primary_cell.set(Some((sheet_index, excel_r, 0)));
+                                let range_str = format!(
+                                    "A{}:{}{}",
+                                    excel_r + 1,
+                                    col_index_to_letters(last_col),
+                                    excel_r + 1
+                                );
+                                b_click.send(OfficeUiCommand::SelectAnchor {
+                                    anchor: format!("{s_name}!{range_str}"),
+                                    label: range_str,
+                                    formula_or_raw: None,
+                                    editable: editable_doc,
+                                });
+                            })
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(px(top_y))
+                            .h(px(row_h))
+                            .bg(if row_selected {
+                                theme.selection_wash
+                            } else {
+                                theme.sub_well_bg
+                            })
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(base.divider_border)
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(format!("{}", excel_r + 1))
+                                    .text_size(px((font_pt - 0.5).max(10.0)))
+                                    .tabular_nums()
+                                    .font_weight(if row_selected || shifted {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if row_selected || shifted {
+                                        base.primary
+                                    } else {
+                                        base.fg_muted
+                                    }),
+                            );
+                        if has_gap_above {
+                            cell_btn = cell_btn.child(
+                                view()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.0))
+                                    .bg(base.primary)
+                                    .pointer_events(PointerEvents::None),
+                            );
+                        }
+                        col_box = col_box.child(cell_btn);
+                    }
+                    col_box.into_element()
                 }))
         },
     );
@@ -4376,10 +4849,14 @@ fn mount_persistent_data_table(
                     return;
                 };
                 if let Some(api) = table_handle.api::<DataTableApi>() {
+                    let target_vr = prepared.with_untracked(|g| {
+                        g.as_ref().map_or(next_edit.row, |p| {
+                            p.row_mapping.excel_to_visual_floor(next_edit.row)
+                        })
+                    });
                     let pinned_r = pinned_rows_memo.get_untracked();
-                    if !(pinned_r > 0 && scroll_y.get_untracked() > 0.5 && next_edit.row < pinned_r)
-                    {
-                        api.scroll_to_row(next_edit.row, Some(false));
+                    if !(pinned_r > 0 && scroll_y.get_untracked() > 0.5 && target_vr < pinned_r) {
+                        api.scroll_to_row(target_vr, Some(false));
                     }
                     api.scroll_to_column(format!("c{}", next_edit.abs_col), Some(false));
                 }
@@ -4400,6 +4877,7 @@ fn mount_persistent_data_table(
             }
         })
         .child(table_el)
+        .child(hidden_row_gutter_overlay)
         .child(frozen_rows_overlay)
         .child(freeze_pane_dividers_overlay)
         .child(cut_range_overlay)
@@ -4584,6 +5062,10 @@ mod tests {
             row_heights_pt: vec![24.0; 10],
             charts: Vec::new(),
             selection_stats: None,
+            hidden_rows: Vec::new(),
+            hidden_cols: Vec::new(),
+            auto_filter_range: None,
+            active_column_filter: None,
             cells: vec![header_a, header_b, row1_a, row1_b, row2_b],
         };
 
@@ -4628,6 +5110,10 @@ mod tests {
             row_heights_pt: vec![24.0; 5],
             charts: Vec::new(),
             selection_stats: None,
+            hidden_rows: Vec::new(),
+            hidden_cols: Vec::new(),
+            auto_filter_range: None,
+            active_column_filter: None,
             cells: vec![
                 sample_cell(0, 0, OfficeCellValueKind::Text, "A1"),
                 sample_cell(0, 1, OfficeCellValueKind::Text, "B1"),
@@ -5115,5 +5601,89 @@ mod tests {
             ),
             Some((140.0, 54.0))
         );
+    }
+
+    #[test]
+    fn hidden_rows_and_cols_visible_row_mapping_and_selection_translate_accurately() {
+        // Hide Excel 0-based rows 2, 3, 5 (rows 3, 4, 6 in 1-based Excel).
+        let mapping = VisibleRowMapping::new(20, 0, 10, 2, vec![5, 2, 3, 2]);
+        assert!(mapping.has_hidden_rows());
+        assert_eq!(mapping.visible_total_rows, 17);
+        assert_eq!(mapping.visual_data_start, 0);
+        assert_eq!(mapping.pinned_excel_rows, vec![0, 1]);
+
+        // Forward visual -> Excel mapping skips 2, 3, and 5 cleanly.
+        assert_eq!(mapping.visual_to_excel(0), 0);
+        assert_eq!(mapping.visual_to_excel(1), 1);
+        assert_eq!(mapping.visual_to_excel(2), 4);
+        assert_eq!(mapping.visual_to_excel(3), 6);
+        assert_eq!(mapping.visual_to_excel(4), 7);
+
+        // Reverse Excel -> visual mapping returns None on hidden rows and exact visual index on visible rows.
+        assert_eq!(mapping.excel_to_visual_exact(1), Some(1));
+        assert_eq!(mapping.excel_to_visual_exact(2), None);
+        assert_eq!(mapping.excel_to_visual_exact(3), None);
+        assert_eq!(mapping.excel_to_visual_exact(4), Some(2));
+        assert_eq!(mapping.excel_to_visual_exact(6), Some(3));
+        assert_eq!(mapping.next_visible_excel_row(1), 4);
+        assert_eq!(mapping.next_visible_excel_row(4), 6);
+
+        // Excel range spanning hidden rows collapses cleanly to the visible visual range.
+        assert_eq!(mapping.excel_range_to_visual(2, 3), None);
+        assert_eq!(mapping.excel_range_to_visual(1, 6), Some((1, 3)));
+        let mapped_sel =
+            map_anchor_to_table_selection_with_mapping("Orders!B2:C7", 0, 6, Some(&mapping))
+                .expect("mapped visible selection");
+        assert_eq!(mapped_sel.row, Some(1));
+        assert_eq!(
+            mapped_sel.range,
+            Some(DataTableCellRange::new(
+                DataTableCellPosition::new(1, 1),
+                DataTableCellPosition::new(3, 2),
+            ))
+        );
+
+        // Hidden column B (`col = 1`) sets `DataTableColumn::hidden = true` while preserving column indices.
+        let mut cell_r4 = sample_cell(4, 2, OfficeCellValueKind::Text, "Visible C5");
+        cell_r4.bold = true;
+        let vp = OfficeSheetViewport {
+            doc_version: "v2".to_owned(),
+            sheet_index: 0,
+            sheet_name: "Orders".to_owned(),
+            row_start: 0,
+            col_start: 0,
+            row_count: 6,
+            col_count: 3,
+            total_rows: 10,
+            total_cols: 3,
+            frozen_rows: 1,
+            frozen_cols: 0,
+            column_widths_pt: vec![100.0, 0.0, 120.0],
+            row_heights_pt: vec![24.0; 6],
+            charts: Vec::new(),
+            selection_stats: None,
+            hidden_rows: vec![2, 3],
+            hidden_cols: vec![1],
+            auto_filter_range: Some("A1:C10".to_owned()),
+            active_column_filter: None,
+            cells: vec![
+                sample_cell(0, 0, OfficeCellValueKind::Text, "Header"),
+                sample_cell(2, 0, OfficeCellValueKind::Text, "Hidden Row 3"),
+                cell_r4,
+            ],
+        };
+        let snap = OfficeUiSnapshot {
+            document: Some(PtrEqArc::new(sample_doc(Vec::new()))),
+            xlsx_viewport: Some(PtrEqArc::new(vp)),
+            ..OfficeUiSnapshot::default()
+        };
+        let grid = prepare_grid_from_snapshot(&snap).expect("prepared filtered grid");
+        assert!(!grid.columns[0].hidden);
+        assert!(grid.columns[1].hidden);
+        assert!(!grid.columns[2].hidden);
+        // Excel row 4 (`C5`) maps to visual row 2 in `cell_classes` because rows 2 & 3 are hidden.
+        assert_eq!(grid.cell_classes.len(), 1);
+        assert_eq!(grid.cell_classes[0].row, 2);
+        assert_eq!(grid.cell_classes[0].column, 2);
     }
 }

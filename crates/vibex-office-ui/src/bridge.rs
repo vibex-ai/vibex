@@ -520,6 +520,10 @@ pub enum OfficeUiCommand {
         row_count: u32,
         col_count: u32,
     },
+    RequestColumnFilterOptions {
+        sheet_index: usize,
+        col: u32,
+    },
     SelectAnchor {
         anchor: String,
         label: String,

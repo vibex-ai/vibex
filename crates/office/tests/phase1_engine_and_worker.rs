@@ -1889,3 +1889,214 @@ fn xlsx_arbitrary_freeze_panes_pinned_viewport_rows_and_column_autofit_round_tri
     assert!((reopened_vp.column_widths_pt[0] - vp_after.column_widths_pt[0]).abs() <= 1.0);
     assert!((reopened_vp.column_widths_pt[2] - 150.0).abs() <= 1.5);
 }
+
+#[test]
+fn xlsx_column_value_filter_and_hide_unhide_rows_cols_round_trip() {
+    let mut wb =
+        OfficeDocumentSession::create_new(None, OfficeCreateKind::Xlsx, None, None).unwrap();
+    let v0 = wb.snapshot().unwrap().doc_version;
+
+    // Seed a 6-row table (header row 1 + 5 data rows 2..6):
+    //   Row 1: Region | Status  | Amount
+    //   Row 2: East   | Paid    | 100
+    //   Row 3: West   | Pending | 200
+    //   Row 4: East   | Pending | 300
+    //   Row 5: North  | Paid    | 400
+    //   Row 6: East   | (blank) | 500
+    let seeded = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v0,
+            operations: vec![OfficeEditOperation::XlsxSetRangeInputs {
+                sheet_index: 0,
+                range_a1: "A1:C6".to_owned(),
+                inputs: vec![
+                    vec![
+                        "Region".to_owned(),
+                        "Status".to_owned(),
+                        "Amount".to_owned(),
+                    ],
+                    vec!["East".to_owned(), "Paid".to_owned(), "100".to_owned()],
+                    vec!["West".to_owned(), "Pending".to_owned(), "200".to_owned()],
+                    vec!["East".to_owned(), "Pending".to_owned(), "300".to_owned()],
+                    vec!["North".to_owned(), "Paid".to_owned(), "400".to_owned()],
+                    vec!["East".to_owned(), "".to_owned(), "500".to_owned()],
+                ],
+            }],
+        })
+        .unwrap();
+    assert!(seeded.applied, "refusal: {:?}", seeded.refusal);
+
+    // 1. Inspect column A filter summary before filtering: 3 distinct values (East=3, North=1, West=1).
+    let vp_init = wb.read_xlsx_viewport(0, 0, 0, 10, 4, Some("A1")).unwrap();
+    let flt_a = vp_init
+        .active_column_filter
+        .as_ref()
+        .expect("column A filter summary");
+    assert_eq!(flt_a.col, 0);
+    assert_eq!(flt_a.header_label, "Region");
+    assert_eq!(flt_a.values.len(), 3);
+    assert_eq!(
+        flt_a
+            .values
+            .iter()
+            .find(|v| v.value == "East")
+            .map(|v| (v.total_count, v.visible_count)),
+        Some((3, 3))
+    );
+
+    // 2. Filter column A to keep only "East" -> rows 3 (index 2: West) and 5 (index 4: North) are hidden!
+    let f1 = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: seeded.doc_version,
+            operations: vec![OfficeEditOperation::XlsxFilterColumnValues {
+                sheet_index: 0,
+                col: 0,
+                range_a1: None,
+                allowed_values: Some(vec!["East".to_owned()]),
+            }],
+        })
+        .unwrap();
+    assert!(f1.applied, "refusal: {:?}", f1.refusal);
+
+    let vp_f1 = wb.read_xlsx_viewport(0, 0, 0, 4, 4, Some("A1")).unwrap();
+    assert_eq!(vp_f1.hidden_rows, vec![2, 4]);
+    assert_eq!(vp_f1.auto_filter_range.as_deref(), Some("A1:C6"));
+    // Viewport skips hidden rows 2 & 4 and populates the next 4 visible Excel rows: 0, 1, 3, 5!
+    assert!(vp_f1.cells.iter().any(|c| c.a1 == "A6"));
+    assert!(!vp_f1.cells.iter().any(|c| c.a1 == "A3"));
+    assert!(!vp_f1.cells.iter().any(|c| c.a1 == "A5"));
+    // Active column filter summary STILL lists hidden values with visible_count == 0 so users can re-check them.
+    let flt_a_after = vp_f1
+        .active_column_filter
+        .as_ref()
+        .expect("column A summary after filter");
+    assert_eq!(
+        flt_a_after
+            .values
+            .iter()
+            .find(|v| v.value == "West")
+            .map(|v| (v.total_count, v.visible_count)),
+        Some((1, 0))
+    );
+
+    // 3. Cascading multi-column AND filter on column B: keep "Paid" and blank ("") -> row 4 (index 3: East/Pending) also hides!
+    let f2 = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: f1.doc_version,
+            operations: vec![OfficeEditOperation::XlsxFilterColumnValues {
+                sheet_index: 0,
+                col: 1,
+                range_a1: None,
+                allowed_values: Some(vec!["Paid".to_owned(), String::new()]),
+            }],
+        })
+        .unwrap();
+    assert!(f2.applied, "refusal: {:?}", f2.refusal);
+    let vp_f2 = wb.read_xlsx_viewport(0, 0, 0, 10, 4, Some("B1")).unwrap();
+    assert_eq!(vp_f2.hidden_rows, vec![2, 3, 4]);
+
+    // 4. Clearing ONLY column B filter restores row 4 (index 3: East/Pending) while keeping column A ("East") filter active!
+    let f3 = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: f2.doc_version,
+            operations: vec![OfficeEditOperation::XlsxFilterColumnValues {
+                sheet_index: 0,
+                col: 1,
+                range_a1: None,
+                allowed_values: None,
+            }],
+        })
+        .unwrap();
+    assert!(f3.applied, "refusal: {:?}", f3.refusal);
+    let vp_f3 = wb.read_xlsx_viewport(0, 0, 0, 10, 4, Some("B1")).unwrap();
+    assert_eq!(vp_f3.hidden_rows, vec![2, 4]);
+
+    // 5. Explicit Hide Columns (`B1`) + Unhide Columns via adjacent column (`A1`) neighbor expansion + Hide Rows (`A2:A2`) + Unhide All Rows (`range_a1: None`).
+    let hide_col = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: f3.doc_version,
+            operations: vec![OfficeEditOperation::XlsxSetColumnsHidden {
+                sheet_index: 0,
+                range_a1: Some("B1".to_owned()),
+                hidden: true,
+            }],
+        })
+        .unwrap();
+    assert!(hide_col.applied);
+    let vp_hc = wb.read_xlsx_viewport(0, 0, 0, 10, 4, None).unwrap();
+    assert_eq!(vp_hc.hidden_cols, vec![1]);
+
+    // Save & reopen round-trip MUST persist both hidden rows (`[2, 4]`), hidden column B (`[1]`), and AutoFilter range (`A1:C6`)!
+    let (saved_bytes, verify_report) = wb.save_in_place_bytes().unwrap();
+    assert!(verify_report.passed, "{verify_report:?}");
+    let reopened = OfficeDocumentSession::open_bytes(
+        None,
+        Some("filtered_hidden.xlsx".to_owned()),
+        None,
+        saved_bytes,
+        false,
+        None,
+    )
+    .unwrap();
+    let reopened_vp = reopened
+        .read_xlsx_viewport(0, 0, 0, 10, 4, Some("A1"))
+        .unwrap();
+    assert_eq!(reopened_vp.hidden_rows, vec![2, 4]);
+    assert_eq!(reopened_vp.hidden_cols, vec![1]);
+    assert_eq!(reopened_vp.auto_filter_range.as_deref(), Some("A1:C6"));
+
+    // Selecting adjacent column `A1` and clicking "Unhide selected columns" expands into contiguous hidden neighbor B!
+    let unhide_col = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: hide_col.doc_version,
+            operations: vec![OfficeEditOperation::XlsxSetColumnsHidden {
+                sheet_index: 0,
+                range_a1: Some("A1".to_owned()),
+                hidden: false,
+            }],
+        })
+        .unwrap();
+    assert!(unhide_col.applied);
+    assert!(
+        wb.read_xlsx_viewport(0, 0, 0, 10, 4, None)
+            .unwrap()
+            .hidden_cols
+            .is_empty()
+    );
+
+    // Single-step Undo re-hides column B cleanly, Redo unhides it again.
+    let _ = wb.step_history(false).unwrap();
+    assert_eq!(
+        wb.read_xlsx_viewport(0, 0, 0, 10, 4, None)
+            .unwrap()
+            .hidden_cols,
+        vec![1]
+    );
+    let _ = wb.step_history(true).unwrap();
+    assert!(
+        wb.read_xlsx_viewport(0, 0, 0, 10, 4, None)
+            .unwrap()
+            .hidden_cols
+            .is_empty()
+    );
+
+    // Unhide all rows (`range_a1: None`) restores every filtered/hidden row in one step.
+    let v_before_show_all = wb.snapshot().unwrap().doc_version;
+    let show_all = wb
+        .apply_edits(&OfficeEditRequest {
+            expect_version: v_before_show_all,
+            operations: vec![OfficeEditOperation::XlsxSetRowsHidden {
+                sheet_index: 0,
+                range_a1: None,
+                hidden: false,
+            }],
+        })
+        .unwrap();
+    assert!(show_all.applied);
+    assert!(
+        wb.read_xlsx_viewport(0, 0, 0, 10, 4, None)
+            .unwrap()
+            .hidden_rows
+            .is_empty()
+    );
+}

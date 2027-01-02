@@ -4,13 +4,15 @@
 //!   with trailing tonal-accent AI Co-Authoring action
 //! - Bottom-Right: Font-Substitution Trigger + Zoom Stepper Capsule (`[ − 100% + ]`)
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    OfficeDocumentSnapshot, OfficeDocxFlowBlock, OfficeEditOperation, OfficeEngineFamily,
-    OfficeFormatSummary,
+    OfficeColumnFilterSummary, OfficeColumnFilterValue, OfficeDocumentSnapshot,
+    OfficeDocxFlowBlock, OfficeEditOperation, OfficeEngineFamily, OfficeFormatSummary,
+    OfficeSheetViewport,
 };
 use vibex_nsh_ui::icons;
 
@@ -30,11 +32,31 @@ pub enum OfficeDockPopover {
     DocxParagraphStyle,
     XlsxFillColor,
     XlsxNumberFormat,
+    XlsxColumnFilter,
     XlsxDataOps,
     XlsxFreezePanes,
     XlsxConditionalFormatting,
     XlsxSheetOps,
     PptxInsertShape,
+}
+
+/// Cached checked-values draft keyed by `(sheet_index, col, doc_version)` for the
+/// interactive column value filter checklist popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlsxFilterCheckedDraft {
+    pub sheet_index: usize,
+    pub col: u32,
+    pub doc_version: String,
+    pub values: Vec<String>,
+}
+
+/// Ephemeral client-side signals driving the interactive XLSX per-column value
+/// filter checklist popover without mutating the workbook until "Apply".
+#[derive(Clone, Copy)]
+pub struct XlsxFilterPopoverState {
+    pub search_draft: Signal<String>,
+    pub target_col: Signal<u32>,
+    pub checked_draft: Signal<Option<XlsxFilterCheckedDraft>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -43,6 +65,7 @@ pub fn render_bottom_floating_dock(
     doc: &OfficeDocumentSnapshot,
     theme: OfficeTheme,
     dock_popover: Signal<OfficeDockPopover>,
+    filter_state: XlsxFilterPopoverState,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     sheet_renaming: Signal<Option<usize>>,
@@ -74,6 +97,7 @@ pub fn render_bottom_floating_dock(
         doc,
         theme,
         dock_popover,
+        filter_state,
         ai_popover_open,
         note_popover_open,
         Arc::clone(&bridge),
@@ -372,11 +396,13 @@ fn render_left_sheet_capsule(
     outer.into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_center_tool_pod(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
     theme: OfficeTheme,
     dock_popover: Signal<OfficeDockPopover>,
+    filter_state: XlsxFilterPopoverState,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -436,6 +462,7 @@ fn render_center_tool_pod(
             doc,
             theme,
             dock_popover,
+            filter_state,
             ai_popover_open,
             note_popover_open,
             bridge,
@@ -744,11 +771,13 @@ fn render_review_mode_pod(
         .into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_edit_mode_pod(
     snap: &OfficeUiSnapshot,
     doc: &OfficeDocumentSnapshot,
     theme: OfficeTheme,
     dock_popover: Signal<OfficeDockPopover>,
+    filter_state: XlsxFilterPopoverState,
     ai_popover_open: Signal<bool>,
     note_popover_open: Signal<bool>,
     bridge: Arc<OfficeBridge>,
@@ -1489,7 +1518,61 @@ fn render_edit_mode_pod(
                 ),
             };
 
+            let hidden_row_count = snap
+                .xlsx_viewport
+                .as_ref()
+                .map_or(0, |v| v.hidden_rows.len());
+            let auto_filter_on = snap.auto_filter_enabled
+                || snap
+                    .xlsx_viewport
+                    .as_ref()
+                    .is_some_and(|v| v.auto_filter_range.is_some());
+            let filter_btn_active = hidden_row_count > 0
+                || auto_filter_on
+                || dock_popover.get() == OfficeDockPopover::XlsxColumnFilter;
+            let filter_btn_label = if hidden_row_count > 0 {
+                locale.tr_fmt(
+                    "Filter ({n} hidden) ▾",
+                    "筛选 (藏 {n} 行) ▾",
+                    "篩選 (藏 {n} 列) ▾",
+                    &[("n", hidden_row_count.to_string())],
+                )
+            } else if auto_filter_on {
+                locale
+                    .tr("Filter · On ▾", "筛选 · 开 ▾", "篩選 · 開 ▾")
+                    .to_owned()
+            } else {
+                locale.tr("Filter ▾", "筛选 ▾", "篩選 ▾").to_owned()
+            };
+            let (_, sel_col_for_filter) = active_xlsx_row_col_zero_based(snap);
+            let b_filter_opts = Arc::clone(&bridge);
+
             let data_well = sub_well(theme)
+                .child(pod_text_btn(
+                    filter_btn_label,
+                    Some(icons::filter()),
+                    filter_btn_active,
+                    snap.busy,
+                    theme,
+                    move || {
+                        let opening =
+                            dock_popover.get_untracked() != OfficeDockPopover::XlsxColumnFilter;
+                        if opening {
+                            filter_state.target_col.set(sel_col_for_filter);
+                            filter_state.search_draft.set(String::new());
+                            b_filter_opts.send(OfficeUiCommand::RequestColumnFilterOptions {
+                                sheet_index: sheet_idx,
+                                col: sel_col_for_filter,
+                            });
+                        }
+                        toggle_dock_popover(
+                            dock_popover,
+                            OfficeDockPopover::XlsxColumnFilter,
+                            ai_popover_open,
+                            note_popover_open,
+                        );
+                    },
+                ))
                 .child(pod_text_btn(
                     locale.tr("Rows & Sort ▾", "行列与排序 ▾", "行列與排序 ▾"),
                     Some(icons::arrow_up_down()),
@@ -1636,11 +1719,13 @@ fn render_right_scale_capsule(
 }
 
 /// Renders the active dock sub-popover floating directly above the center tool pod.
+#[allow(clippy::too_many_arguments)]
 pub fn render_dock_popover_overlay(
     snap: &OfficeUiSnapshot,
     kind: OfficeDockPopover,
     dock_popover: Signal<OfficeDockPopover>,
     conditional_threshold_draft: Signal<String>,
+    filter_state: XlsxFilterPopoverState,
     theme: OfficeTheme,
     bridge: Arc<OfficeBridge>,
 ) -> AnyElement {
@@ -1823,6 +1908,14 @@ pub fn render_dock_popover_overlay(
             }
             col.into_element()
         }
+        OfficeDockPopover::XlsxColumnFilter => render_xlsx_column_filter_popover(
+            snap,
+            sheet_idx,
+            dock_popover,
+            filter_state,
+            theme,
+            bridge,
+        ),
         OfficeDockPopover::XlsxDataOps => {
             let sort_range = if range_a1.contains(':') {
                 range_a1.clone()
@@ -1834,6 +1927,14 @@ pub fn render_dock_popover_overlay(
             } else {
                 range_a1.clone()
             };
+            let hidden_rows_cnt = snap
+                .xlsx_viewport
+                .as_ref()
+                .map_or(0, |v| v.hidden_rows.len());
+            let hidden_cols_cnt = snap
+                .xlsx_viewport
+                .as_ref()
+                .map_or(0, |v| v.hidden_cols.len());
 
             let b_asc = Arc::clone(&bridge);
             let r_asc = sort_range.clone();
@@ -1848,16 +1949,27 @@ pub fn render_dock_popover_overlay(
             let r_row_after = range_a1.clone();
             let b_del_row = Arc::clone(&bridge);
             let r_del_row = range_a1.clone();
+            let b_hide_row = Arc::clone(&bridge);
+            let r_hide_row = range_a1.clone();
+            let b_unhide_row = Arc::clone(&bridge);
+            let r_unhide_row = range_a1.clone();
             let b_col = Arc::clone(&bridge);
             let r_col = range_a1.clone();
             let b_del_col = Arc::clone(&bridge);
             let r_del_col = range_a1.clone();
+            let b_hide_col = Arc::clone(&bridge);
+            let r_hide_col = range_a1.clone();
+            let b_unhide_col = Arc::clone(&bridge);
+            let r_unhide_col = range_a1.clone();
             let b_autofit = Arc::clone(&bridge);
             let r_autofit = range_a1.clone();
-            let b_clr = bridge;
+            let b_clr = Arc::clone(&bridge);
             let r_clr = range_a1;
 
-            popover_card_shell(224.0, theme)
+            let mut list = view()
+                .w_full()
+                .flex_col()
+                .gap(px(2.0))
                 .child(popover_item_btn(
                     locale.tr(
                         "Clear selected cells (Del)",
@@ -1921,6 +2033,13 @@ pub fn render_dock_popover_overlay(
                         ]));
                     },
                 ))
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(base.divider_border),
+                )
                 .child(popover_item_btn(
                     locale.tr("Insert row above", "在上方插入一行", "在上方插入一列"),
                     theme,
@@ -1963,6 +2082,63 @@ pub fn render_dock_popover_overlay(
                     },
                 ))
                 .child(popover_item_btn(
+                    locale.tr("Hide selected rows", "隐藏所选行", "隱藏所選列"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_hide_row.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetRowsHidden {
+                                sheet_index: sheet_idx,
+                                range_a1: Some(r_hide_row.clone()),
+                                hidden: true,
+                            },
+                        ]));
+                    },
+                ))
+                .child(popover_item_btn(
+                    locale.tr("Unhide selected rows", "取消隐藏所选行", "取消隱藏所選列"),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_unhide_row.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetRowsHidden {
+                                sheet_index: sheet_idx,
+                                range_a1: Some(r_unhide_row.clone()),
+                                hidden: false,
+                            },
+                        ]));
+                    },
+                ));
+
+            if hidden_rows_cnt > 0 {
+                let b_unhide_all_rows = Arc::clone(&bridge);
+                let lbl = locale.tr_fmt(
+                    "Unhide all rows ({n})",
+                    "取消隐藏全部行 ({n})",
+                    "取消隱藏全部列 ({n})",
+                    &[("n", hidden_rows_cnt.to_string())],
+                );
+                list = list.child(popover_item_btn(&lbl, theme, move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b_unhide_all_rows.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxSetRowsHidden {
+                            sheet_index: sheet_idx,
+                            range_a1: None,
+                            hidden: false,
+                        },
+                    ]));
+                }));
+            }
+
+            list = list
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(base.divider_border),
+                )
+                .child(popover_item_btn(
                     locale.tr("Insert column left", "在左侧插入一列", "在左側插入一欄"),
                     theme,
                     move || {
@@ -1990,22 +2166,78 @@ pub fn render_dock_popover_overlay(
                     },
                 ))
                 .child(popover_item_btn(
-                    locale.tr(
-                        "AutoFit selected column width",
-                        "自动适配列宽 (AutoFit)",
-                        "自動調整欄寬 (AutoFit)",
-                    ),
+                    locale.tr("Hide selected columns", "隐藏所选列", "隱藏所選欄"),
                     theme,
                     move || {
                         dock_popover.set(OfficeDockPopover::None);
-                        b_autofit.send(OfficeUiCommand::ApplyEdits(vec![
-                            OfficeEditOperation::XlsxAutoFitColumns {
+                        b_hide_col.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetColumnsHidden {
                                 sheet_index: sheet_idx,
-                                range_a1: r_autofit.clone(),
+                                range_a1: Some(r_hide_col.clone()),
+                                hidden: true,
                             },
                         ]));
                     },
                 ))
+                .child(popover_item_btn(
+                    locale.tr(
+                        "Unhide selected columns",
+                        "取消隐藏所选列",
+                        "取消隱藏所選欄",
+                    ),
+                    theme,
+                    move || {
+                        dock_popover.set(OfficeDockPopover::None);
+                        b_unhide_col.send(OfficeUiCommand::ApplyEdits(vec![
+                            OfficeEditOperation::XlsxSetColumnsHidden {
+                                sheet_index: sheet_idx,
+                                range_a1: Some(r_unhide_col.clone()),
+                                hidden: false,
+                            },
+                        ]));
+                    },
+                ));
+
+            if hidden_cols_cnt > 0 {
+                let b_unhide_all_cols = Arc::clone(&bridge);
+                let lbl = locale.tr_fmt(
+                    "Unhide all columns ({n})",
+                    "取消隐藏全部列 ({n})",
+                    "取消隱藏全部欄 ({n})",
+                    &[("n", hidden_cols_cnt.to_string())],
+                );
+                list = list.child(popover_item_btn(&lbl, theme, move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b_unhide_all_cols.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxSetColumnsHidden {
+                            sheet_index: sheet_idx,
+                            range_a1: None,
+                            hidden: false,
+                        },
+                    ]));
+                }));
+            }
+
+            list = list.child(popover_item_btn(
+                locale.tr(
+                    "AutoFit selected column width",
+                    "自动适配列宽 (AutoFit)",
+                    "自動調整欄寬 (AutoFit)",
+                ),
+                theme,
+                move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    b_autofit.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxAutoFitColumns {
+                            sheet_index: sheet_idx,
+                            range_a1: r_autofit.clone(),
+                        },
+                    ]));
+                },
+            ));
+
+            popover_card_shell(236.0, theme)
+                .child(scroll().w_full().max_h(px(340.0)).child(list))
                 .into_element()
         }
         OfficeDockPopover::XlsxConditionalFormatting => {
@@ -2708,4 +2940,594 @@ fn active_xlsx_cell_state(snap: &OfficeUiSnapshot) -> Option<&vibex_core::Office
         .cells
         .iter()
         .find(|c| c.row == row && c.col == col)
+}
+
+fn resolve_column_filter_summary(
+    vp: &OfficeSheetViewport,
+    target_col: u32,
+) -> OfficeColumnFilterSummary {
+    if let Some(summary) = vp.active_column_filter.as_ref()
+        && summary.col == target_col
+    {
+        return summary.clone();
+    }
+    let col_letter = crate::xlsx_grid::col_index_to_letters(target_col);
+    let header_label = vp
+        .cells
+        .iter()
+        .find(|c| c.row == 0 && c.col == target_col && !c.display_value.trim().is_empty())
+        .map(|c| c.display_value.clone())
+        .unwrap_or_else(|| format!("Column {col_letter}"));
+    let hidden_set: HashSet<u32> = vp.hidden_rows.iter().copied().collect();
+    let mut counts: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let data_end = vp.total_rows.saturating_sub(1).max(1);
+    for cell in &vp.cells {
+        if cell.col == target_col && cell.row >= 1 && cell.row <= data_end {
+            let entry = counts.entry(cell.display_value.clone()).or_insert((0, 0));
+            entry.0 += 1;
+            if !hidden_set.contains(&cell.row) {
+                entry.1 += 1;
+            }
+        }
+    }
+    let values = counts
+        .into_iter()
+        .map(
+            |(value, (total_count, visible_count))| OfficeColumnFilterValue {
+                value,
+                total_count,
+                visible_count,
+            },
+        )
+        .collect();
+    OfficeColumnFilterSummary {
+        col: target_col,
+        col_letter,
+        header_label,
+        header_row: 0,
+        data_row_start: 1,
+        data_row_end: data_end,
+        values,
+        truncated: false,
+    }
+}
+
+fn resolve_checked_filter_set(
+    draft: &Option<XlsxFilterCheckedDraft>,
+    sheet_idx: usize,
+    col: u32,
+    doc_version: &str,
+    summary: &OfficeColumnFilterSummary,
+) -> HashSet<String> {
+    if let Some(d) = draft
+        && d.sheet_index == sheet_idx
+        && d.col == col
+        && d.doc_version == doc_version
+    {
+        return d.values.iter().cloned().collect();
+    }
+    let has_hidden = summary
+        .values
+        .iter()
+        .any(|v| v.visible_count < v.total_count);
+    if has_hidden {
+        summary
+            .values
+            .iter()
+            .filter(|v| v.visible_count > 0)
+            .map(|v| v.value.clone())
+            .collect()
+    } else {
+        summary.values.iter().map(|v| v.value.clone()).collect()
+    }
+}
+
+fn render_xlsx_column_filter_popover(
+    snap: &OfficeUiSnapshot,
+    sheet_idx: usize,
+    dock_popover: Signal<OfficeDockPopover>,
+    filter_state: XlsxFilterPopoverState,
+    theme: OfficeTheme,
+    bridge: Arc<OfficeBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let base = theme.base;
+    let Some(vp) = snap.xlsx_viewport.as_ref() else {
+        return view().into_element();
+    };
+    let total_cols = vp.total_cols.max(1);
+    let target_col = filter_state
+        .target_col
+        .get()
+        .min(total_cols.saturating_sub(1));
+    let summary = resolve_column_filter_summary(vp, target_col);
+    let doc_ver = vp.doc_version.clone();
+    let hidden_rows_cnt = vp.hidden_rows.len();
+
+    let draft_now = filter_state.checked_draft.get();
+    let checked_set =
+        resolve_checked_filter_set(&draft_now, sheet_idx, target_col, &doc_ver, &summary);
+    let query_lower = filter_state.search_draft.get().trim().to_lowercase();
+    let blank_label = locale.tr("(Blanks)", "(空白)", "(空白)");
+
+    let filtered_items: Vec<&OfficeColumnFilterValue> = summary
+        .values
+        .iter()
+        .filter(|item| {
+            if query_lower.is_empty() {
+                true
+            } else {
+                let shown = if item.value.is_empty() {
+                    blank_label
+                } else {
+                    item.value.as_str()
+                };
+                shown.to_lowercase().contains(&query_lower)
+            }
+        })
+        .collect();
+
+    let b_prev = Arc::clone(&bridge);
+    let b_next = Arc::clone(&bridge);
+    let header_bar = view()
+        .w_full()
+        .px(px(4.0))
+        .pb(px(4.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(4.0))
+        .child(pod_icon_btn_with_tip(
+            icons::chevron_left(),
+            locale.tr("Previous column", "切换到上一列", "切換到上一欄"),
+            false,
+            target_col == 0,
+            theme,
+            move || {
+                if target_col > 0 {
+                    let next_c = target_col - 1;
+                    filter_state.target_col.set(next_c);
+                    filter_state.search_draft.set(String::new());
+                    b_prev.send(OfficeUiCommand::RequestColumnFilterOptions {
+                        sheet_index: sheet_idx,
+                        col: next_c,
+                    });
+                }
+            },
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .child(
+                    text(summary.col_letter.clone())
+                        .text_size(px(11.0))
+                        .font_family(SharedString::from("monospace"))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(base.primary),
+                )
+                .child(
+                    text(summary.header_label.clone())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(base.fg)
+                        .truncate(),
+                ),
+        )
+        .child(pod_icon_btn_with_tip(
+            icons::chevron_right(),
+            locale.tr("Next column", "切换到下一列", "切換到下一欄"),
+            false,
+            target_col + 1 >= total_cols,
+            theme,
+            move || {
+                if target_col + 1 < total_cols {
+                    let next_c = target_col + 1;
+                    filter_state.target_col.set(next_c);
+                    filter_state.search_draft.set(String::new());
+                    b_next.send(OfficeUiCommand::RequestColumnFilterOptions {
+                        sheet_index: sheet_idx,
+                        col: next_c,
+                    });
+                }
+            },
+        ));
+
+    let search_box = view().w_full().px(px(4.0)).pb(px(4.0)).child(
+        view()
+            .w_full()
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .bg(base.field_bg(false))
+            .border_1()
+            .border_color(base.input_border)
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                svg(icons::search())
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(base.fg_muted),
+            )
+            .child(
+                input()
+                    .value(move || filter_state.search_draft.get())
+                    .placeholder(locale.tr("Search values", "搜索当前列取值", "搜尋目前欄取值"))
+                    .placeholder_color(base.fg_muted)
+                    .caret_color(base.primary)
+                    .text_size(px(11.5))
+                    .text_color(base.fg)
+                    .w_full()
+                    .on_change(move |v: &str| filter_state.search_draft.set(v.to_owned()))
+                    .on_key_press(move |k: &str| {
+                        if k == "Escape" {
+                            dock_popover.set(OfficeDockPopover::None);
+                        }
+                    }),
+            ),
+    );
+
+    let matching_values_all: Vec<String> = filtered_items
+        .iter()
+        .map(|item| item.value.clone())
+        .collect();
+    let matching_values_clear = matching_values_all.clone();
+    let summary_for_all = summary.clone();
+    let summary_for_clear = summary.clone();
+    let ver_for_all = doc_ver.clone();
+    let ver_for_clear = doc_ver.clone();
+    let has_search_query = !query_lower.is_empty();
+
+    let checked_count = summary
+        .values
+        .iter()
+        .filter(|v| checked_set.contains(&v.value))
+        .count();
+    let total_distinct = summary.values.len();
+
+    let bulk_bar = view()
+        .w_full()
+        .px(px(6.0))
+        .pb(px(4.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    button()
+                        .on_press(move || {
+                            let cur = filter_state.checked_draft.get_untracked();
+                            let mut set = if has_search_query {
+                                resolve_checked_filter_set(
+                                    &cur,
+                                    sheet_idx,
+                                    target_col,
+                                    &ver_for_all,
+                                    &summary_for_all,
+                                )
+                            } else {
+                                HashSet::new()
+                            };
+                            for v in &matching_values_all {
+                                set.insert(v.clone());
+                            }
+                            filter_state.checked_draft.set(Some(XlsxFilterCheckedDraft {
+                                sheet_index: sheet_idx,
+                                col: target_col,
+                                doc_version: ver_for_all.clone(),
+                                values: set.into_iter().collect(),
+                            }));
+                        })
+                        .child(
+                            text(locale.tr("Select all", "全选", "全選"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(base.primary),
+                        ),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            let next_vec = if has_search_query {
+                                let cur = filter_state.checked_draft.get_untracked();
+                                let mut set = resolve_checked_filter_set(
+                                    &cur,
+                                    sheet_idx,
+                                    target_col,
+                                    &ver_for_clear,
+                                    &summary_for_clear,
+                                );
+                                for v in &matching_values_clear {
+                                    set.remove(v);
+                                }
+                                set.into_iter().collect()
+                            } else {
+                                Vec::new()
+                            };
+                            filter_state.checked_draft.set(Some(XlsxFilterCheckedDraft {
+                                sheet_index: sheet_idx,
+                                col: target_col,
+                                doc_version: ver_for_clear.clone(),
+                                values: next_vec,
+                            }));
+                        })
+                        .child(
+                            text(locale.tr("Clear", "清空", "清空"))
+                                .text_size(px(11.0))
+                                .text_color(base.fg_secondary),
+                        ),
+                ),
+        )
+        .child(
+            text(format!("{checked_count}/{total_distinct}"))
+                .text_size(px(10.5))
+                .tabular_nums()
+                .font_family(SharedString::from("monospace"))
+                .text_color(base.fg_muted),
+        );
+
+    let mut value_list = view().w_full().flex_col().gap(px(1.0));
+    if filtered_items.is_empty() {
+        value_list = value_list.child(
+            view()
+                .w_full()
+                .py(px(16.0))
+                .flex_row()
+                .justify_center()
+                .child(
+                    text(locale.tr("No matching values", "无匹配取值", "無符合取值"))
+                        .text_size(px(11.5))
+                        .text_color(base.fg_muted),
+                ),
+        );
+    } else {
+        for item in filtered_items {
+            let raw_val = item.value.clone();
+            let is_checked = checked_set.contains(&raw_val);
+            let display_label = if raw_val.is_empty() {
+                blank_label.to_owned()
+            } else {
+                raw_val.clone()
+            };
+            let is_blank = raw_val.is_empty();
+            let total_cnt = item.total_count;
+            let summary_toggle = summary.clone();
+            let ver_toggle = doc_ver.clone();
+
+            let check_box = view()
+                .size(px(14.0))
+                .rounded(px(4.0))
+                .flex_shrink_0()
+                .bg(if is_checked {
+                    base.primary
+                } else {
+                    base.canvas_bg
+                })
+                .border_1()
+                .border_color(if is_checked {
+                    base.primary
+                } else {
+                    base.input_border
+                })
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(if is_checked {
+                    svg(icons::check())
+                        .size(px(10.0))
+                        .text_color(base.primary_fg)
+                        .into_element()
+                } else {
+                    view().into_element()
+                });
+
+            let mut label_txt = text(display_label)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .text_color(if is_blank { base.fg_muted } else { base.fg })
+                .truncate();
+            if is_blank {
+                label_txt = label_txt.italic();
+            }
+
+            value_list = value_list.child(
+                button()
+                    .on_press(move || {
+                        let cur = filter_state.checked_draft.get_untracked();
+                        let mut set = resolve_checked_filter_set(
+                            &cur,
+                            sheet_idx,
+                            target_col,
+                            &ver_toggle,
+                            &summary_toggle,
+                        );
+                        if !set.remove(&raw_val) {
+                            set.insert(raw_val.clone());
+                        }
+                        filter_state.checked_draft.set(Some(XlsxFilterCheckedDraft {
+                            sheet_index: sheet_idx,
+                            col: target_col,
+                            doc_version: ver_toggle.clone(),
+                            values: set.into_iter().collect(),
+                        }));
+                    })
+                    .w_full()
+                    .h(px(26.0))
+                    .px(px(6.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| s.bg(base.surface_hover))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(check_box)
+                    .child(label_txt)
+                    .child(
+                        text(format!("{total_cnt}"))
+                            .text_size(px(10.5))
+                            .tabular_nums()
+                            .text_color(base.fg_muted)
+                            .flex_shrink_0(),
+                    ),
+            );
+        }
+    }
+
+    let b_apply = Arc::clone(&bridge);
+    let summary_apply = summary.clone();
+    let ver_apply = doc_ver;
+    let b_clear_col = Arc::clone(&bridge);
+
+    let mut footer_row = view()
+        .w_full()
+        .pt(px(6.0))
+        .px(px(4.0))
+        .border_t_1()
+        .border_color(base.divider_border)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            button()
+                .on_press(move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    filter_state.checked_draft.set(None);
+                    b_clear_col.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxFilterColumnValues {
+                            sheet_index: sheet_idx,
+                            col: target_col,
+                            range_a1: None,
+                            allowed_values: None,
+                        },
+                    ]));
+                })
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .bg(theme.sub_well_bg)
+                .hover(move |s| s.bg(base.surface_hover))
+                .flex_row()
+                .items_center()
+                .child(
+                    text(locale.tr("Clear col", "清除此列", "清除此欄"))
+                        .text_size(px(11.0))
+                        .text_color(base.fg_secondary),
+                ),
+        )
+        .child(
+            button()
+                .on_press(move || {
+                    let cur = filter_state.checked_draft.get_untracked();
+                    let set = resolve_checked_filter_set(
+                        &cur,
+                        sheet_idx,
+                        target_col,
+                        &ver_apply,
+                        &summary_apply,
+                    );
+                    let all_checked = !summary_apply.values.is_empty()
+                        && summary_apply
+                            .values
+                            .iter()
+                            .all(|item| set.contains(&item.value));
+                    let allowed_values = if all_checked {
+                        None
+                    } else {
+                        Some(set.into_iter().collect::<Vec<String>>())
+                    };
+                    dock_popover.set(OfficeDockPopover::None);
+                    filter_state.checked_draft.set(None);
+                    b_apply.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxFilterColumnValues {
+                            sheet_index: sheet_idx,
+                            col: target_col,
+                            range_a1: None,
+                            allowed_values,
+                        },
+                    ]));
+                })
+                .h(px(26.0))
+                .px(px(11.0))
+                .rounded(px(7.0))
+                .bg(base.primary)
+                .hover(move |s| s.bg(vibex_nsh_ui::with_alpha(base.primary, 0.90)))
+                .flex_row()
+                .items_center()
+                .child(
+                    text(locale.tr("Apply filter", "应用筛选", "套用篩選"))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(base.primary_fg),
+                ),
+        );
+
+    if hidden_rows_cnt > 0 {
+        let b_show_all = bridge;
+        footer_row = footer_row.child(
+            button()
+                .on_press(move || {
+                    dock_popover.set(OfficeDockPopover::None);
+                    filter_state.checked_draft.set(None);
+                    b_show_all.send(OfficeUiCommand::ApplyEdits(vec![
+                        OfficeEditOperation::XlsxSetRowsHidden {
+                            sheet_index: sheet_idx,
+                            range_a1: None,
+                            hidden: false,
+                        },
+                    ]));
+                })
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .bg(theme.sub_well_bg)
+                .hover(move |s| s.bg(base.surface_hover))
+                .flex_row()
+                .items_center()
+                .child(
+                    text(locale.tr("Show all", "显示全部", "顯示全部"))
+                        .text_size(px(11.0))
+                        .text_color(base.primary),
+                ),
+        );
+    }
+
+    let mut card = popover_card_shell(284.0, theme)
+        .child(header_bar)
+        .child(search_box)
+        .child(bulk_bar)
+        .child(
+            view()
+                .w_full()
+                .border_t_1()
+                .border_color(base.divider_border)
+                .pt(px(3.0))
+                .child(scroll().w_full().max_h(px(210.0)).child(value_list)),
+        );
+
+    if summary.truncated {
+        card = card.child(
+            view().w_full().px(px(6.0)).pt(px(2.0)).child(
+                text(locale.tr(
+                    "Showing first 200 distinct values",
+                    "仅展示前 200 个不重复取值",
+                    "僅顯示前 200 個不重複取值",
+                ))
+                .text_size(px(10.0))
+                .text_color(base.fg_muted),
+            ),
+        );
+    }
+
+    card.child(footer_row).into_element()
 }

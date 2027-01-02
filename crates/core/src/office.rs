@@ -425,6 +425,27 @@ pub struct OfficeSheetChartMeta {
     pub anchor_to_a1: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficeColumnFilterValue {
+    pub value: String,
+    pub total_count: u32,
+    pub visible_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficeColumnFilterSummary {
+    pub col: u32,
+    pub col_letter: String,
+    pub header_label: String,
+    pub header_row: u32,
+    pub data_row_start: u32,
+    pub data_row_end: u32,
+    pub values: Vec<OfficeColumnFilterValue>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfficeSheetViewport {
@@ -444,6 +465,14 @@ pub struct OfficeSheetViewport {
     pub cells: Vec<OfficeViewportCell>,
     pub selection_stats: Option<OfficeSelectionStats>,
     pub charts: Vec<OfficeSheetChartMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_rows: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_cols: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_filter_range: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_column_filter: Option<OfficeColumnFilterSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -781,6 +810,26 @@ pub enum OfficeEditOperation {
     XlsxAutoFitColumns {
         sheet_index: usize,
         range_a1: String,
+    },
+    XlsxSetRowsHidden {
+        sheet_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range_a1: Option<String>,
+        hidden: bool,
+    },
+    XlsxSetColumnsHidden {
+        sheet_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range_a1: Option<String>,
+        hidden: bool,
+    },
+    XlsxFilterColumnValues {
+        sheet_index: usize,
+        col: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range_a1: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_values: Option<Vec<String>>,
     },
     PptxSetSlideNotes {
         slide_index: usize,

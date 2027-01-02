@@ -1464,6 +1464,10 @@ impl OfficeSurface {
         self.document = Some(PtrEqArc::new(bundle.document));
         self.outline = bundle.outline.map(PtrEqArc::new);
         self.rendered_pages = PtrEqArc::from_arc(Arc::from(bundle.rendered_pages));
+        self.auto_filter_enabled = bundle
+            .xlsx_viewport
+            .as_ref()
+            .is_some_and(|vp| vp.auto_filter_range.is_some());
         self.xlsx_viewport = bundle.xlsx_viewport.map(PtrEqArc::new);
         self.metafile = bundle.metafile.map(PtrEqArc::new);
         self.selected_proposal_id = bundle.selected_proposal_id;
@@ -1826,6 +1830,23 @@ impl OfficeSurface {
                         cx,
                     );
                 }
+            }
+            OfficeUiCommand::RequestColumnFilterOptions { sheet_index, col } => {
+                let (row_start, col_start, row_count, col_count) = self
+                    .xlsx_viewport
+                    .as_ref()
+                    .map(|v| (v.row_start, v.col_start, v.row_count, v.col_count))
+                    .unwrap_or((0, 0, INITIAL_XLSX_ROW_WINDOW, INITIAL_XLSX_COL_WINDOW));
+                let col_a1 = format!("{}1", vibex_office_ui::xlsx_grid::col_index_to_letters(col));
+                self.fetch_xlsx_viewport(
+                    sheet_index,
+                    row_start,
+                    col_start,
+                    row_count.max(INITIAL_XLSX_ROW_WINDOW),
+                    col_count.max(INITIAL_XLSX_COL_WINDOW),
+                    Some(col_a1),
+                    cx,
+                );
             }
             OfficeUiCommand::SelectAnchor {
                 anchor,
@@ -2190,6 +2211,7 @@ impl OfficeSurface {
                                         .then(|| found.display_value.clone())
                                 });
                         }
+                        this.auto_filter_enabled = viewport.auto_filter_range.is_some();
                         this.xlsx_viewport = Some(PtrEqArc::new(viewport));
                         this.mark_dirty(cx);
                     }
@@ -2491,6 +2513,18 @@ impl OfficeSurface {
             .map(|v| (v.row_start, v.col_start, v.row_count, v.col_count))
             .unwrap_or((0, 0, INITIAL_XLSX_ROW_WINDOW, INITIAL_XLSX_COL_WINDOW));
         let sel_anchor = self.selection.as_ref().map(|s| s.anchor.clone());
+        let filtered_col = operations.iter().find_map(|op| match op {
+            OfficeEditOperation::XlsxFilterColumnValues { col, .. } => Some(*col),
+            _ => None,
+        });
+        let row_visibility_changed = filtered_col.is_some()
+            || operations.iter().any(|op| {
+                matches!(
+                    op,
+                    OfficeEditOperation::XlsxSetRowsHidden { .. }
+                        | OfficeEditOperation::XlsxSetAutoFilter { .. }
+                )
+            });
         let freeze_has_cols = operations.iter().any(|op| {
             matches!(
                 op,
@@ -2703,9 +2737,16 @@ impl OfficeSurface {
                     }
                     let (r_start, c_start) = if next_sheet_index != cur_sheet_idx {
                         (0, 0)
+                    } else if row_visibility_changed {
+                        (0, vp_col_start)
                     } else {
                         (vp_row_start, vp_col_start)
                     };
+                    let vp_selection_anchor = filtered_col
+                        .map(|c| {
+                            format!("{}1", vibex_office_ui::xlsx_grid::col_index_to_letters(c))
+                        })
+                        .or(sel_anchor);
                     let (clamped_rows, clamped_cols) =
                         clamp_xlsx_viewport_dimensions(vp_row_count, vp_col_count);
                     next_xlsx_viewport = driver
@@ -2716,7 +2757,7 @@ impl OfficeSurface {
                             col_start: c_start,
                             row_count: clamped_rows,
                             col_count: clamped_cols,
-                            selection_range_a1: sel_anchor,
+                            selection_range_a1: vp_selection_anchor,
                         })
                         .await
                         .ok();
@@ -2778,6 +2819,7 @@ impl OfficeSurface {
                                 this.rendered_pages = PtrEqArc::from_arc(Arc::from(next_pages));
                             }
                             if let Some(mut vp) = patch.next_xlsx_viewport {
+                                this.auto_filter_enabled = vp.auto_filter_range.is_some();
                                 if vp.selection_stats.is_none()
                                     && let Some(sel) = this.selection.as_ref()
                                 {
