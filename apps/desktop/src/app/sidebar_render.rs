@@ -6664,71 +6664,99 @@ impl VibexWorkbench {
                                                     }
                                                 })),
                                             )
-                                            .child(
-                                                Button::new(rt.scoped_raw_id(format!(
-                                                    "sidebar-group-menu-{group_id}"
-                                                )))
-                                                .xsmall()
-                                                .with_variant(sidebar_ghost_variant(cx))
-                                                .compact()
-                                                .w(px(24.0))
-                                                .h(px(24.0))
-                                                .icon(IconName::Ellipsis)
-                                                .tooltip(group_actions_label)
-                                                .dropdown_menu(move |menu, window, cx| {
-                                                    Self::build_sidebar_group_menu(
-                                                        menu,
-                                                        menu_button_rt_id.clone(),
-                                                        is_focal,
-                                                        editable,
-                                                        pinned,
-                                                        menu_button_group_id.clone(),
-                                                        menu_button_group_name.clone(),
-                                                        auto_continue,
-                                                        menu_button_entity.clone(),
-                                                        window,
-                                                        cx,
+                                            .child({
+                                                let menu_hover_key = rt.scoped_raw_id(format!(
+                                                    "sidebar-row-icon:group-menu-{group_id}"
+                                                ));
+                                                crate::animated_icon::hover_icon_wrapper(
+                                                    menu_hover_key.clone(),
+                                                    cx.entity_id(),
+                                                    Button::new(rt.scoped_raw_id(format!(
+                                                        "sidebar-group-menu-{group_id}"
+                                                    )))
+                                                    .xsmall()
+                                                    .with_variant(sidebar_ghost_variant(cx))
+                                                    .compact()
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .p(px(0.0))
+                                                    .child(
+                                                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                            crate::animated_icon::AnimatedIconKind::Ellipsis,
+                                                            menu_hover_key.as_ref(),
+                                                        )
+                                                        .size(px(12.0)),
                                                     )
-                                                })
-                                                .anchor(gpui::Anchor::TopRight),
-                                            )
-                                            .child(
-                                                Button::new(rt.scoped_raw_id(format!(
-                                                    "sidebar-group-new-{group_id}"
-                                                )))
-                                                .xsmall()
-                                                .with_variant(sidebar_ghost_variant(cx))
-                                                .compact()
-                                                .w(px(24.0))
-                                                .h(px(24.0))
-                                                .icon(IconName::Plus)
-                                                .accessibility_label(
-                                                    group_new_session_label.clone(),
+                                                    .tooltip(group_actions_label)
+                                                    .dropdown_menu(move |menu, window, cx| {
+                                                        Self::build_sidebar_group_menu(
+                                                            menu,
+                                                            menu_button_rt_id.clone(),
+                                                            is_focal,
+                                                            editable,
+                                                            pinned,
+                                                            menu_button_group_id.clone(),
+                                                            menu_button_group_name.clone(),
+                                                            auto_continue,
+                                                            menu_button_entity.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .anchor(gpui::Anchor::TopRight),
                                                 )
-                                                .tooltip(group_new_session_label)
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        if is_focal {
-                                                            this.open_new_session_in_group(
-                                                                new_session_group_id.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        } else if let Some(project_id) =
-                                                            new_session_project_id.clone()
-                                                        {
-                                                            this.open_new_session_on_runtime_group(
-                                                                new_session_rt_id.clone(),
-                                                                project_id,
-                                                                new_session_group_id.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    },
-                                                )),
-                                            ),
+                                            })
+                                            .child({
+                                                let new_hover_key = rt.scoped_raw_id(format!(
+                                                    "sidebar-row-icon:group-new-{group_id}"
+                                                ));
+                                                crate::animated_icon::hover_icon_wrapper(
+                                                    new_hover_key.clone(),
+                                                    cx.entity_id(),
+                                                    Button::new(rt.scoped_raw_id(format!(
+                                                        "sidebar-group-new-{group_id}"
+                                                    )))
+                                                    .xsmall()
+                                                    .with_variant(sidebar_ghost_variant(cx))
+                                                    .compact()
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .p(px(0.0))
+                                                    .child(
+                                                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                            crate::animated_icon::AnimatedIconKind::Plus,
+                                                            new_hover_key.as_ref(),
+                                                        )
+                                                        .size(px(12.0)),
+                                                    )
+                                                    .accessibility_label(
+                                                        group_new_session_label.clone(),
+                                                    )
+                                                    .tooltip(group_new_session_label)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            if is_focal {
+                                                                this.open_new_session_in_group(
+                                                                    new_session_group_id.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            } else if let Some(project_id) =
+                                                                new_session_project_id.clone()
+                                                            {
+                                                                this.open_new_session_on_runtime_group(
+                                                                    new_session_rt_id.clone(),
+                                                                    project_id,
+                                                                    new_session_group_id.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                                )
+                                            }),
                                     )
                                 },
                             )
@@ -7495,47 +7523,66 @@ impl VibexWorkbench {
                                             cx.stop_propagation()
                                         })
                                         .on_click(|_, _, cx| cx.stop_propagation())
-                                        .child(
-                                            Button::new(rt.scoped_raw_id(format!(
-                                                "sidebar-folder-menu-{folder_id}"
-                                            )))
-                                            .xsmall()
-                                            .with_variant(sidebar_ghost_variant(cx))
-                                            .compact()
-                                            .size(px(24.0))
-                                            .icon(IconName::Ellipsis)
-                                            .tooltip(locale::text(
-                                                "Folder Actions",
-                                                "文件夹操作",
-                                                "資料夾操作",
-                                            ))
-                                            .dropdown_menu(move |menu, window, cx| {
-                                                Self::build_sidebar_folder_menu(
-                                                    menu,
-                                                    SidebarFolderMenuTarget {
-                                                        runtime_id: menu_rt_id.clone(),
-                                                        is_focal,
-                                                        editable,
-                                                        folder_id: menu_folder_id.clone(),
-                                                        folder_name: menu_folder_name.clone(),
-                                                        project_id: menu_project_id.clone(),
-                                                        workspace_id: menu_workspace_id.clone(),
-                                                        auto_archive_after_days,
-                                                    },
-                                                    menu_entity.clone(),
-                                                    window,
-                                                    cx,
+                                        .child({
+                                            let menu_hover_key = rt.scoped_raw_id(format!(
+                                                "sidebar-row-icon:folder-menu-{folder_id}"
+                                            ));
+                                            crate::animated_icon::hover_icon_wrapper(
+                                                menu_hover_key.clone(),
+                                                cx.entity_id(),
+                                                Button::new(rt.scoped_raw_id(format!(
+                                                    "sidebar-folder-menu-{folder_id}"
+                                                )))
+                                                .xsmall()
+                                                .with_variant(sidebar_ghost_variant(cx))
+                                                .compact()
+                                                .size(px(24.0))
+                                                .p(px(0.0))
+                                                .child(
+                                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                        crate::animated_icon::AnimatedIconKind::Ellipsis,
+                                                        menu_hover_key.as_ref(),
+                                                    )
+                                                    .size(px(12.0)),
                                                 )
-                                            })
-                                            .anchor(gpui::Anchor::TopRight),
-                                        )
+                                                .tooltip(locale::text(
+                                                    "Folder Actions",
+                                                    "文件夹操作",
+                                                    "資料夾操作",
+                                                ))
+                                                .dropdown_menu(move |menu, window, cx| {
+                                                    Self::build_sidebar_folder_menu(
+                                                        menu,
+                                                        SidebarFolderMenuTarget {
+                                                            runtime_id: menu_rt_id.clone(),
+                                                            is_focal,
+                                                            editable,
+                                                            folder_id: menu_folder_id.clone(),
+                                                            folder_name: menu_folder_name.clone(),
+                                                            project_id: menu_project_id.clone(),
+                                                            workspace_id: menu_workspace_id.clone(),
+                                                            auto_archive_after_days,
+                                                        },
+                                                        menu_entity.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .anchor(gpui::Anchor::TopRight),
+                                            )
+                                        })
                                         .when(folder_starts_sessions, |this| {
                                             let new_session_label =
                                                 sidebar_new_session_for_folder_label(
                                                     self.resolved_locale(),
                                                     &folder_name,
                                                 );
-                                            this.child(
+                                            let new_hover_key = rt.scoped_raw_id(format!(
+                                                "sidebar-row-icon:folder-new-{folder_id}"
+                                            ));
+                                            this.child(crate::animated_icon::hover_icon_wrapper(
+                                                new_hover_key.clone(),
+                                                cx.entity_id(),
                                                 Button::new(rt.scoped_raw_id(format!(
                                                     "sidebar-folder-new-{folder_id}"
                                                 )))
@@ -7544,7 +7591,14 @@ impl VibexWorkbench {
                                                 .compact()
                                                 .w(px(24.0))
                                                 .h(px(24.0))
-                                                .icon(IconName::Plus)
+                                                .p(px(0.0))
+                                                .child(
+                                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                                        crate::animated_icon::AnimatedIconKind::Plus,
+                                                        new_hover_key.as_ref(),
+                                                    )
+                                                    .size(px(12.0)),
+                                                )
                                                 .accessibility_label(new_session_label.clone())
                                                 .tooltip(new_session_label)
                                                 .on_click(cx.listener(
@@ -7569,7 +7623,7 @@ impl VibexWorkbench {
                                                         }
                                                     },
                                                 )),
-                                            )
+                                            ))
                                         })
                                         .invisible()
                                         .group_hover(&hover_group, |style| style.visible()),
@@ -8535,7 +8589,15 @@ impl VibexWorkbench {
                             })),
                         )
                         .when(editable, |this| {
-                            this.child(
+                            let menu_hover_key = rt.scoped_raw_id(format!(
+                                "sidebar-row-icon:project-menu-{project_id_string}"
+                            ));
+                            let new_hover_key = rt.scoped_raw_id(format!(
+                                "sidebar-row-icon:project-new-{project_id_string}"
+                            ));
+                            this.child(crate::animated_icon::hover_icon_wrapper(
+                                menu_hover_key.clone(),
+                                cx.entity_id(),
                                 Button::new(rt.scoped_raw_id(format!(
                                     "sidebar-project-menu-{project_id_string}"
                                 )))
@@ -8544,7 +8606,14 @@ impl VibexWorkbench {
                                 .compact()
                                 .w(px(24.0))
                                 .h(px(24.0))
-                                .icon(IconName::Ellipsis)
+                                .p(px(0.0))
+                                .child(
+                                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                                        crate::animated_icon::AnimatedIconKind::Ellipsis,
+                                        menu_hover_key.as_ref(),
+                                    )
+                                    .size(px(12.0)),
+                                )
                                 .tooltip(project_actions_label)
                                 .dropdown_menu(move |menu, window, cx| {
                                     Self::build_sidebar_project_menu(
@@ -8557,20 +8626,29 @@ impl VibexWorkbench {
                                     )
                                 })
                                 .anchor(gpui::Anchor::TopRight),
-                            )
+                            ))
                             .child(
-                                Button::new(rt.scoped_raw_id(format!(
-                                    "sidebar-project-new-{project_id_string}"
-                                )))
-                                .xsmall()
-                                .with_variant(sidebar_ghost_variant(cx))
-                                .compact()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .icon(IconName::Plus)
-                                .tooltip(new_session_label)
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                                crate::animated_icon::hover_icon_wrapper(
+                                    new_hover_key.clone(),
+                                    cx.entity_id(),
+                                    Button::new(rt.scoped_raw_id(format!(
+                                        "sidebar-project-new-{project_id_string}"
+                                    )))
+                                    .xsmall()
+                                    .with_variant(sidebar_ghost_variant(cx))
+                                    .compact()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .p(px(0.0))
+                                    .child(
+                                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                                            crate::animated_icon::AnimatedIconKind::Plus,
+                                            new_hover_key.as_ref(),
+                                        )
+                                        .size(px(12.0)),
+                                    )
+                                    .tooltip(new_session_label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         if is_focal {
                                             this.open_new_session(
@@ -8588,8 +8666,8 @@ impl VibexWorkbench {
                                                 cx,
                                             )
                                         }
-                                    },
-                                )),
+                                    })),
+                                ),
                             )
                         }),
                 )
@@ -9169,23 +9247,35 @@ impl VibexWorkbench {
                             .items_center()
                             .invisible()
                             .group_hover(&hover_group, |style| style.visible())
-                            .child(
-                                Button::new(rt.scoped_raw_id(format!(
-                                    "sidebar-workspace-new-{workspace_id}"
-                                )))
-                                .xsmall()
-                                .with_variant(sidebar_ghost_variant(cx))
-                                .compact()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .icon(IconName::Plus)
-                                .tooltip(locale::text(
-                                    "New Session in this Workspace",
-                                    "在此工作区新建会话",
-                                    "在此工作區新增工作階段",
-                                ))
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                            .child({
+                                let new_hover_key = rt.scoped_raw_id(format!(
+                                    "sidebar-row-icon:workspace-new-{workspace_id}"
+                                ));
+                                crate::animated_icon::hover_icon_wrapper(
+                                    new_hover_key.clone(),
+                                    cx.entity_id(),
+                                    Button::new(rt.scoped_raw_id(format!(
+                                        "sidebar-workspace-new-{workspace_id}"
+                                    )))
+                                    .xsmall()
+                                    .with_variant(sidebar_ghost_variant(cx))
+                                    .compact()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .p(px(0.0))
+                                    .child(
+                                        crate::animated_icon::AnimatedIcon::for_hover_key(
+                                            crate::animated_icon::AnimatedIconKind::Plus,
+                                            new_hover_key.as_ref(),
+                                        )
+                                        .size(px(12.0)),
+                                    )
+                                    .tooltip(locale::text(
+                                        "New Session in this Workspace",
+                                        "在此工作区新建会话",
+                                        "在此工作區新增工作階段",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         if is_focal {
                                             this.open_new_session(
@@ -9203,9 +9293,9 @@ impl VibexWorkbench {
                                                 cx,
                                             );
                                         }
-                                    },
-                                )),
-                            )
+                                    })),
+                                )
+                            })
                             .when(managed_worktree && is_focal, |this| {
                                 this.child(
                                     Button::new(rt.scoped_raw_id(format!(

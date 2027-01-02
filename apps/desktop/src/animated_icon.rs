@@ -103,6 +103,10 @@ pub enum AnimatedIconKind {
     ChevronsRightLeft,
     /// `crosshair.svg`: 16×16 reticle turning 45° and locking inward onto a bullseye dot.
     Crosshair,
+    /// `layers.svg`: stacked instance layers fanning smoothly apart as the top layer lifts.
+    Layers,
+    /// `columns-2.svg`: steady frame with center pane divider gliding cleanly right.
+    Columns2,
 }
 
 /// Interactive hover-morphed icon element (`RenderOnce`).
@@ -497,6 +501,8 @@ fn paint_vector_icon(
         AnimatedIconKind::ChevronsLeftRight => paint_chevrons_pair(t, true, bounds, color, window),
         AnimatedIconKind::ChevronsRightLeft => paint_chevrons_pair(t, false, bounds, color, window),
         AnimatedIconKind::Crosshair => paint_crosshair(t, bounds, color, window),
+        AnimatedIconKind::Layers => paint_layers(t, bounds, color, window),
+        AnimatedIconKind::Columns2 => paint_columns_2(t, bounds, color, window),
         AnimatedIconKind::Settings | AnimatedIconKind::Paperclip | AnimatedIconKind::RotateCcw => {}
     }
 }
@@ -1627,11 +1633,82 @@ fn paint_crosshair(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Win
     }
 }
 
+fn paint_layers(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let spring = motion::ease_out_back(t);
+    let smooth = motion::EASE_IN_OUT.eval(t);
+    let wave = (t * PI).sin();
+
+    // Exact paths from `icons/vibex/layers.svg`:
+    // Top rounded diamond `(2..22, 2..12)` plus two lower chevrons at `y=12`
+    // and `y=17`. On hover the top layer lifts with a light tilt while the
+    // lower stack settles downward, opening clear separation at 14px.
+    let dy_top = -0.85 * spring;
+    let angle_top = (-5.5_f32 * wave).to_radians();
+    let top_pivot = [12.0, 7.0];
+    let mt = |p: [f32; 2]| vb.p(xform(p, top_pivot, angle_top, 1.0, [0.0, dy_top]));
+
+    let mut pb = vb.stroke(2.0);
+    pb.move_to(mt([12.83, 2.18]));
+    pb.cubic_bezier_to(mt([11.17, 2.18]), mt([12.28, 1.93]), mt([11.72, 1.93]));
+    pb.line_to(mt([2.6, 6.08]));
+    pb.cubic_bezier_to(mt([2.6, 7.91]), mt([1.8, 6.45]), mt([1.8, 7.55]));
+    pb.line_to(mt([11.18, 11.82]));
+    pb.cubic_bezier_to(mt([12.84, 11.82]), mt([11.72, 12.07]), mt([12.28, 12.07]));
+    pb.line_to(mt([21.42, 7.92]));
+    pb.cubic_bezier_to(mt([21.42, 6.09]), mt([22.2, 7.55]), mt([22.2, 6.45]));
+    pb.close();
+
+    let add_chevron = |pb: &mut PathBuilder, y: f32| {
+        pb.move_to(vb.pt(2.0, y));
+        pb.cubic_bezier_to(
+            vb.pt(2.58, y + 0.91),
+            vb.pt(2.0, y + 0.42),
+            vb.pt(2.24, y + 0.75),
+        );
+        pb.line_to(vb.pt(11.18, y + 4.82));
+        pb.cubic_bezier_to(
+            vb.pt(12.83, y + 4.82),
+            vb.pt(11.72, y + 5.07),
+            vb.pt(12.28, y + 5.07),
+        );
+        pb.line_to(vb.pt(21.41, y + 0.92));
+        pb.cubic_bezier_to(
+            vb.pt(22.0, y),
+            vb.pt(21.76, y + 0.75),
+            vb.pt(22.0, y + 0.42),
+        );
+    };
+
+    add_chevron(&mut pb, 12.0 + 1.5 * smooth);
+    add_chevron(&mut pb, 17.0 + 0.7 * smooth);
+    paint_builder(pb, color, window);
+}
+
+fn paint_columns_2(t: f32, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let Some(vb) = Vb::new(bounds, 24.0) else {
+        return;
+    };
+    let spring = motion::ease_out_back(t);
+
+    // Exact paths from `icons/vibex/columns-2.svg`:
+    // rect(x=3, y=3, w=18, h=18, rx=2) with vertical divider M12 3 v18.
+    let mut pb = vb.stroke(2.0);
+    add_rotated_rounded_rect(&mut pb, vb, [12.0, 12.0], [18.0, 18.0], 2.0, 0.0);
+
+    let div_x = 12.0 + 3.6 * spring;
+    pb.move_to(vb.pt(div_x, 3.0));
+    pb.line_to(vb.pt(div_x, 21.0));
+    paint_builder(pb, color, window);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL_VECTOR_KINDS: [AnimatedIconKind; 29] = [
+    const ALL_VECTOR_KINDS: [AnimatedIconKind; 31] = [
         AnimatedIconKind::Plus,
         AnimatedIconKind::MessageSquare,
         AnimatedIconKind::MessageLinesFill,
@@ -1661,6 +1738,8 @@ mod tests {
         AnimatedIconKind::ChevronsLeftRight,
         AnimatedIconKind::ChevronsRightLeft,
         AnimatedIconKind::Crosshair,
+        AnimatedIconKind::Layers,
+        AnimatedIconKind::Columns2,
     ];
 
     #[test]

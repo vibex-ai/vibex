@@ -6321,9 +6321,10 @@ impl VibexWorkbench {
         &self,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (icon_path, tip) = if self.ui_state.sidebar.multi_instance_layout.is_tabs() {
+        const MULTI_INSTANCE_LAYOUT_HOVER_KEY: &str = "sidebar-header-icon:multi-instance-layout";
+        let (icon_kind, tip) = if self.ui_state.sidebar.multi_instance_layout.is_tabs() {
             (
-                "icons/vibex/layers.svg",
+                crate::animated_icon::AnimatedIconKind::Layers,
                 locale::text(
                     "Switch to grouped instances",
                     "切换为实例分组视图",
@@ -6332,7 +6333,7 @@ impl VibexWorkbench {
             )
         } else {
             (
-                "icons/vibex/columns-2.svg",
+                crate::animated_icon::AnimatedIconKind::Columns2,
                 locale::text(
                     "Switch to instance tabs",
                     "切换为实例标签页视图",
@@ -6340,19 +6341,29 @@ impl VibexWorkbench {
                 ),
             )
         };
-        Button::new("sidebar-multi-instance-layout")
-            .small()
-            .with_variant(sidebar_ghost_variant(cx))
-            .compact()
-            .w(px(30.0))
-            .h(px(32.0))
-            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-            .icon(sidebar_icon(icon_path))
-            .tooltip(tip)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_sidebar_multi_instance_layout(cx);
-            }))
-            .into_any_element()
+        crate::animated_icon::hover_icon_wrapper(
+            MULTI_INSTANCE_LAYOUT_HOVER_KEY,
+            cx.entity_id(),
+            Button::new("sidebar-multi-instance-layout")
+                .small()
+                .with_variant(sidebar_ghost_variant(cx))
+                .compact()
+                .w(px(30.0))
+                .h(px(32.0))
+                .p(px(0.0))
+                .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                .child(
+                    crate::animated_icon::AnimatedIcon::for_hover_key(
+                        icon_kind,
+                        MULTI_INSTANCE_LAYOUT_HOVER_KEY,
+                    )
+                    .size(px(14.0)),
+                )
+                .tooltip(tip)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_sidebar_multi_instance_layout(cx);
+                })),
+        )
     }
 
     /// Top-of-sidebar instance switcher container.
