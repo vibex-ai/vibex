@@ -5731,8 +5731,8 @@ fn every_group_pane_renders_the_real_composer_for_its_own_session() {
     assert!(content.contains("let conversation_find = focused"));
     assert!(content.contains(".then(|| self.render_conversation_find(cx))"));
     assert!(!content.contains("self.release_session_view();"));
-    assert!(content.contains(
-        "session_group_pane_with_composer(conversation, conversation_find, composer, window, cx)"
+    assert!(content.split_whitespace().collect::<String>().contains(
+        "self.session_group_pane_with_composer(conversation,conversation_find,composer,window,cx"
     ));
     // The pane owns its element tree behind a cached view boundary, so it
     // also hands its own borrow back; the workspace only drops the views of
